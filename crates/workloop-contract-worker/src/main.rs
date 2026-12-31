@@ -581,8 +581,15 @@ fn run_request(args: &Args, ws: &Path) {
     // The slot's custody classification is fixed before the worker
     // touches the workspace: the post-run sweep can move HEAD, the
     // index, and the workspace file, so only the pre-run HEAD tree is
-    // the repository's own word.
-    let slot_before = slot_custody_at_head(ws, "artifact.json");
+    // the repository's own word. The strip gate always reads the
+    // reserved `artifact.json` slot; the manifest write gate reads the
+    // file it actually writes (`--file` under a local launch).
+    let reserved_slot_before = slot_custody_at_head(ws, "artifact.json");
+    let manifest_file = declared_file(args.file.clone());
+    let manifest_slot_before = match &manifest_file {
+        Ok(file) => slot_custody_at_head(ws, file),
+        Err(()) => reserved_slot_before,
+    };
     // A producing run leaves real workspace content — `produced.txt`
     // bound to this invocation — so the produced commit carries a
     // delta beyond the artifact manifest itself (the same shape the
@@ -611,13 +618,13 @@ fn run_request(args: &Args, ws: &Path) {
     // commit so a `git add -A` can never capture it into the produced
     // revision.
     if remote && args.mode == "clean-exit" && !read_only {
-        write_bound_manifest(args, ws, &request, slot_before);
+        write_bound_manifest(args, ws, &request, manifest_slot_before);
     }
     if (args.git_commit || remote) && !read_only {
-        git_commit_produced(ws, remote, slot_before);
+        git_commit_produced(ws, remote, reserved_slot_before);
     }
     if !remote && args.mode == "clean-exit" && !read_only {
-        write_bound_manifest(args, ws, &request, slot_before);
+        write_bound_manifest(args, ws, &request, manifest_slot_before);
     }
     let log_path = out.join("runtime.log");
     std::fs::write(&log_path, format!("contract worker run {request_path}\n"))
