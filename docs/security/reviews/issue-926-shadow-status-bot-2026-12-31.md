@@ -70,7 +70,11 @@ the footer's 12-character snapshot digest (`shadow_status.rs:148-162,298-514`).
   `UpsertComment` intent (`signal.rs:1182`). `settle_blocking_signals`
   counts a pending row only while its artifact's own role actor is bound
   (`signal.rs:989`). Pinned by
-  `contract_review_signals.rs::a_status_vehicle_without_a_review_actor_is_not_minted_or_reissued`.
+  `contract_review_signals.rs::a_status_vehicle_without_a_review_actor_is_not_minted_or_reissued`,
+  `contract_review_signals.rs::status_pending_signal_holds_terminal_settle_only_when_its_role_actor_is_bound`,
+  and `fixture_adapter.rs::publication_actor_shadow_status_comment_is_not_adopted_by_review_actor_upsert`
+  (seeded publication-actor marker comment stays untouched beside the new
+  review-actor comment).
 - **Marker ownership and upsert behavior are unchanged.** The
   `shadow-status` marker, hidden heads marker escaping, and head guard are
   untouched (`shadow_status.rs:232-245`; `signal.rs` `status_heads_marker`
@@ -103,9 +107,11 @@ the footer's 12-character snapshot digest (`shadow_status.rs:148-162,298-514`).
   intent now runs under the review role, a failed status delivery is
   classified as an advisory review side effect
   (`crates/workloop-core/src/work.rs:10637-10645`): it records the failure
-  on the signal row and retries through the bounded service pass
+  on the signal row, charges the advisory transport account, and retries
+  through the bounded service pass
   (`max_review_publication_attempts`) rather than pausing the publication
-  lane. The obligation ledger remains durable and queryable.
+  lane. The obligation ledger remains durable and queryable. Pinned by
+  `contract_review_signals.rs::failed_status_delivery_under_review_role_is_advisory_and_does_not_pause`.
 
 ## Findings and dispositions
 

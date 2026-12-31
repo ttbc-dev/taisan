@@ -1837,6 +1837,129 @@ fn a_retryable_pending_signal_holds_the_terminal_settle() {
 }
 
 #[test]
+fn status_pending_signal_holds_terminal_settle_only_when_its_role_actor_is_bound() {
+    // Seal a clean review under a config with or without the review
+    // binding, deliver the publication and lifecycle comments, leave
+    // only the (mintable or vehicle-less) status row pending, then
+    // attempt the terminal settle via Resume.
+    fn settle_decision(remove_review_actor: bool) -> CommandDecision {
+        let store = store();
+        let mut cfg = config();
+        cfg.budget.max_invocations = 1;
+        if remove_review_actor {
+            cfg.host.actors.retain(|b| b.role != ActorRole::Review);
+        }
+        let (work, execution) = submit_with(
+            &store,
+            &cfg,
+            if remove_review_actor {
+                "sig-settle-status-no-review"
+            } else {
+                "sig-settle-status-review"
+            },
+        );
+        store
+            .transact(|tx| {
+                assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        grant_comment_write(&store);
+        seal_review(&store, &work, "head-1", &[]);
+
+        for publication in store
+            .transact(|tx| tx.publications_for_work(&work))
+            .unwrap()
+        {
+            if let Some(action_id) = publication.action_id.as_deref() {
+                deliver_review(
+                    &store,
+                    &work,
+                    action_id,
+                    &publication.change,
+                    &publication.head,
+                    &publication.body,
+                );
+            }
+        }
+        let settled = signal_for(&signals(&store, &work), "settled").clone();
+        deliver(
+            &store,
+            &work,
+            settled.action_id.as_deref().expect("settled vehicle"),
+            &settled.change,
+            &settled.marker,
+            &settled.body,
+        );
+        let rows = signals(&store, &work);
+        let status = settled_status_for(&rows, &rev("head-1"));
+        assert_eq!(status.state, SignalStatus::Pending);
+        if remove_review_actor {
+            assert!(
+                status.action_id.is_none(),
+                "no review actor leaves the status row vehicle-less"
+            );
+        } else {
+            assert!(
+                status.action_id.is_some(),
+                "review actor binds the status vehicle"
+            );
+        }
+
+        let from = store
+            .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+            .unwrap();
+        set_execution_state(&store, &execution, from, ExecutionState::Paused);
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::ReleaseSlot {
+                    execution_id: execution.clone(),
+                })
+            })
+            .unwrap();
+        let version = work_version(&store, &work);
+        handle_command(
+            &store,
+            &cfg,
+            &command(
+                if remove_review_actor {
+                    "sig-settle-status-resume-no-review"
+                } else {
+                    "sig-settle-status-resume-review"
+                },
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
+                    work_id: work.clone(),
+                    expected_work_version: version,
+                    execution_id: execution.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap()
+    }
+
+    let bound = settle_decision(false);
+    assert!(
+        matches!(
+            bound,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                ..
+            }
+        ),
+        "a deliverable pending status vehicle holds the terminal settle: {bound:?}"
+    );
+    let unbound = settle_decision(true);
+    assert!(
+        matches!(unbound, CommandDecision::Accepted { .. }),
+        "a vehicle-less status row without a review actor must not hold the terminal settle: {unbound:?}"
+    );
+}
+
+#[test]
 fn an_artifact_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
     let store = store();
     let (work, _) = submit(&store, "sig-ahead");
@@ -3659,6 +3782,64 @@ fn review_delivery_failures_charge_only_the_advisory_transport_account() {
             .as_deref()
             .is_none_or(|r| !r.contains("transport retry bound reached")),
         "advisory failures never pause the lane on transport_exhausted"
+    );
+}
+
+/// #926: the status vehicle now rides the review role, so a failed
+/// status delivery is an advisory review side effect — it records the
+/// failure and its warning without pausing the publication lane and
+/// charges only the advisory transport account.
+#[test]
+fn failed_status_delivery_under_review_role_is_advisory_and_does_not_pause() {
+    let store = store();
+    let (work, execution) = submit(&store, "adv-status");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1")).clone();
+    let vehicle = status.action_id.clone().expect("status vehicle");
+    let intent = intent(&store, &vehicle);
+    assert_eq!(intent.role, ActorRole::Review);
+
+    fail_delivery(
+        &store,
+        &work,
+        &vehicle,
+        "reconciled: no comment with the marker",
+    );
+
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1"));
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert_eq!(
+        status.last_failure.as_deref(),
+        Some("reconciled: no comment with the marker")
+    );
+    assert!(status.action_id.is_none());
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(usage.transport_retries_used, 0);
+    assert_eq!(usage.advisory_transport_retries_used, 1);
+    let warnings = store
+        .transact(|tx| tx.recovery_decisions(&work))
+        .unwrap()
+        .iter()
+        .filter(|d| d.classification == "review_side_effect_warning")
+        .count();
+    assert_eq!(warnings, 1);
+    let execution = store
+        .transact(|tx| tx.execution(&execution))
+        .unwrap()
+        .expect("execution exists");
+    assert_ne!(execution.state, ExecutionState::Paused);
+    assert!(
+        execution
+            .pause_reason
+            .as_deref()
+            .is_none_or(|r| !r.contains("transport retry bound reached")),
+        "a failed advisory status update never pauses the lane: {execution:?}"
     );
 }
 
