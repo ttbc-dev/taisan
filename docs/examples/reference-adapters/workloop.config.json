@@ -17,7 +17,6 @@
     "checks_read",
     "review_findings_read",
     "review_feedback",
-    "inline_comment",
     "thread_reply",
     "thread_resolve",
     "issue_read",

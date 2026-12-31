@@ -314,6 +314,54 @@ workspace root when the launch could have run contained — finds no
 process attributable to it — honest that no writer exists, never that
 the spawn never ran (#758, §8).
 
+Executor operation receipts for a worker task may carry a bounded
+`lifecycle` member (`taisan.invocation.lifecycle/1`, #888): the durable
+endpoint-held record of identity, process identity, start time, role,
+lifecycle phase, last meaningful progress, explicit exit/signal/timeout
+evidence, interruption class (including executor restart), report/log
+presence, artifact custody, and collection/recovery state. It is incremental
+and survives worker crash, report-write interruption, collection failure, and
+executor reboot; the endpoint retains it as metadata after body reclamation.
+The coordinator validates every bounded schema field and binds the embedded
+request/invocation/execution/work/role/task-kind/bound-incarnation and
+observer endpoint/incarnation identity to the receipt, request, and bound
+invocation identity before persisting it as durable observation evidence (an
+Invocation row exists after dispatch commits consume; pending dispatch
+receipts still bind to the executor binding's recorded invocation identity);
+an identical snapshot replays as a duplicate. Every receipt path that carries a valid worker
+lifecycle snapshot persists it, including dispatch inline and chunked prepare
+receipts (and start receipts before the consume commit), chunked collect
+transfer leg receipts (declare, chunk, and finalize), acknowledge receipts, and
+non-adopted different-incarnation observe probes. Dispatch commits the consumed Invocation independently
+of lifecycle persistence, so a duplicate snapshot already recorded by reconcile
+(or any diagnostic lifecycle persistence failure) never faults the dispatch,
+reconcile receipt handling, stop-proof adoption, collection, or acknowledgement:
+a failed lifecycle insert degrades to missing evidence. The coordinator records
+later receipt snapshots when available, and a durable stop proof is terminal
+lifecycle authority: observe/stop/finalize/restart replay paths repair
+nonterminal lifecycle evidence from the proof before any restart observation
+marks the request interrupted. While the worker runs, each output member is
+recorded at its first observed state and final exit settles the inventory;
+leader exit with surviving recorded descendants is not final exit and leaves
+absence and artifact custody open, while a later present handoff repairs a
+prior missing custody state once. Worker-controlled out metadata churn does not
+advance the snapshot or grow receipt-derived observations; a running
+observation landing during stop escalation or after settlement never regresses
+the recorded phase, an acknowledged collection's recorded identity and digest
+are settled evidence that a late retention reclamation never overwrites, and a
+transition back to running clears stale
+start-outcome or prior-exit termination evidence to the pending state while
+retaining earlier milestones in bounded history. Deadline enforcement preserves an earlier ExecutorRestart
+interruption class while recording explicit timeout evidence and the
+DeadlineEnforced milestone, so the restart class survives settlement. Lifecycle attachment is omitted if it would push an
+otherwise valid operation result over `MAX_RECEIPT_BYTES`, preserving the
+original receipt verdict. Collected
+object-bundle evidence binds only the
+executor-owned request-directory bundle when the collection item set carries
+it, never a worker-planted `out/objects.bundle`. The member is diagnostic only — it never authorizes collection, replaces a stop
+proof, binds an artifact, or changes recovery budgets, and omission or
+malformation never changes a receipt's verdict.
+
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the
 executor inspects the recorded descendant set. It returns `stopped` with a
@@ -574,7 +622,7 @@ the `verification.json` collection item, a
     {
       "argv_digest": "<64 lowercase hex>",
       "argv": ["cargo", "test"],
-      "outcome": "pass|fail|inconclusive|unavailable",
+      "outcome": "pass|fail|inconclusive|insufficient|infrastructure_error|unavailable",
       "detail": "<bounded detail>",
       "exit_code": 0,
       "signal": null,
@@ -608,10 +656,23 @@ selected it, the key's SHA-256, and the mounted subtree's measured
 `environment_digest` like every other reported member. Both members are
 absent-on-empty, mirroring the task's declaration rule.
 
-Per-command `outcome` is a closed set of four values. `pass` and `fail`
-are verdicts the command's own exit code earned. `inconclusive` is a run
+Per-command `outcome` is a closed set of six values. `pass` and `fail`
+are verdicts the command's own exit code earned. `insufficient` and
+`infrastructure_error` are the typed exit-code contract classes (#854:
+exit 2 and exit 3 of a command whose declared argv opted in via the
+exact reserved leading element `taisan-verify-exit-contract=v1`):
+non-verdicts — never a violation and never proof — which the
+collector records under the parsed resolved `environment_digest` (never
+the operational marker) and which hold no finality over their binding
+(a post-repair re-verification's verdict supersedes them). The opt-in element is stripped before any
+execution wrapping on the endpoint, while the declared argv (marker
+included) stays verbatim in the task, the argv and command-set digests,
+and the recorded evidence; a marker with no following command is a
+`verify_task.invalid` refusal, and an argv without the exact leading
+marker keeps the legacy mapping (exit 0 → `pass`, any nonzero → `fail`).
+`inconclusive` is a run
 that started but yielded no verdict — a timeout, a signal kill, a missing
-exit code. `unavailable` names an *operational* failure on the endpoint:
+exit code, or an exit outside the declared contract. `unavailable` names an *operational* failure on the endpoint:
 the machinery could not run the command at all — a spawn failure, a typed
 pre-launch refusal, or a relay-reported infrastructure fault — and its
 `detail` names the operational class (`spawn: …`, `relay: …`, the typed
@@ -622,11 +683,12 @@ digest) so the lifecycle classifies the slot `Unavailable` rather than
 `Unproven`. It is also asymmetric-safe: a forged `unavailable` can only
 downgrade a slot, never fabricate a proof. Mixed-version behaviour is
 fail-closed in both directions — an older collector parses the same
-format version with the narrower three-value set and refuses an
-`unavailable` body with a typed `verify_result.invalid` error (the run is
+format version with the narrower outcome set and refuses an `unavailable`
+body (or the #854 tokens) with a typed `verify_result.invalid` error (the run is
 refused, never silently accepted, and no sibling verdict is fabricated);
 a newer collector accepts every outcome an older endpoint emits. The
-`unavailable` vocabulary took effect in Stage C (#602); peers are
+`unavailable` vocabulary took effect in Stage C (#602) and the typed
+classes in #854; peers are
 expected to run matching versions, and the mismatch surface is the
 bounded, operator-visible typed refusal — the same failure class as any
 other wire-contract divergence.
@@ -634,11 +696,14 @@ other wire-contract divergence.
 The collected body is bounded by `MAX_VERIFY_RESULT_BYTES` (1 MiB) and the
 endpoint's verifier bounds its own write to that limit: the negotiated
 `output_cap` bounds each command's *capture*, not the collected body, so
-the retained `output_tail` windows share the slack the tail-less members
-leave — each command keeps the largest trailing window its equal share of
-the declared command set's budget buys, measured on the canonical wire
-rendering. `output_bytes` stays the honest total and `output_digest`
-covers the retained window, so a trimmed tail is recorded, never silent.
+the retained `output_tail` excerpts share the slack the tail-less members
+leave — each command keeps a bounded failure-identity list (TAP `not ok`
+lines, a nonzero `# fail` summary, and lint/compiler diagnostics scanned
+from a bounded prefix of the log: no larger than the negotiated
+`output_cap` and at most 8 MiB, under a wall-clock bound)
+ahead of the largest trailing window its equal share of the declared
+command set's budget buys, measured on the canonical wire rendering. `output_bytes` stays the honest total and `output_digest`
+covers the retained excerpt, so a trimmed tail is recorded, never silent.
 A body whose members alone exceed the bound yields a `refused` verdict
 with the results withheld — bounded, parseable evidence either way, never
 an oversized collection member that fails at collect time.

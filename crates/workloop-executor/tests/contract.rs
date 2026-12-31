@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
-use workloop_core::domain::{ExecutionId, InvocationId, InvocationRole, sha256_hex};
+use workloop_core::domain::{
+    ExecutionId, InvocationId, InvocationRole, ProcessIdentity, sha256_hex,
+};
 use workloop_core::executor::{
     CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1,
     ExecutorIdentity, ExecutorReceiptV1, ExecutorTransferV1, OperationKind, TransferItemV1,
@@ -31,7 +33,7 @@ use workloop_executor::adapter::RemoteExecutor;
 use workloop_executor::auth::CredentialDelivery;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
 use workloop_executor::service::ExecutorService;
-use workloop_executor::state::{EndpointState, OpRecord, StopProof};
+use workloop_executor::state::{EndpointState, OpRecord, ProcessRecord, StopProof};
 
 const INSTALLATION: &str = "inst-fixture";
 const ENDPOINT: &str = "ep-fixture";
@@ -468,6 +470,1735 @@ fn full_lifecycle_over_one_session() {
     assert!(!request_dir.join("out").exists());
     assert!(request_dir.join("binding.json").exists());
     assert!(request_dir.join("ack.json").exists());
+}
+
+// ---------------------------------------------------------------------
+// #888: durable invocation lifecycle evidence
+// ---------------------------------------------------------------------
+
+fn lifecycle_prepare(
+    fx: &Fixture,
+    body: &[u8],
+    op: &str,
+    config: &serde_json::Value,
+) -> ExecutorReceiptV1 {
+    issue_v2(
+        &fx.service,
+        body,
+        op,
+        OperationKind::Prepare,
+        json!({
+            "launch_config": config,
+            "launch_config_digest": launch_config_digest_of(config),
+            "items": [{
+                "item_id": "request",
+                "dest": "request",
+                "path": "",
+                "digest": item_content_digest(body),
+                "bytes": body.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(body),
+            }]
+        }),
+    )
+    .expect("prepare receipt")
+}
+
+fn lifecycle_start(
+    fx: &Fixture,
+    body: &[u8],
+    op: &str,
+    config: &serde_json::Value,
+    prepared: &ExecutorReceiptV1,
+) -> ExecutorReceiptV1 {
+    issue_v2(
+        &fx.service,
+        body,
+        op,
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(config),
+        }),
+    )
+    .expect("start receipt")
+}
+
+#[test]
+fn normal_completion_persists_lifecycle_evidence_and_retains_it_after_ack() {
+    let fx = fixture("lifecycle-normal");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    assert_eq!(prepared.result["status"], "prepared");
+    assert_eq!(
+        prepared.result["lifecycle"]["phase"], "prepared",
+        "prepare persists the initial durable lifecycle snapshot"
+    );
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let lc = started.result["lifecycle"]
+        .as_object()
+        .expect("start receipt carries lifecycle evidence");
+    assert_eq!(lc["format_version"], "taisan.invocation.lifecycle/1");
+    assert_eq!(lc["request_id"], REQUEST_ID);
+    assert_eq!(lc["invocation_id"], INVOCATION_ID);
+    assert_eq!(lc["execution_id"], EXECUTION_ID);
+    assert_eq!(lc["role"], "coding");
+    assert_eq!(lc["phase"], "running");
+    assert_eq!(lc["observer"]["kind"], "executor");
+    assert!(lc["process"]["leader_pid"].as_i64().is_some());
+    assert!(lc["started_at_unix_seconds"].as_i64().is_some());
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    std::fs::write(request_dir.join("out/runtime.log"), b"log line\n").unwrap();
+    fx.port.exit_all(0);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["phase"], "stopped");
+    assert_eq!(lc["termination"]["exit_status"]["state"], "exited");
+    assert_eq!(lc["termination"]["exit_status"]["code"], 0);
+    assert_eq!(lc["termination"]["timeout"]["state"], "not_timed_out");
+    assert_eq!(lc["report"]["state"], "present");
+    assert_eq!(lc["log"]["state"], "present");
+    assert_eq!(
+        lc["artifact"]["state"]["state"], "missing",
+        "a writable run with no handoff member records artifact custody missing, never success"
+    );
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"process_spawned"));
+    assert!(kinds.contains(&"process_exited"));
+    assert!(kinds.contains(&"stop_proof_committed"));
+
+    let proof = stopped.receipt_digest.clone();
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(collected.result["status"], "collected");
+    assert_eq!(collected.result["lifecycle"]["phase"], "collected");
+    assert_eq!(
+        collected.result["lifecycle"]["collection"]["state"],
+        "collected"
+    );
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue_v2(
+        &fx.service,
+        &body,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("acknowledge");
+    assert_eq!(ack.result["status"], "acknowledged");
+    assert_eq!(ack.result["lifecycle"]["phase"], "acknowledged");
+    assert_eq!(
+        ack.result["lifecycle"]["collection"]["state"],
+        "acknowledged"
+    );
+    // Lifecycle metadata survives body reclamation and re-verifies on read.
+    assert!(!request_dir.join("out").exists());
+    assert!(request_dir.join("lifecycle.json").exists());
+    let persisted = fx.state.lifecycle(REQUEST_ID).unwrap().expect("lifecycle");
+    assert_eq!(persisted.validate(), Ok(()));
+    assert_eq!(
+        persisted.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Acknowledged
+    );
+}
+
+#[test]
+fn abnormal_termination_distinguishes_worker_exit_from_absent_report_and_artifact() {
+    let fx = fixture("lifecycle-abnormal");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    fx.port.exit_all(7);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["phase"], "stopped");
+    assert_eq!(lc["termination"]["exit_status"]["state"], "exited");
+    assert_eq!(lc["termination"]["exit_status"]["code"], 7);
+    assert_eq!(lc["report"]["state"], "absent");
+    assert_eq!(lc["log"]["state"], "absent");
+    assert_eq!(lc["artifact"]["state"]["state"], "missing");
+    assert_eq!(lc["artifact"]["handoff"]["state"], "absent");
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"process_exited"));
+    assert!(kinds.contains(&"report_absent_at_exit"));
+
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(collected.result["status"], "incomplete");
+    assert_eq!(collected.result["reason"], "collection_incomplete");
+    assert_eq!(
+        collected.result["lifecycle"]["collection"]["state"],
+        "incomplete"
+    );
+    assert_eq!(
+        collected.result["lifecycle"]["report"]["state"], "absent",
+        "missing evidence is never filled in by collection"
+    );
+}
+
+#[test]
+fn timeout_termination_is_recorded_as_timeout_with_explicit_unknown_exit() {
+    let fx = fixture("lifecycle-timeout");
+    let deadline = now_seconds() + 2;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    assert_eq!(stopped.result["proof"]["manner"], "signaled");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["termination"]["timeout"]["state"], "timed_out");
+    assert_eq!(
+        lc["termination"]["exit_status"]["state"], "unknown",
+        "a signaled leader exposes exit status as explicit unknown, never a fabricated code"
+    );
+    assert_eq!(lc["interruption"]["state"], "deadline_enforced");
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"deadline_enforced"));
+    assert!(kinds.contains(&"stop_proof_committed"));
+}
+
+#[test]
+fn executor_restart_during_an_invocation_is_recorded_without_losing_prior_evidence() {
+    let dir = test_dir("lifecycle-restart");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let old_incarnation = fx.service.incarnation().to_string();
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port.clone()))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let lifecycle = fx
+        .state
+        .lifecycle(REQUEST_ID)
+        .unwrap()
+        .expect("lifecycle survives restart");
+    match &lifecycle.interruption {
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart {
+            previous_incarnation_id,
+            observer_incarnation_id,
+            ..
+        } => {
+            assert_eq!(previous_incarnation_id, &old_incarnation);
+            assert_eq!(observer_incarnation_id, restarted.incarnation());
+        }
+        other => panic!("expected executor restart interruption, got {other:?}"),
+    }
+    let kinds: Vec<String> = lifecycle
+        .milestones
+        .iter()
+        .map(|m| format!("{:?}", m.kind))
+        .collect();
+    assert!(kinds.iter().any(|k| k == "ProcessSpawned"));
+    assert!(kinds.iter().any(|k| k == "ExecutorRestartObserved"));
+    assert!(
+        lifecycle
+            .process
+            .as_ref()
+            .and_then(|p| p.leader_pid)
+            .is_some(),
+        "the pre-restart process identity is preserved"
+    );
+}
+
+/// #888 shadow: a crash between the durable spawn ProcessRecord and
+/// the post-launch lifecycle write leaves lifecycle evidence at
+/// Starting with no process identity. The next executor incarnation's
+/// restart sweep must restore that identity from the already-durable
+/// ProcessRecord instead of leaving the evidence process-less.
+#[test]
+fn restart_recovery_restores_spawned_process_identity_into_lifecycle() {
+    let dir = test_dir("lifecycle-restart-process-recovery");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let old_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    assert_eq!(prepared.result["status"], "prepared");
+
+    // Crash point: start intent committed (`live_unknown`) and the
+    // durable spawn ProcessRecord written, but lifecycle evidence is
+    // still Starting without the process identity because the service
+    // died before its post-launch update.
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    let now = now_seconds();
+    workloop_executor::lifecycle::update(&fx.state, &record, &old_incarnation, now, |lc| {
+        workloop_executor::lifecycle::note_start_intent(lc, now);
+    })
+    .unwrap();
+    record.state = "live_unknown".into();
+    fx.state.put_request(&record).unwrap();
+    let identity_digest = "i".repeat(64);
+    let process = ProcessRecord {
+        evidence_ref: "proc-fixture-recovery".into(),
+        identity_digest: identity_digest.clone(),
+        leader: ProcessIdentity {
+            pid: 4242,
+            started_at: "lstart-4242".into(),
+            pgid: Some(4242),
+        },
+        descendants: vec![],
+        snapshot_digest: "s".repeat(64),
+        leader_exit_code: None,
+        local_deadline_unix_ms: deadline * 1000,
+    };
+    fx.state.put_process(REQUEST_ID, &process).unwrap();
+    let before_restart = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before_restart.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Starting
+    );
+    assert!(before_restart.process.is_none());
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let lifecycle = fx
+        .state
+        .lifecycle(REQUEST_ID)
+        .unwrap()
+        .expect("lifecycle survives restart");
+    let recovered = lifecycle
+        .process
+        .as_ref()
+        .expect("restart recovery restores the durable ProcessRecord identity");
+    assert_eq!(
+        recovered.evidence_ref.as_deref(),
+        Some("proc-fixture-recovery")
+    );
+    assert_eq!(recovered.leader_pid, Some(4242));
+    assert_eq!(recovered.leader_started_at.as_deref(), Some("lstart-4242"));
+    assert_eq!(recovered.leader_pgid, Some(4242));
+    assert_eq!(
+        recovered.identity_digest.as_deref(),
+        Some(identity_digest.as_str())
+    );
+    assert_eq!(recovered.descendant_count, 0);
+    assert!(matches!(
+        lifecycle.interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart { .. }
+    ));
+    assert_eq!(
+        lifecycle.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: restarted.incarnation().to_string(),
+        },
+        "restart recovery stamps the serving incarnation as observer"
+    );
+    let kinds: Vec<String> = lifecycle
+        .milestones
+        .iter()
+        .map(|m| format!("{:?}", m.kind))
+        .collect();
+    assert!(kinds.iter().any(|k| k == "ExecutorRestartObserved"));
+}
+
+/// #888 shadow: a terminal lifecycle snapshot whose process identity
+/// was lost by a failed diagnostic write must still be repaired from
+/// the durable ProcessRecord on restart, without regressing its
+/// settled phase, interruption, or milestone history.
+#[test]
+fn restart_recovery_repairs_terminal_lifecycle_process_identity() {
+    let dir = test_dir("lifecycle-terminal-process-repair");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let old_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    assert_eq!(prepared.result["status"], "prepared");
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    record.state = "stopped".into();
+    fx.state.put_request(&record).unwrap();
+    let identity_digest = "i".repeat(64);
+    let process = ProcessRecord {
+        evidence_ref: "proc-terminal-repair".into(),
+        identity_digest,
+        leader: ProcessIdentity {
+            pid: 5252,
+            started_at: "lstart-5252".into(),
+            pgid: Some(5252),
+        },
+        descendants: vec![],
+        snapshot_digest: "s".repeat(64),
+        leader_exit_code: Some(Some(0)),
+        local_deadline_unix_ms: deadline * 1000,
+    };
+    fx.state.put_process(REQUEST_ID, &process).unwrap();
+    let now = now_seconds();
+    let out_dir = fx.state.request_path(REQUEST_ID).join("out");
+    workloop_executor::lifecycle::update(&fx.state, &record, &old_incarnation, now, |lc| {
+        workloop_executor::lifecycle::note_stopped(lc, &out_dir, "exit", Some(0), now);
+    })
+    .unwrap();
+    let before_restart = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before_restart.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+    assert!(before_restart.process.is_none());
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let lifecycle = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    let repaired = lifecycle
+        .process
+        .as_ref()
+        .expect("terminal restart recovery restores durable process identity");
+    assert_eq!(
+        repaired.evidence_ref.as_deref(),
+        Some("proc-terminal-repair")
+    );
+    assert_eq!(repaired.leader_pid, Some(5252));
+    assert_eq!(lifecycle.phase, before_restart.phase);
+    assert_eq!(lifecycle.interruption, before_restart.interruption);
+    assert_eq!(lifecycle.milestones, before_restart.milestones);
+    assert_eq!(
+        lifecycle.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: restarted.incarnation().to_string(),
+        },
+        "terminal repair stamps the serving incarnation as observer"
+    );
+}
+
+/// #888 shadow: a durable stop proof is terminal lifecycle authority.
+/// Observe/stop replay and restart must repair a crash window where
+/// `put_stop_proof` landed before `note_stopped`, converging to
+/// Stopped instead of returning with nonterminal lifecycle or later
+/// marking the proved request Interrupted.
+#[test]
+fn durable_stop_proof_repairs_unsettled_lifecycle_on_replay_and_restart() {
+    let fx = fixture("lifecycle-stopproof-replay");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    let process = fx.state.process(REQUEST_ID).unwrap().unwrap();
+    let proof = StopProof {
+        manner: "exit".into(),
+        leader_identity_digest: process.identity_digest.clone(),
+        snapshot_digest: process.snapshot_digest.clone(),
+        incarnation_id: record.bound_incarnation_id.clone(),
+        proven_at_unix_seconds: now_seconds(),
+        proving_operation_id: "op-unsettled-proof".into(),
+        proof_digest: "p".repeat(64),
+    };
+    fx.state.put_stop_proof(REQUEST_ID, &proof).unwrap();
+    assert_ne!(
+        fx.state.lifecycle(REQUEST_ID).unwrap().unwrap().phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+
+    let observed = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe-repair",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(observed.result["status"], "stopped");
+    let lifecycle = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        lifecycle.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped,
+        "durable stop-proof replay repairs nonterminal lifecycle evidence"
+    );
+    assert!(matches!(
+        lifecycle.interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::StopProven { .. }
+    ));
+    assert!(
+        lifecycle.milestones.iter().any(|m| m.kind
+            == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted)
+    );
+
+    // Restart variant: the durable proof must win over restart marking.
+    let dir = test_dir("lifecycle-stopproof-restart");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx2 = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let old_incarnation = fx2.service.incarnation().to_string();
+    let prepared = lifecycle_prepare(&fx2, &body, "op-prepare", &launch);
+    fx2.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx2, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let record = fx2.state.request(REQUEST_ID).unwrap().unwrap();
+    let process = fx2.state.process(REQUEST_ID).unwrap().unwrap();
+    let proof = StopProof {
+        manner: "exit".into(),
+        leader_identity_digest: process.identity_digest.clone(),
+        snapshot_digest: process.snapshot_digest.clone(),
+        incarnation_id: record.bound_incarnation_id.clone(),
+        proven_at_unix_seconds: now_seconds(),
+        proving_operation_id: "op-unsettled-proof".into(),
+        proof_digest: "p".repeat(64),
+    };
+    fx2.state.put_stop_proof(REQUEST_ID, &proof).unwrap();
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    let lifecycle = fx2.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        lifecycle.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped,
+        "restart repairs from the durable stop proof instead of marking Interrupted"
+    );
+    assert!(
+        !matches!(
+            lifecycle.interruption,
+            workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart { .. }
+        ),
+        "no ExecutorRestart interruption overrides durable stop proof"
+    );
+    assert!(
+        lifecycle.milestones.iter().any(|m| m.kind
+            == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted)
+    );
+    assert_eq!(
+        lifecycle.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: restarted.incarnation().to_string(),
+        },
+        "stop-proof repair on a restarted endpoint stamps the serving incarnation"
+    );
+    assert_eq!(
+        lifecycle.bound_incarnation_id.as_deref(),
+        Some(old_incarnation.as_str()),
+        "the binding keeps the replaced incarnation while the observer advances"
+    );
+
+    // The repaired snapshot rides a receipt emitted by the restarted
+    // incarnation, so the coordinator's observer==responder binding
+    // accepts it instead of dropping the crash-window repair.
+    let command = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: INSTALLATION.into(),
+            endpoint_id: ENDPOINT.into(),
+            endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+            bound_incarnation_id: old_incarnation.clone(),
+            request_id: REQUEST_ID.into(),
+            invocation_id: INVOCATION_ID.into(),
+            request_digest: sha256_hex("taisan.test.request", &body),
+        },
+        "op-observe-restarted",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("restarted observe command seals");
+    let receipt = issue_command(&restarted, &command).expect("restarted observe receipt");
+    assert_eq!(receipt.responder_incarnation_id, restarted.incarnation());
+    assert_eq!(
+        receipt.result["lifecycle"]["observer"]["incarnation_id"].as_str(),
+        Some(restarted.incarnation()),
+        "the receipt carries the repaired Stopped evidence under the responding incarnation"
+    );
+    assert_eq!(receipt.result["lifecycle"]["phase"], "stopped");
+    assert_eq!(
+        receipt.result["lifecycle"]["bound_incarnation_id"].as_str(),
+        Some(old_incarnation.as_str())
+    );
+}
+
+/// #888 shadow: even when the durable lifecycle snapshot still carries
+/// the dead incarnation as observer (a terminal record that restart
+/// recovery does not rewrite), the receipt emitted by the restarted
+/// incarnation stamps its own observer identity on the attached
+/// snapshot so the coordinator's observer==responder binding accepts it.
+#[test]
+fn restarted_receipt_stamps_observer_on_unrepaired_terminal_record() {
+    let dir = test_dir("lifecycle-receipt-observer-stamp");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let old_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    assert_eq!(prepared.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    record.state = "stopped".into();
+    fx.state.put_request(&record).unwrap();
+    let now = now_seconds();
+    let out_dir = fx.state.request_path(REQUEST_ID).join("out");
+    workloop_executor::lifecycle::update(&fx.state, &record, &old_incarnation, now, |lc| {
+        workloop_executor::lifecycle::note_stopped(lc, &out_dir, "exit", Some(0), now);
+    })
+    .unwrap();
+    let before_restart = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before_restart.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: old_incarnation.clone(),
+        }
+    );
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let durable = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        durable.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: old_incarnation.clone(),
+        },
+        "the terminal record with an existing process is not rewritten by restart recovery"
+    );
+
+    let command = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: INSTALLATION.into(),
+            endpoint_id: ENDPOINT.into(),
+            endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+            bound_incarnation_id: old_incarnation.clone(),
+            request_id: REQUEST_ID.into(),
+            invocation_id: INVOCATION_ID.into(),
+            request_digest: sha256_hex("taisan.test.request", &body),
+        },
+        "op-observe-unrepaired",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("restarted observe command seals");
+    let receipt = issue_command(&restarted, &command).expect("restarted observe receipt");
+    assert_eq!(receipt.responder_incarnation_id, restarted.incarnation());
+    assert_eq!(
+        receipt.result["lifecycle"]["observer"]["incarnation_id"].as_str(),
+        Some(restarted.incarnation()),
+        "receipt attachment stamps the responding incarnation even without a durable repair"
+    );
+}
+
+/// #888 shadow: leader exit with surviving recorded descendants is
+/// not final exit — absence and artifact custody stay open until all
+/// identities stop, and present output later settles custody.
+#[test]
+fn leader_exit_with_surviving_descendant_does_not_finalize_lifecycle_inventory() {
+    let fx = fixture("lifecycle-surviving-descendant");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+    let descendant = fx.port.adopt_child_in_group(leader, "descendant-writer");
+    fx.port.exit(leader, 0);
+
+    let observed = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe-leader-exit",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(observed.result["status"], "exited");
+    let lc = &observed.result["lifecycle"];
+    assert_eq!(lc["phase"], "exited");
+    assert_eq!(
+        lc["report"]["state"], "not_observed",
+        "absence while recorded descendants still live is not final"
+    );
+    assert_eq!(
+        lc["artifact"]["state"]["state"], "awaiting_worker",
+        "leader exit does not finalize artifact custody Missing"
+    );
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(!kinds.contains(&"report_absent_at_exit"));
+    assert!(!kinds.contains(&"handoff_absent_at_exit"));
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(request_dir.join("out/handoff.json"), b"handoff").unwrap();
+    fx.port.exit(descendant, 0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe-final-exit",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["artifact"]["handoff"]["state"], "present");
+    assert_eq!(
+        lc["artifact"]["state"]["state"], "handoff_observed",
+        "final exit records the present handoff custody"
+    );
+}
+
+#[test]
+fn interrupted_report_write_is_present_not_absent_and_evidence_is_redacted() {
+    let fx = fixture("lifecycle-report-write");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    let partial = br#"{"format_version":"taisan.worker.report/2","secret":"SECRET-TOKEN-888""#;
+    std::fs::write(request_dir.join("out/report.json"), partial).unwrap();
+    fx.port.exit_all(1);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["report"]["state"], "present");
+    assert_eq!(lc["report"]["bytes"], partial.len() as u64);
+    assert_ne!(lc["report"]["state"], "absent");
+    let serialized = serde_json::to_string(lc).unwrap();
+    assert!(
+        !serialized.contains("SECRET-TOKEN-888"),
+        "worker report content never enters lifecycle evidence: {serialized}"
+    );
+    let file = std::fs::read_to_string(request_dir.join("lifecycle.json")).unwrap();
+    assert!(!file.contains("SECRET-TOKEN-888"));
+}
+
+#[test]
+fn duplicate_observe_and_collect_reconciliation_is_idempotent() {
+    let fx = fixture("lifecycle-duplicate");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+
+    let command = ExecutorCommandV1::new(
+        v2_identity(&fx.service, &body),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .unwrap();
+    let first = issue_raw(&fx.service, &command).expect("first observe");
+    let second = issue_raw(&fx.service, &command).expect("replayed observe");
+    assert_eq!(first, second, "replayed receipt bytes stay identical");
+    let stopped = ExecutorReceiptV1::parse(&first).unwrap();
+    let lifecycle_after_stop = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+
+    let collect = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(collect.result["status"], "collected");
+    let lifecycle_after_collect = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    let replayed_collect = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect-2",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("second collect");
+    assert_eq!(
+        replayed_collect.result["collection_id"],
+        collect.result["collection_id"]
+    );
+    let lifecycle_after_replay = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        lifecycle_after_collect.revision, lifecycle_after_replay.revision,
+        "idempotent recollection does not grow lifecycle evidence"
+    );
+    assert!(lifecycle_after_replay.revision >= lifecycle_after_stop.revision);
+}
+
+#[test]
+fn late_stop_request_never_regresses_settled_lifecycle_phase() {
+    let fx = fixture("lifecycle-late-stop");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    assert_eq!(stopped.result["lifecycle"]["phase"], "stopped");
+
+    let late = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop-late",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("late stop");
+    assert_eq!(late.result["status"], "stopped");
+    assert_eq!(
+        late.result["lifecycle"]["phase"], "stopped",
+        "a late stop request must not regress the settled stopped phase"
+    );
+    assert_ne!(
+        late.result["lifecycle"]["interruption"]["state"], "stop_requested",
+        "settled stop interruption is not overwritten by a late request"
+    );
+
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue_v2(
+        &fx.service,
+        &body,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["lifecycle"]["phase"], "acknowledged");
+    let after_ack_stop = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop-after-ack",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop after ack");
+    assert_eq!(
+        after_ack_stop.result["lifecycle"]["phase"], "acknowledged",
+        "a stop after acknowledgement never regresses the settled phase"
+    );
+}
+
+#[test]
+fn known_not_started_launch_refusal_records_refused_phase() {
+    let fx = fixture("lifecycle-refused");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Refused {
+        reason: "no capacity".into(),
+    });
+    let refused = lifecycle_start(&fx, &body, "op-start-1", &config, &prepared);
+    assert_eq!(refused.result["status"], "known_not_started");
+    assert_eq!(
+        refused.result["lifecycle"]["phase"], "refused",
+        "known_not_started is a refused phase, not Prepared"
+    );
+    assert_eq!(
+        refused.result["lifecycle"]["termination"]["exit_status"]["state"],
+        "not_applicable"
+    );
+    assert_eq!(
+        refused.result["lifecycle"]["termination"]["timeout"]["state"],
+        "not_timed_out"
+    );
+    assert!(
+        refused.result["lifecycle"]["milestones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "launch_refused")
+    );
+
+    // A refused launch left the constructed workspace behind; the
+    // retry path rebuilds it from staging (the fixture is uncontained).
+    let _ = std::fs::remove_dir_all(fx.state.request_path(REQUEST_ID).join("workspace"));
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start-2", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    assert_eq!(started.result["lifecycle"]["phase"], "running");
+    assert_eq!(
+        started.result["lifecycle"]["termination"]["exit_status"]["state"], "not_observed",
+        "an admitted retry resets termination evidence for the live process"
+    );
+}
+
+#[test]
+fn worker_planted_out_bundle_never_counts_as_collected_custody() {
+    let fx = fixture("lifecycle-planted-bundle");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    // A worker-planted file at the untrusted out path is never the
+    // executor's retained object bundle.
+    std::fs::write(
+        request_dir.join("out/objects.bundle"),
+        b"untrusted worker bytes",
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    assert_ne!(
+        stopped.result["lifecycle"]["artifact"]["objects_bundle"]["state"],
+        "present"
+    );
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(collected.result["status"], "collected");
+    assert_ne!(
+        collected.result["lifecycle"]["artifact"]["objects_bundle"]["state"], "present",
+        "out/objects.bundle is not the collected bundle"
+    );
+    assert_eq!(
+        collected.result["lifecycle"]["artifact"]["state"]["state"], "missing",
+        "planted out bundle cannot flip artifact custody to collected"
+    );
+}
+
+#[test]
+fn collection_carried_objects_bundle_is_observed_from_request_dir() {
+    use workloop_core::lifecycle_evidence::{
+        ArtifactCustodyState, InvocationLifecycle, LifecycleObserver, OutputEvidence,
+    };
+    let dir = test_dir("lifecycle-bundle-positive");
+    let request_dir = dir.join("req");
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(request_dir.join("out/report.json"), b"report").unwrap();
+    std::fs::write(request_dir.join("out/handoff.json"), b"handoff").unwrap();
+    std::fs::write(request_dir.join("objects.bundle"), b"REAL-BUNDLE").unwrap();
+    // A planted out/objects.bundle is ignored even when the item is carried.
+    std::fs::write(request_dir.join("out/objects.bundle"), b"FAKE-OUT").unwrap();
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: "inc-test".into(),
+        },
+        REQUEST_ID,
+        INVOCATION_ID,
+        Some(EXECUTION_ID.into()),
+        Some("w-fixture".into()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some("inc-test".into()),
+        true,
+        100,
+    );
+    let items = vec![
+        "report.json".to_string(),
+        "handoff.json".to_string(),
+        "objects.bundle".to_string(),
+    ];
+    workloop_executor::lifecycle::note_collection_collected(
+        &mut lifecycle,
+        "col-1",
+        &"d".repeat(64),
+        items.len() as u64,
+        &request_dir,
+        &items,
+        101,
+    );
+    assert_eq!(
+        lifecycle.artifact.objects_bundle,
+        OutputEvidence::Present {
+            bytes: b"REAL-BUNDLE".len() as u64
+        },
+        "the executor-owned request-dir bundle is recorded when the collection carries it"
+    );
+    assert_eq!(lifecycle.report, OutputEvidence::Present { bytes: 6 });
+    assert_eq!(lifecycle.artifact.state, ArtifactCustodyState::Collected);
+
+    // When the collection does not carry the bundle, even an existing
+    // request-dir bundle is not reported as collected custody.
+    let mut without_bundle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: "inc-test".into(),
+        },
+        REQUEST_ID,
+        INVOCATION_ID,
+        Some(EXECUTION_ID.into()),
+        Some("w-fixture".into()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some("inc-test".into()),
+        true,
+        100,
+    );
+    workloop_executor::lifecycle::note_collection_collected(
+        &mut without_bundle,
+        "col-2",
+        &"e".repeat(64),
+        1,
+        &request_dir,
+        &["report.json".to_string()],
+        101,
+    );
+    assert_eq!(
+        without_bundle.artifact.objects_bundle,
+        OutputEvidence::NotObserved,
+        "an un-carried bundle is never observed"
+    );
+    assert_eq!(
+        without_bundle.artifact.state,
+        ArtifactCustodyState::Missing {
+            reason: "collection carried no artifact custody members".into()
+        }
+    );
+}
+
+/// #888 shadow: a corrupt/unwritable lifecycle record is diagnostic
+/// evidence only — it must never turn a start into `unknown` after the
+/// live_unknown intent committed, wedging the single execution slot.
+#[test]
+fn corrupt_lifecycle_evidence_after_prepare_never_blocks_start() {
+    let fx = fixture("lifecycle-corrupt-start");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    assert_eq!(prepared.result["status"], "prepared");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::write(
+        request_dir.join("lifecycle.json"),
+        b"not a sealed lifecycle record",
+    )
+    .unwrap();
+
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(
+        started.result["status"], "started",
+        "a corrupt lifecycle record must not abort the start or wedge live_unknown"
+    );
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "started"
+    );
+    assert!(fx.state.process(REQUEST_ID).unwrap().is_some());
+}
+
+/// The prepare-side sibling: an unwritable lifecycle target is
+/// diagnostic too; the operational binding and prepared receipt must
+/// still commit and start must still launch.
+#[test]
+fn unwritable_lifecycle_evidence_never_blocks_prepare_or_start() {
+    let fx = fixture("lifecycle-unwritable");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("lifecycle.json")).unwrap();
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    assert_eq!(
+        prepared.result["status"], "prepared",
+        "a lifecycle write failure must not change the prepare verdict"
+    );
+    assert!(fx.state.request(REQUEST_ID).unwrap().is_some());
+
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    assert!(fx.state.process(REQUEST_ID).unwrap().is_some());
+}
+
+/// #888 shadow: a worker-planted symlink at `out` must not re-root
+/// lifecycle member inspection onto host paths and report host file
+/// metadata as output evidence.
+#[test]
+fn symlinked_out_directory_never_reports_host_output_evidence() {
+    let fx = fixture("lifecycle-out-symlink");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let host = fx._dir.join("host-out");
+    std::fs::create_dir_all(&host).unwrap();
+    for name in [
+        "report.json",
+        "runtime.log",
+        "handoff.json",
+        "artifact.json",
+    ] {
+        std::fs::write(host.join(name), b"host-bytes").unwrap();
+    }
+    let out_dir = request_dir.join("out");
+    match std::fs::symlink_metadata(&out_dir) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&out_dir).unwrap(),
+        Ok(_) => std::fs::remove_file(&out_dir).unwrap(),
+        Err(_) => std::fs::create_dir_all(&request_dir).unwrap(),
+    }
+    std::os::unix::fs::symlink(&host, &out_dir).unwrap();
+    fx.port.exit_all(0);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["report"]["state"], "unsafe");
+    assert_eq!(lc["log"]["state"], "unsafe");
+    assert_eq!(lc["artifact"]["handoff"]["state"], "unsafe");
+    assert_eq!(lc["artifact"]["artifact_member"]["state"], "unsafe");
+    assert_eq!(lc["artifact"]["state"]["state"], "missing");
+}
+
+/// #888 shadow: a late collect after acknowledgement/body reclamation
+/// must never regress the durable acknowledged collection evidence.
+#[test]
+fn late_collect_after_acknowledge_never_regresses_lifecycle_evidence() {
+    let fx = fixture("lifecycle-collect-after-ack");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue_v2(
+        &fx.service,
+        &body,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["status"], "acknowledged");
+    let before = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before.collection,
+        workloop_core::lifecycle_evidence::CollectionEvidence::Acknowledged {
+            collection_id,
+            collection_digest: digest,
+        }
+    );
+
+    let late = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect-late",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("late collect");
+    assert_eq!(
+        late.result["status"], "unknown",
+        "reclaimed bodies answer the late collect unknown"
+    );
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after, before,
+        "a late collect failure/unknown never overwrites acknowledged evidence"
+    );
+}
+
+/// #888 shadow: a retention sweep over a record left `collected` by a
+/// torn acknowledgement tail (lifecycle already Acknowledged) must not
+/// overwrite acknowledged collection identity/digest with Reclaimed.
+#[test]
+fn late_retention_reclaim_after_torn_ack_keeps_acknowledged_lifecycle_evidence() {
+    let fx = fixture("lifecycle-reclaim-after-ack");
+    let (collected, _proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(collected.result["status"], "collected");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let collection_digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue(
+        &fx.service,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["status"], "acknowledged");
+    let acked = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        acked.collection,
+        workloop_core::lifecycle_evidence::CollectionEvidence::Acknowledged {
+            collection_id,
+            collection_digest,
+        }
+    );
+
+    // Simulate op_acknowledge's best-effort request-state write failing:
+    // the durable record stays `collected` for the retention sweep while
+    // lifecycle evidence has already advanced to Acknowledged.
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    record.state = "collected".into();
+    fx.state.put_request(&record).unwrap();
+    let mut collection = fx.state.collection(REQUEST_ID).unwrap().unwrap();
+    collection.collected_at_unix_seconds = now_seconds() - 90_000;
+    fx.state.put_collection(REQUEST_ID, &collection).unwrap();
+    let _ = issue(
+        &fx.service,
+        "op-observe-retention",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("retention sweep observe");
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after, acked,
+        "a late retention sweep must not overwrite acknowledged collection evidence"
+    );
+}
+
+/// #888 shadow: retention reclamation writes lifecycle evidence once,
+/// and late collect attempts after reclamation/acknowledgement cannot
+/// regress the settled collection outcome.
+#[test]
+fn reclaimed_collection_is_idempotent_and_not_regressed_by_late_collect() {
+    let fx = fixture("lifecycle-reclaim-idempotent");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let (collected, proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(collected.result["status"], "collected");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut collection = fx.state.collection(REQUEST_ID).unwrap().unwrap();
+    collection.collected_at_unix_seconds = now_seconds() - 90_000;
+    fx.state.put_collection(REQUEST_ID, &collection).unwrap();
+    let _ = issue(
+        &fx.service,
+        "op-observe-retention-1",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert!(!request_dir.join("out").exists());
+    let first = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        first.collection,
+        workloop_core::lifecycle_evidence::CollectionEvidence::Reclaimed {
+            collection_id: Some(collection_id.clone()),
+            reason: "retention_expired".into(),
+        }
+    );
+    assert_eq!(
+        first.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Collected
+    );
+
+    // A later ticker sweep over the same already-reclaimed state must
+    // not rewrite lifecycle.json or advance the revision.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let _ = issue(
+        &fx.service,
+        "op-observe-retention-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    let second = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        second, first,
+        "repeated retention sweeps must be idempotent, not rewrite forever"
+    );
+
+    // Late collect after reclamation must not overwrite Reclaimed.
+    let late = issue(
+        &fx.service,
+        "op-collect-after-reclaim",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("late collect");
+    assert_eq!(late.result["status"], "unknown");
+    let after_late = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(after_late, first);
+
+    let ack = issue(
+        &fx.service,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["status"], "acknowledged");
+    let acked = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        acked.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Acknowledged
+    );
+    assert_eq!(acked.collection, first.collection);
+
+    // A late collect after acknowledgement cannot regress the phase or
+    // collection either.
+    let late_after_ack = issue(
+        &fx.service,
+        "op-collect-after-ack",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("late collect after ack");
+    assert_eq!(late_after_ack.result["status"], "unknown");
+    let unchanged = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(unchanged, acked);
+}
+
+/// #888 shadow: an observe during stop escalation must not regress a
+/// Stopping lifecycle back to Running or append RunningObserved after
+/// StopRequested.
+#[test]
+fn observe_during_stop_escalation_keeps_stopping_lifecycle_phase() {
+    let fx = fixture("lifecycle-stop-observe");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let mut config = launch_config(deadline);
+    config["stop_grace_ms"] = json!(50);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+    fx.port.set_survives_signal(leader, true);
+
+    let stop = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("request stop");
+    assert_eq!(stop.result["status"], "stop_requested");
+    let stopping = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        stopping.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopping
+    );
+
+    let observed = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(observed.result["status"], "running");
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopping,
+        "an observe during stop escalation must not regress Stopping to Running"
+    );
+    assert_eq!(after.interruption, stopping.interruption);
+    let kinds: Vec<_> = after.milestones.iter().map(|m| m.kind).collect();
+    let stop_idx = kinds
+        .iter()
+        .rposition(|k| {
+            *k == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopRequested
+        })
+        .expect("StopRequested milestone settled");
+    assert!(
+        !kinds[stop_idx + 1..]
+            .contains(&workloop_core::lifecycle_evidence::LifecycleMilestoneKind::RunningObserved),
+        "RunningObserved must never follow StopRequested: {kinds:?}"
+    );
+}
+
+/// #888 shadow: a known_not_started launch already settled the Refused
+/// phase; a later stopping of the prepared residue records its durable
+/// stop proof but must not overwrite the Refused lifecycle evidence.
+#[test]
+fn refused_launch_stays_refused_after_stop_proof() {
+    let fx = fixture("lifecycle-refused-stop");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Refused {
+        reason: "no capacity".into(),
+    });
+    let refused = lifecycle_start(&fx, &body, "op-start-1", &config, &prepared);
+    assert_eq!(refused.result["status"], "known_not_started");
+    let before = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Refused
+    );
+
+    let stop = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("request stop after refusal");
+    assert_eq!(stop.result["status"], "stopped");
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Refused,
+        "a stop proof over a refused launch must not regress Refused to Stopped"
+    );
+    assert!(!after.milestones.iter().any(|m| {
+        m.kind == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted
+    }));
+    let before_collect = after.clone();
+    let collect = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect-after-refused",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stop.receipt_digest}),
+    )
+    .expect("collect after refused");
+    let collect_status = collect.result["status"].as_str().unwrap_or("unknown");
+    assert!(
+        matches!(
+            collect_status,
+            "collected" | "incomplete" | "invalid" | "unknown" | "refused"
+        ),
+        "collect answers its closed status vocabulary: {collect_status}"
+    );
+    let after_collect = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after_collect, before_collect,
+        "late collection outcomes never mutate a launch-refused lifecycle record"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1300,6 +3031,154 @@ fn a_dead_leader_still_enforces_the_deadline_on_surviving_descendants() {
     let record = fx.state.request(REQUEST_ID).expect("read").expect("record");
     assert_eq!(record.state, "stopped");
     assert!(fx.port.signals().iter().any(|s| s.pgid == Some(leader)));
+}
+
+/// A recorded group id is ours only while its owner slot carries the
+/// recorded leader's start: once the tree is gone the number can be
+/// recycled by an unrelated process, and a record persisted across a
+/// restart is exactly the arbitrarily stale shape the deadline sweep
+/// escalates — an unverified `kill(-pgid)` would reach the foreign
+/// family. The owner slot attributes the group instead: no signal is
+/// delivered, yet the stale record still earns its stop proof and
+/// frees the execution slot.
+#[test]
+fn the_sweep_never_signals_a_recycled_process_group() {
+    let fx = fixture("recycled-group");
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    // The recorded tree is gone and the leader's number was recycled
+    // by an unrelated process — now the group leader of a family the
+    // launch never spawned (`recycle_as` makes it its own pgid).
+    fx.port.exit_all(0);
+    let foreign_dir = fx._dir.join("foreign");
+    std::fs::create_dir_all(&foreign_dir).expect("foreign dir");
+    fx.port.recycle_as(leader, "foreign-daemon", &foreign_dir);
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // The sweep escalates the stale record: the recycled group is
+    // attributed foreign, no signal reaches it, and the record still
+    // proves stopped and releases the execution slot.
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let record = fx.state.request(REQUEST_ID).expect("read").expect("record");
+    assert_eq!(record.state, "stopped");
+    assert!(
+        fx.port
+            .signals()
+            .iter()
+            .all(|s| s.pid != Some(leader) && s.pgid != Some(leader)),
+        "a recycled process group is foreign — no signal may reach it: {:?}",
+        fx.port.signals()
+    );
+}
+
+/// A group enumeration that cannot be read cannot authorize the
+/// group signal: with the process table unreadable the sweep must
+/// not `kill(-pgid)` — the recorded leader is still covered by
+/// `signal_verified`, and the stop proof waits for a readable table
+/// (fail-closed on both counts). Once the table reads again the
+/// sweep converges and the record proves stopped.
+#[test]
+fn the_sweep_does_not_signal_a_group_it_cannot_enumerate() {
+    let fx = fixture("group-enumeration-fails");
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    fx.port
+        .set_group_members_error(Some("process table unreadable".into()));
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert!(
+        fx.port.signals().iter().all(|s| s.pgid != Some(leader)),
+        "an unreadable group enumeration must never authorize kill(-pgid): {:?}",
+        fx.port.signals()
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "no stop proof on an unreadable table — the sweep retries"
+    );
+
+    // Verified per-identity signals already killed the leader; once
+    // the enumeration reads again the sweep converges and the record
+    // proves stopped.
+    fx.port.set_group_members_error(None);
+    let receipt = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+}
+
+/// The KILL phase gates the group signal on the same attribution as
+/// TERM: with the group recycled and a recorded descendant still
+/// running past the grace, escalation reaches only re-verified
+/// identities — the foreign family is never signalled, and the
+/// survivor keeps the record unproven.
+#[test]
+fn the_kill_phase_never_signals_a_recycled_process_group() {
+    let fx = fixture("recycled-group-kill");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    // A post-snapshot descendant still runs (the stop-time snapshot
+    // merge records it) while the group id was recycled by a foreign
+    // leader: TERM and KILL may reach only the recorded identities.
+    let child = fx.port.adopt_child(leader);
+    fx.port.set_survives_signal(child, true);
+    fx.port.exit(leader, 0);
+    let foreign_dir = fx._dir.join("foreign");
+    std::fs::create_dir_all(&foreign_dir).expect("foreign dir");
+    fx.port.recycle_as(leader, "foreign-daemon", &foreign_dir);
+
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stop_requested");
+    assert!(
+        fx.port.signals().iter().all(|s| s.pgid != Some(leader)),
+        "the KILL phase must not signal a recycled group: {:?}",
+        fx.port.signals()
+    );
+    assert!(
+        fx.port.signals().iter().any(|s| s.pid == Some(child)),
+        "a recorded survivor is still covered per-identity"
+    );
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live recorded member defeats the stop proof"
+    );
 }
 
 #[test]
@@ -2901,6 +4780,134 @@ fn a_proven_stop_advances_the_record_and_frees_the_slot() {
     let receipt = issue_command(&fx.service, &start2).expect("receipt");
     assert_eq!(receipt.result["status"], "started");
     assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// A `started` record bound to a dead incarnation must not hold the
+/// single execution slot past its sealed deadline: the sweep is the
+/// only removal path — every command to the orphaned record is refused
+/// `incarnation_mismatch`, so without enforcement the slot stays wedged
+/// until operator intervention (#758, production wedge behind #818).
+/// Before the deadline the conservative hold stands — the dead
+/// incarnation's writer may still be running inside its authorized
+/// interval.
+#[test]
+fn a_live_record_bound_to_a_dead_incarnation_releases_the_slot_at_expiry() {
+    let dir = test_dir("dead-incarnation-slot");
+    write_credentials(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service_a = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service boots");
+    let incarnation_a = service_a.incarnation().to_string();
+
+    // The first request starts under the first incarnation with a
+    // deadline that expires while the record is orphaned.
+    let deadline = now_seconds() + 3;
+    let config = launch_config(deadline);
+    let receipt = issue(
+        &service_a,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue(
+        &service_a,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+    drop(service_a);
+
+    // The reboot mints a fresh incarnation; the live record stays
+    // bound to the dead one. No command can inspect it — observe and
+    // request_stop never reach the runner's incarnation gate; the
+    // request-identity check refuses them first.
+    let service_b = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service reboots");
+    assert_ne!(service_b.incarnation(), incarnation_a);
+    let receipt =
+        issue(&service_b, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+
+    // A second request prepares under the live incarnation; its start
+    // is refused while the orphaned record sits inside its authorized
+    // deadline — the dead incarnation's writer may still be running.
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service_b)
+    };
+    let long_deadline = now_seconds() + 3600;
+    let config2 = launch_config(long_deadline);
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config2),
+    )
+    .expect("command");
+    let receipt = issue_command(&service_b, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let start2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service_b, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // Past the bound deadline the sweep enforces the orphaned record
+    // itself — the recorded identities are unauthorized runtime under
+    // any incarnation. The next handled command proves the stop,
+    // advances the record, and frees the slot.
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    port.push_plan(SpawnPlan::Resident);
+    let start2_retry = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2-retry",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service_b, &start2_retry).expect("receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the expired dead-incarnation record must not hold the slot"
+    );
+    let state = service_fixture_state(&dir);
+    let record = state.request(REQUEST_ID).expect("request").expect("record");
+    assert_eq!(record.state, "stopped");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("stop proof").is_some(),
+        "the sweep leaves a durable stop proof for the orphaned record"
+    );
 }
 
 #[cfg(unix)]
@@ -7803,6 +9810,106 @@ fn a_real_relay_listen_failure_records_unavailable_not_fail() {
     assert_eq!(entry.detail, "relay: listen-failed");
     assert_eq!(entry.exit_code, Some(2));
     drop(blocker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #854: the endpoint verifier obeys the typed exit-code contract
+/// opt-in, strips the reserved marker before executing, and records
+/// exit 2/3 as distinct non-verdict outcomes while legacy argv keeps
+/// every nonzero exit as `fail`.
+#[test]
+fn a_typed_exit_contract_marker_is_stripped_and_exit_2_3_record_distinct_outcomes() {
+    use workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN;
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyResultV1,
+        VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{self, VerifyRun};
+
+    let dir = test_dir("typed-exit-contract");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let typed = |code: &str| {
+        vec![
+            VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("exit {code}"),
+        ]
+    };
+    let declared = vec![
+        typed("0"),
+        typed("1"),
+        typed("2"),
+        typed("3"),
+        typed("4"),
+        vec!["sh".to_string(), "-c".to_string(), "exit 2".to_string()],
+    ];
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        argv: declared.clone(),
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec![],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = VerifyRun {
+        task_path,
+        workspace,
+        out_dir: out_dir.clone(),
+        enforcement: "hygiene".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(verify_run::run(&params), 0);
+    let bytes = std::fs::read(out_dir.join("verification.json")).unwrap();
+    let result = VerifyResultV1::parse(&bytes, 64).expect("the evidence validates");
+    assert_eq!(result.status, "complete");
+    assert_eq!(
+        result
+            .results
+            .iter()
+            .map(|r| r.outcome.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "pass",
+            "fail",
+            "insufficient",
+            "infrastructure_error",
+            "inconclusive",
+            "fail",
+        ]
+    );
+    assert_eq!(
+        result
+            .results
+            .iter()
+            .map(|r| r.argv.clone())
+            .collect::<Vec<_>>(),
+        declared,
+        "evidence carries the declared argv verbatim, marker included"
+    );
+    assert_eq!(result.results[2].exit_code, Some(2));
+    assert_eq!(result.results[3].exit_code, Some(3));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

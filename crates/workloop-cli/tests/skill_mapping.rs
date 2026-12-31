@@ -42,7 +42,8 @@ const NOW: i64 = 1_700_000_000;
 /// the setup rows (`init`, `check`, exercised with and without
 /// `--probe`) the walkthrough and the applicable matrix enumerate; the
 /// fourteen workflow operations below are U7.3's set plus
-/// `extend-budget` (#709) and `extend-fix-budget` (#769).
+/// `extend-budget` (#709), `extend-fix-budget` (#769), and
+/// `extend-transport-budget` (#579/#911).
 const DOCUMENTED_OPS: &[&str] = &[
     "init",
     "check",
@@ -55,6 +56,7 @@ const DOCUMENTED_OPS: &[&str] = &[
     "resume",
     "extend-budget",
     "extend-fix-budget",
+    "extend-transport-budget",
     "cancel",
     "acknowledge",
     "judge-findings",
@@ -947,6 +949,44 @@ fn scenario_release_judgment(root: &Path, path: Path_) -> Output {
     output_at(root, &as_refs(&args))
 }
 
+fn scenario_extend_transport_budget(root: &Path, path: Path_) -> Output {
+    let env = submit_at(
+        root,
+        "skill-eq-extend-transport-setup",
+        "extend transport work",
+    );
+    let work_id = env["work_id"].as_str().unwrap().to_string();
+    let md = skill_md();
+    let args = match path {
+        Path_::Skill => skill_args(
+            md,
+            "extend-transport-budget",
+            |_| true,
+            &[
+                ("<WORK_ID>", &work_id),
+                ("<N>", "1"),
+                ("<RETRIES>", "2"),
+                ("<TEXT>", "recorded reason"),
+                ("<KEY>", "skill-eq-extend-transport"),
+            ],
+        ),
+        Path_::Direct => vec![
+            "extend-transport-budget".into(),
+            "--work".into(),
+            work_id,
+            "--expected-version".into(),
+            "1".into(),
+            "--retries".into(),
+            "2".into(),
+            "--rationale".into(),
+            "recorded reason".into(),
+            "--idempotency-key".into(),
+            "skill-eq-extend-transport".into(),
+        ],
+    };
+    output_at(root, &as_refs(&args))
+}
+
 fn scenario_command_result(root: &Path, path: Path_) -> Output {
     submit_at(root, "skill-eq-recover", "recover work");
     let md = skill_md();
@@ -981,6 +1021,11 @@ fn every_documented_operation_maps_one_to_one_through_both_paths() {
     assert_paths_agree(
         "extend-fix-budget",
         scenario_extend_fix_budget,
+        Expect::Accepted,
+    );
+    assert_paths_agree(
+        "extend-transport-budget",
+        scenario_extend_transport_budget,
         Expect::Accepted,
     );
     assert_paths_agree("cancel", scenario_cancel, Expect::Accepted);

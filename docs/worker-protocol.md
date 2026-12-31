@@ -66,7 +66,7 @@ starts no namespace sandbox, writes no request file, and binds no out
 directory. The fixture and contract Workers are exercised
 through their test modes, not through this transport.
 
-`describe` is effect-free from the worker's perspective: it prints the adapter's `WorkerCapabilities` and runtime version, and is run at setup validation and before dispatch to bind the exact declaration into the Invocation request. It is still a spawned process, so it runs through the supervisor's process-control port in its own process group with a bounded wait; a wedged probe is killed with its group. `describe` is fail-closed: when the probe does not answer with a declaration — spawn refused, bound elapsed, non-zero exit, unparseable body, or no adapter identity — the adapter is not selectable and no synthetic declaration is compared or dispatched on. The request is refused as `adapter.declaration_unavailable`, a configuration repair that never masquerades as a version mismatch or an empty capability surface. A request whose Execution can no longer launch is never probed at all.
+`describe` is effect-free from the worker's perspective: it prints the adapter's `WorkerCapabilities` and runtime version, and is run at setup validation and before dispatch to bind the exact declaration into the Invocation request. It is still a spawned process, so it runs through the supervisor's process-control port in its own process group with a bounded wait; a wedged probe is killed with its group. `describe` is fail-closed: when the probe does not answer with a declaration — spawn refused, bound elapsed, non-zero exit, unparseable body, or no adapter identity — the adapter is not selectable and no synthetic declaration is compared or dispatched on. The request is refused as `adapter.declaration_unavailable`, a configuration repair that never masquerades as a version mismatch or an empty capability surface. The refusal distinguishes `probe_timeout` (a bound-elapsed probe sub-probe, transient environmental readiness that is retried with bounded backoff inside the single-source describe budget) from `declaration_failed` (a deterministic non-zero/parse/shape/spawn refusal); both stay fail-closed, and a timeout retry never turns into a reduced capability declaration or bypasses the stored-binding check (#810). A request whose Execution can no longer launch is never probed at all.
 
 | Path inside the sandbox | Owner and mode | Contents |
 | --- | --- | --- |
@@ -273,8 +273,12 @@ the produced sweep drops the slot from the index — while any other
 pre-run entry remains repository content it never rewrites: a
 non-manifest payload, a body beyond the probe bound, or a non-file
 entry such as a symlink, whose blob body is link-target text and
-never manifest evidence (the local
-`Unfulfillable` collision applies unchanged). The slot's class is
+never manifest evidence (the supervisor's
+local finish/recovery classification in `artifact_fact` applies
+unchanged to non-manifest bytes as `Unfulfillable`, while a tracked
+manifest-shaped entry there classifies as supersede-able
+`ManifestDebris` — the collection-side evidence-binding check keeps
+`Unfulfillable` for any non-`Bound` blob, #826). The slot's class is
 decided by the pre-run HEAD tree, never the runtime-writable
 workspace file, the index, or post-run HEAD: the runtime controls
 all three, and letting any of them classify the slot would let an
@@ -311,9 +315,12 @@ verdict is orchestrator-retryable rather than terminal: the
 empty-produce requeue re-drives the producing role under the ordinary
 admission seam, and the retried request carries the bounded evidence
 as a marked `commit-screen-refusal:` `constraints` entry ([v0.3
-contract](v0.3.md) §4, §6.2). A `commit_screen_refused` under any
-other status is a malformed report, and any other `failed` reason
-keeps the terminal `worker_report_failure` settle.
+contract](v0.3.md) §4, §6.2). An `absent` successor left no report
+and consumed no verdict, so the evidence falls back to the newest
+report-bearing producing Invocation within a bounded lookback (#879).
+A `commit_screen_refused` under any other status is a malformed
+report, and any other `failed` reason keeps the terminal
+`worker_report_failure` settle.
 
 ### Ownership
 
@@ -329,7 +336,7 @@ The workspace's own git config, hooks, and attributes are never executed by trus
 
 ### Fetch direction and trust boundary
 
-The export-transport decision rejects a direct fetch **only for exporting objects out of the runtime-controlled worker workspace**. `build_staging` (workspace materialization) reads the opposite direction, and both of its sources are inside the installation's trust boundary: `RepositorySource.path` is the operator-configured local mirror (the dispatch profile's `source_path`), never the worker workspace, and the handoff repository is installation-owned and contains only verified imported objects. A local-path fetch does spawn `git-upload-pack` inside the source and that server reads its repository's own `.git/config`. Git strips the client's `-c` parameters (`GIT_CONFIG_PARAMETERS`) and environment-scope config (`GIT_CONFIG_COUNT`) from the spawned server's environment before it execs, so the workspace's `-c` hardening — including the `core.alternateRefsCommand=/bin/false` override in `GIT_CONFIG_ARGS` — governs only the staging repository's own git invocations and cannot unset the spawned server's repo-local keys. R317 is still satisfied because neither source is an untrusted revision's repository: the untrusted workspace is only ever exported from as plain bundle data, never trusted as a fetch source.
+  The export-transport decision rejects a direct fetch **only for exporting objects out of the runtime-controlled worker workspace**. `build_staging` (workspace materialization) reads the opposite direction, and both of its sources are inside the installation's trust boundary: `RepositorySource.path` is the operator-configured local mirror (the dispatch profile's `source_path`), never the worker workspace, and the handoff repository is installation-owned and contains only verified imported objects. A local-path fetch does spawn `git-upload-pack` inside the source and that server reads its repository's own `.git/config`. Git strips the client's `-c` parameters (`GIT_CONFIG_PARAMETERS`) and environment-scope config (`GIT_CONFIG_COUNT`) from the spawned server's environment before it execs, so the workspace's `-c` hardening — including the `core.alternateRefsCommand=/bin/false` override in `GIT_CONFIG_ARGS` — governs only the staging repository's own git invocations and cannot unset the spawned server's repo-local keys. R317 is still satisfied because neither source is an untrusted revision's repository: the untrusted workspace is only ever exported from as plain bundle data, never trusted as a fetch source. When a bound base, produced commit, or conflict target is absent from the mirror, workspace preparation may run one bounded refresh pass against that operator-owned mirror's own `origin` remote (#848): an advertised-ref fetch plus a raw-object fetch for each missing bound object, sharing one 30 s fetch ceiling, bounded by a 160 s per-mirror lock wait (an in-process mutex plus an exclusive `flock` on a lock file in the mirror's resolved common git dir, resolving a gitfile checkout's `gitdir:` target and its `commondir` pointer, and covering the 30 s fetch ceiling plus each timed-out invocation's two 2 s teardown drain waits) and a 5 s ceiling per local git check, run coordinator-side with hooks and fsmonitor disabled, the operator's `gh auth git-credential` helper pinned, and only the https and file transports admitted; the Worker never sees the mirror, its remote URL, or the helper's credentials. A Work's first Coding request additionally resolves its immutable base from the mirror's refreshed target ref (#869); a later Coding request for the same Work (retry, resume, or empty-produce re-drive) reuses the base already frozen in its newest prior Coding request body instead of re-resolving a moved target (a bodyless legacy v1 Coding history reuses the live `ws-<work>` receipt base when present, otherwise the newest acknowledged handoff base; when neither records a base and a non-empty or unreadable managed workspace exists it refuses `request.base_unavailable`, and only with no recorded base plus absent/empty workspace content or an unavailable workspace root does the first v2 base resolve fresh). For the first resolution: the request deadline and the closed-envelope validation run before any external base resolution, so an already-expired or invalid request refuses `request.invalid` without fetching or mutating the mirror. With an `origin` remote configured, one bounded fetch of `refs/heads/*:refs/remotes/origin/*` runs under the same hardened configuration and per-mirror lock, the target branch is named by the Work's adopted change binding — an unusable recorded target-branch hint refuses rather than falling back to another branch — the mirror's `origin/HEAD`, its checked-out branch when a matching remote ref exists, or its declared branches (preferring `main`, else requiring exactly one); git-valid branch components carrying characters such as `+`, `@`, or `refs/…`-looking names are accepted after the literal ref prefix is added. The resolved commit is advanced into and verified against the mirror's `HEAD` and frozen into the durable request body. A configured-but-unusable origin (a non-zero probe, an empty/missing URL, or an exit-2 probe with `remote.origin.*` keys present) refuses `request.base_unavailable` as a failed origin probe rather than reading as no remote; only a truly unconfigured remote skips the fetch. A fetch, resolution, or update failure refuses `request.base_unavailable` with a bounded diagnostic — never a silent fallback to an older cached ref or the mirror `HEAD`. Later target movement never rewrites an existing Work's recorded base, and workspace staging verifies `refs/heads/taisan-base` equals the pinned base. Mirror `HEAD`/branch updates compare-and-swap against the HEAD observed under the lock before the refresh/resolution window so an external advancement refuses rather than regressing `HEAD`; an unborn detached HEAD that cannot supply a comparable old object refuses alignment rather than issuing an unguarded update. A failed or skipped refresh is reported as a bounded, single-line diagnostic naming the stage and a credential-free detail — a bounded git error excerpt or timeout reason for a failed fetch, or the bounded skip reason (lock contention, unconfigured origin) — with URL/userinfo-shaped tokens and the mirror's own origin URL and path redacted, in the durable `LaunchRefused` observation and the refusal detail (#867); the mirror is not periodically refreshed — on-demand refresh at preparation is the only bound-object correctness requirement.
 
 What the spawned server does read is the trusted source's repository-local configuration. Most of it is non-executable (`uploadpack.allowFilter`, `uploadpack.allowTipSHA1InWant`, and similar), but exec-capable keys such as `core.alternateRefsCommand` can also be honored when the source configures alternates. That is acceptable because both sources are installation-controlled — the operator's mirror and the installation-owned handoff repository — so their configuration sits inside the same trust boundary as the objects fetched from them and is not attacker-controlled input. Git also ignores `uploadpack.packObjectsHook` from a repository's own `.git/config` on every release that provides the hook, but the direct fetch is safe because of the trust boundary, not because of a minimum git version; this is stated in a comment at both fetch arms. The fetch transport itself is unchanged: `build_staging` keeps the direct `git fetch` and does not rewrite it as bundle-as-data.
 
@@ -357,6 +364,79 @@ Durable acknowledgement means the store row is `acknowledged` **and** the ref re
 
 Each recovery attempt counts against the existing artifact-recovery bound (3 attempts / 30 min by default), not `max_invocations`. A writer that may still be alive blocks export entirely.
 
+### Durable invocation lifecycle evidence (#888)
+
+Abnormal termination must leave more than the final report and artifact. The
+supervisor and a remote executor endpoint therefore persist one bounded,
+credential-free `taisan.invocation.lifecycle/1` record per Invocation,
+incrementally at meaningful transitions (prepared, start intent, process
+spawned, running progress, report/log/handoff observed, stop requested,
+deadline enforced, exit observed, stop proof, collection, acknowledgement,
+executor restart). The record carries the Invocation identity, role and task
+kind, process identity, observed start time, lifecycle phase, bounded
+milestone history (last meaningful progress), explicit exit-status / signal /
+timeout states (`unknown` when unobtainable), interruption evidence, report
+and log presence, artifact custody state, and collection/recovery state.
+
+The endpoint writes the sealed record under its request directory
+(`lifecycle.json`) before an effect-bearing transition is treated as settled,
+retains it as durable metadata through acknowledgement/body reclamation and
+retention (#336), and attaches the bounded snapshot to worker operation
+receipts. The coordinator persists the snapshot as an observation when it
+reconciles receipts only after validating every bounded schema field and
+checking that the embedded request, invocation, execution, work, role, task
+kind, bound incarnation, and observer endpoint/incarnation identity match the
+receipt, request, and recorded executor-binding invocation identity (a pending
+dispatch receipt persists without an Invocation row; dispatch's consume commit
+later dedupes the same snapshot by digest); identical snapshots dedupe by digest.
+Lifecycle snapshots carried by dispatch inline and chunked prepare receipts,
+start receipts before the consume commit, chunked collect transfer leg receipts
+(declare, chunk, and finalize), acknowledge receipts, and non-adopted
+different-incarnation observe probes are persisted the same way. Coordinator
+lifecycle persistence is diagnostic-only on every receipt path: a failed
+lifecycle observation insert degrades to missing evidence and never aborts
+reconcile receipt handling, stop-proof adoption, collection, or
+acknowledgement. A durable stop proof is terminal lifecycle authority; replay
+and executor restart repair nonterminal lifecycle evidence to Stopped before
+any restart-observation update. Leader exit with surviving recorded
+descendants is not final exit: output absence and artifact custody stay open
+until every recorded identity stops, and a later present handoff repairs a
+prior Missing custody state once. The endpoint omits the supplemental lifecycle
+member when attaching it would overflow `MAX_RECEIPT_BYTES`, so a near-bound
+valid result keeps its original verdict. A
+worker-planted `out/objects.bundle` is never collected or reported as object
+bundle custody; only the executor-owned request-directory bundle named by the
+actual collection item set is observed. The local supervisor writes the same
+snapshot shape directly to the observation log and aggregates artifact
+custody across the complete required-artifact set; a lifecycle read or write
+failure degrades to missing evidence and never aborts launch, stop, or finish
+processing. Terminal local lifecycle evidence commits before the terminal
+process observation, is idempotent across a finish retry, and the child is
+reaped immediately once the terminal process observation commits. While a worker runs, each
+output member records only its first observed state (presence or unsafe
+class); final exit settles the full inventory, so worker-controlled byte
+growth or file-type churn cannot append lifecycle evidence on every poll. An
+observe landing during stop escalation or after settlement never regresses
+the lifecycle phase back to `running`; a terminal launch-refused record is
+never mutated by later stop proof, collection, acknowledgement, or reclamation
+outcomes, an acknowledged collection's recorded identity and digest are
+settled evidence that a late retention reclamation never overwrites, and a
+transition back to `running`
+clears stale start-outcome or prior-exit termination evidence to the pending
+state while retaining earlier milestones in bounded history. Deadline enforcement preserves an
+existing ExecutorRestart interruption class while recording explicit timeout
+evidence and the DeadlineEnforced milestone, keeping the restart class through
+settlement.
+Report/log content, credentials, argv, and workspace bytes never enter the
+record — only bounded identities, closed tokens, timestamps, sizes, and
+durations.
+
+Lifecycle evidence is diagnostic evidence only. It never satisfies a gate,
+never replaces writer-stop proof, never binds an artifact, and never relaxes
+artifact-recovery or retention bounds. Missing lifecycle evidence is never
+read as success; a corrupt sealed record fails closed rather than reading as
+absent.
+
 ### Evidence validity
 
 | Evidence | Absent | Valid for the exact schema/identity/revision | Invalid (retain record and reason) |
@@ -368,7 +448,7 @@ Each recovery attempt counts against the existing artifact-recovery bound (3 att
 | Workspace commit | Branch unchanged: `nothing_produced` for Coding/Fix | Descends from `base`, on the managed branch | Not a descendant, different branch, or history rewrite below `base`: invalid artifact |
 | Export bundle | Absent: re-export within bounds | `bundle verify` passes and contains `produced` | Corrupt or contains unexpected refs: discard and re-export; repeated corruption becomes invalid |
 | Handoff ref / acknowledgement | Absent: no publication, no verification | Ref equals `produced`; manifest digest matches the row | Ref differs, digest differs, or connectivity fails: invalid, never published |
-| `VerificationResult` | Not yet run: requirement pending | Argv, environment profile, artifact, and commit exact; completed | Different artifact/argv/profile, or runner killed: `Inconclusive` or invalid, never passing |
+| `VerificationResult` | Not yet run: requirement pending | Argv, environment profile, artifact, and commit exact; completed (`Pass`/`Fail`, or typed-contract `Insufficient`/`InfrastructureError`) | Different artifact/argv/profile, or runner killed: `Inconclusive` or invalid, never passing; `Insufficient`/`InfrastructureError` are never a violation and never proof |
 | Capability declaration | `describe` fails: adapter not selectable (`adapter.declaration_unavailable`, fail-closed — no synthetic declaration is compared) | Fresh `describe` of the bound argv matches the request's stored binding field-for-field | Per-field mismatch with the stored request binding: configuration repair, no start, terminal for that binding (abandon and re-issue under a new request) |
 | Isolation preflight | Not run: dispatch refused | All probes pass for this profile | Any probe fails: dispatch refused with repair prerequisite |
 | Stop proof | Not established: `uncertain` | Every recorded identity stopped, namespace init gone | Contradictory inspection: `uncertain`, Attention after threshold |
@@ -385,6 +465,7 @@ The reference adapter declares `checkpoints: WorkspaceCommits`: WIP that the run
 2. Run that argv in the recorded verification sandbox profile. Tracked source inputs are read-only. Build outputs and temporary files use separate per-command writable directories that cannot shadow tracked inputs. The out directory is per-command, there are no runtime credentials, and the same PID namespace stop rules apply. A command requiring source mutation is incompatible with this profile and needs an explicit validated profile decision; its result cannot silently certify the original commit.
 3. Egress: denied by default. The effective allowlist for a command is the installation-level verification allowlist plus the egress hosts the Work declared in `required_capabilities` at admission — enforced through the same CONNECT-proxy mechanism, CONNECT-only on port 443 with DNS resolved by the proxy, TLS uninspected. The allowlist never contains model-API hosts, and its digest is part of the recorded environment identity. A command needing an undeclared host fails; a Work that needs hosts it did not declare is an admission gap, never a reason to open the network silently.
 4. Record `VerificationResult{requirement, artifact, commit, argv, environment: profile digest, result, output}` with bounded output. A timeout or a killed runner is `Inconclusive`, never `Failed` with an invented exit code and never `Passed`.
+5. **Exit-code contract (#854).** A declared argv whose exact first element is the reserved marker `taisan-verify-exit-contract=v1` opts into the typed exit-code contract. The marker is stripped before execution on both the local and the endpoint runner; the declared argv (marker included) stays verbatim in `verification_argv[N]`, command-set/argv digests, proof binding, `VerifyTaskV1.argv`, and recorded evidence. Exit codes then map as: `0` → `Pass`, `1` → `Fail`, `2` → `Insufficient` (verification input/target insufficiency), `3` → `InfrastructureError` (verifier infrastructure failure), any other nonzero exit → `Inconclusive` (outside the declared contract); signal/timeout/spawn failure/typed refusal stay `Inconclusive`. Every argv without the exact leading marker keeps the legacy contract (`0` → `Pass`, any nonzero → `Fail`). Only `Pass` satisfies `proof.mechanical`; `Insufficient` and `InfrastructureError` are typed non-verdicts that record distinct repair dispositions, never an invariant violation and never a pass, and hold no finality over their binding — the slot stays re-runnable so a post-repair re-verification's verdict supersedes them. A marker with no following command is a `verify_task.invalid` wire refusal (and a local `Inconclusive`). The endpoint `VerifyCommandEvidence.outcome` closed set adds `insufficient` and `infrastructure_error`; the collector records them under the parsed resolved environment digest, while `unavailable` keeps the operational bound marker. Existing commands without the marker are unaffected; see [mechanical-proof-decision.md §8m](mechanical-proof-decision.md#8m-typed-exit-code-contract-854) for deployment ordering and rollback.
 
 The runner is a supervised effect of the CLI loop, not a Worker Invocation; it is bounded by its own per-command timeout and the Execution deadline.
 

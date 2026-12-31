@@ -287,6 +287,7 @@ fn remote_supervisor_bounded(
         remote_verify: None,
     })
     .with_v2_dispatch(V2Dispatch {
+        workspace_root: None,
         bodies: rig.bodies.clone(),
         sources: vec![RepositorySource {
             repository: repo(),

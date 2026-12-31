@@ -134,6 +134,7 @@ fn proposal(
         intent: fact.title.clone(),
         constraints: request.task_constraints.clone(),
         verification_argv: request.verification_argv.clone(),
+        additional_verification_argv: request.additional_verification_argv.clone(),
         verification_writable_paths: request.verification_writable_paths.clone(),
     };
     let source = SourceBinding {

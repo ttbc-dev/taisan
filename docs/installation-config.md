@@ -16,7 +16,7 @@ selection and changes no runtime by itself. It consumes #50's identity/binding m
 | Installation layout | XDG split: `~/.config/taisan/config.toml` for configuration, `~/.local/share/taisan/` for state (store, CAS bodies, workspaces, out directories, handoff repository) |
 | Rotation boundary | Same-actor credential renewal (updated `credential_ref` resolving to the same verified actor) is permitted and never retargets existing Work or unresolved effects. Actor replacement is a binding change: existing Work keeps its original binding; the new actor applies to new Work only. Unresolved effects always reconcile under the original actor/binding |
 | Source machinery | Source-repo automation mechanisms — webhook/cron/launchd routes, tunnels, installer convergence, remote operator control — are omitted. Their retained obligations are re-modelled onto configuration validation, preflight, fail-closed defaults, and secret hygiene |
-| Setup contract | `init` scaffolds a validated profile only from observed evidence and never fabricates identity; `check` runs an ordered read-only fail-closed preflight |
+| Setup contract | `init` scaffolds a validated profile only from observed evidence and never fabricates identity; `check` runs an ordered fail-closed preflight that leaves the store and remote state untouched — its only writes are the probe stage's sanctioned evidence maintenance (a passing probe refreshes `identity_evidence`, a failing probe clears the readiness marker, and when an evidence write fails the run records a bounded invalidation marker in the state root) |
 
 ## Installation layout
 
@@ -60,10 +60,10 @@ host = "h1"
 actor = "taisan-publisher"            # verified adapter-side actor identity
 credential_ref = "env:TAISAN_GH_TOKEN"
 
-[roles.review]                        # recommended: a distinct reviewer identity
+[roles.review]                        # review App identity for review effects and verdict publication
 host = "h1"
-actor = "taisan-reviewer"
-credential_ref = "file:/home/user/.secrets/taisan-review.token"
+actor = "coding-worker-shadow-review[bot]"  # the App slug's GitHub bot login
+credential_ref = "command:/path/to/mint-app-token.py"  # mints the review App installation token envelope
 
 [roles.discussion]
 host = "h1"
@@ -98,7 +98,7 @@ publication = ["repository_read", "branch_read", "push_ref",
                "change_request_read", "change_request_create",
                "change_request_update", "comment_write", "ready"]
 review      = ["repository_read", "branch_read", "review_feedback",
-               "inline_comment", "thread_reply", "thread_resolve"]
+               "thread_reply", "thread_resolve", "comment_write"]
 discussion  = ["comment_read", "comment_write"]
 
 [recovery]  # keys defined by recovery-policy.md; defaults apply when omitted
@@ -110,6 +110,15 @@ max_repositories_per_tick = 4          # repositories serviced per pass; the tai
 max_pulls_per_repository = 16          # open PRs serviced per repository per pass
                                        # (the D7 Work-wide arm bound is review_arm.max_arms_per_change; past it emits record dropped{bound} + Attention)
 
+[maintenance]                          # optional: per-tick maintenance-class sub-budgets in seconds (#329)
+source_refresh_seconds = 30            # phase 1 source refresh
+review_coverage_seconds = 15           # phase 2 review coverage reconciler
+host_outbox_seconds = 15               # phase 5 outbox reconcile+apply
+arm_revisit_seconds = 10               # deferred-arm revisit leg inside the timed sweep
+recovery_scheduling_seconds = 10       # phase 7 recovery-intent scheduling
+retention_sweep_seconds = 15           # phase 8 retention sweep
+attention_derivation_seconds = 10      # phase 9 Attention derivation
+
 [selector]                             # optional: its presence selects alternate admission
 adapter = "issue-scan"                 # selector adapter identity stamped on proposals
 policy_revision = 3                    # revision of the policy document, part of proposal identity
@@ -118,6 +127,7 @@ excluded = ["team/tool:137"]          # repo:number issues never selected (match
 max_proposals = 10                     # bound on proposals per selector run
 task_constraints = []                  # carried into every proposal's task input
 verification_argv = []                 # carried into every proposal's task input
+additional_verification_argv = []      # #855: additional command vectors after the primary command; order is semantic
 verification_writable_paths = []       # #672: writable-path declaration every proposal's spec carries; absent keeps read-only verification
 required_permissions = []              # declared on proposals, never expanded
 
@@ -132,6 +142,7 @@ adapter = "public-issue-selector"      # selector adapter identity bound into ev
 selector_version = 1                   # selection-semantics version, part of request identity
 policy_revision = 1                    # policy document revision, part of proposal identity
 argv = ["public-issue-selector", "select", "--github-endpoint", "https://api.github.com"]  # direct exec vector; never through a shell
+# additional_verification_argv = []  # #855: additional command vectors after verification_argv; order is semantic
 # verification_writable_paths = []     # #672: request member; absent declares no writable output area
 ```
 
@@ -149,9 +160,11 @@ Validation rules:
 - The `[selector]` section selects the alternate admission path. Its absence means manual submission only — the selector holds no default authority — and its unavailability must not block manual submission or existing Work. Every identity string inside it (adapter id, repository ids, issue references) is validated when the policy is resolved for a selector run, and unknown keys are refused rather than defaulted past, so a misspelled key surfaces as the bounded error instead of a silently degraded policy. An unparseable or unknown-keyed section is a bounded config error for that path only — validation deliberately does not gate config loading, so a malformed section cannot take manual submission down with it. An `excluded` `repo:number` entry matches a fact's opaque IssueId or its repository-scoped display number.
 - The `[intake]` section (v0.2, #211) configures scheduled and one-shot selector intake through the argv adapter protocol of [selector protocol](selector-protocol.md). Its absence means automatic intake disabled with the documented defaults — interval 30 minutes, timeout 120 seconds, pending-queue limit 10 Work — and a pre-v0.2 profile loads unchanged. `enabled = true` requires a complete `[intake.selector]` binding; the reverse is not required, because `pending_queue_limit` is an installation-wide admission bound that applies to manual `submit` whether or not any selector is configured. Exactly one selector binding exists per installation: duplicate keys, unknown fields, and multiple selector declarations are refused structurally. `argv` follows the protocol bounds — 1–64 nonempty strings, at most 4,096 bytes each and 16,384 bytes total, no NUL or control characters — and launches directly without shell expansion. `interval_minutes` is a positive whole number of minutes; `timeout_seconds` is a positive integer at most 300 so the request deadline stays inside the protocol's 300,000 ms bound; `pending_queue_limit` is a positive integer. Zero, negative, fractional, and unit-suffixed values are load errors — never silently "unlimited". The section carries no credential references: the selector inherits source-read authority from `use = "source"`/`publication` repositories and resolves credentials only at the adapter boundary. Changed intake content yields a new settings revision — a digest of the complete validated section — while identical content keeps the revision; reload and due-time semantics are owned by the [execution loop](execution-loop.md#intake-scheduling). Intake settings govern new admission only: an accepted Work keeps its recorded binding, budgets, and unresolved effects across every reload.
 - The `[reconcile]` section bounds the `review_coverage` phase of `run_pass` ([review-arming contract](review-arming.md) §6, D5/D7). Its absence keeps the documented defaults over the installation's managed repository set — the bound repository plus the selector allowlist; an explicit `repositories` list narrows enumeration to the named ids, and an empty list scans nothing. Unknown keys in the section are refused at load, and every bound must be positive — zero is never silently "unlimited". A repository id that does not resolve on the installation host is reported, not fatal. Semantic validation runs once when `run` builds its pass settings, and the result is held so a malformed `[reconcile]` — or a malformed `[selector]` the managed-set default resolves through — surfaces every pass as a bounded `config_error` the coverage phase reports as `skipped` with the recorded reason, the same isolation the `propose` boundary applies to a bad selector section. It never aborts the pass or blocks `run` startup, and a scoped `--work` pass never consults the value. The load-time refusal stands apart: an unknown key fails the whole config load at `run` startup, so a misspelled bound can never silently degrade to a default.
+- The `[maintenance]` section (#329) carries the per-tick sub-budgets — seconds of wall clock — under which each maintenance class inside a pass runs before it defers its remainder to the next pass's fresh window ([execution loop](execution-loop.md#loop-model)): `source_refresh_seconds`, `review_coverage_seconds`, `host_outbox_seconds`, `arm_revisit_seconds`, `recovery_scheduling_seconds`, `retention_sweep_seconds`, `attention_derivation_seconds`. Its absence binds the documented defaults (30/15/15/10/10/15/10 s); a partial section fills its missing keys from the same defaults. Unknown keys fail the whole config load at `run` startup, and every value must be a positive whole number of seconds — a zero is refused when `run` resolves its pass settings, never silently "unlimited", and a value that cannot be added to a signed wall-clock read is refused the same way. The bound applies inside the slot the tick deadline already grants: a class window can only tighten a phase's slice, never extend it past `tick.deadline` — `attention_derivation_seconds` alone is the exception, since the ungated derivation always runs and its budget is a fresh slice measured from the phase's own start — and a window a starvation-bound escalation grants is exempt from the sub-budget so the bound's guarantee stands. The dispatch-admission and in-flight-supervision phases take no class — ready dispatch is never sub-budgeted — and a scoped `--work` pass consults no budgets. In phase 1 the class window bounds the whole refresh item — remote read, immutable snapshot retention, and observation ingest — because each completed issue read retains its snapshot through the host adapter's retention callback before its observation is ingested; a class cut therefore lands between complete items and leaves no ingested observation without its retained snapshot.
 - The `placement.endpoint.limits` table on the installation record (remote executor, #670) carries the per-request transfer bounds this endpoint admits: `max_input_bytes`, `max_output_bytes`, `max_item_count`, `operation_timeout_ms` — each optional, each defaulting to the documented `ExecutorLimits` values (64 MiB input, 16 MiB output, 4096 items, 120 s operation timeout), and refused at the dispatch boundary when present-but-zero; an absent table binds the defaults unchanged, and an absurdly large value is the operator's explicit choice, admitted deliberately — the endpoint's own storage bound still refuses impossible capacity at `prepare`. The configured bounds are also the memory envelope a single request may force: the endpoint measures each member's size before allocating for it, and the chunked pull streams bounded slices rather than whole bodies, so a generous `max_output_bytes` raises the per-request memory the operator permits — never beyond the sealed value, and never multiplied across requests. The resolved limits seal into the durable `PlacementBinding` every request mints under, so a later bound change applies only to requests admitted — or formally `retry`ed — after it; retained requests and bindings replay under their sealed values and are never mutated in place. `limits` follows the section's `deny_unknown_fields` rule: a misspelled key refuses rather than binding silently-absent.
 - `[[verification_dependency_mounts]]` entries (#672) declare installation-owned read-only dependency inputs for contained verification. At most 8 entries; `tree_path` and `key_file` are relative in-tree paths under the writable-path grammar (no absolute paths, no `.`/`..`/empty components, no `.git`, no NUL, ≤512 bytes each), `source_root` is an absolute path that is not itself a symlink, and no two `tree_path` values may equal or nest. The resolved mount is `<source_root>/<sha256("verify-dep-key:" + key_file bytes)>/<tree_path>` — the provisioned subtree a missing key leaves unmounted, never a partial or guessed source.
 - The `verification_writable_paths` key on `[selector]` and `[intake.selector]` (#672) carries the spec's writable-path declaration into every proposal/request through the same shared grammar — at most 8 normalized relative in-tree paths, 1–512 bytes each, no duplicates or ancestor/descendant nesting. Absent or empty declares no writable output area, and a malformed entry is a bounded config error, never silently normalized.
+- The `additional_verification_argv` key on `[selector]` and `[intake.selector]` (#855) declares additional verification command vectors appended after the primary `verification_argv` command in every admitted spec: `verification_argv[0]` is the primary command and the additional entries fill slots 1..N in declared order, so a proof-bound invariant requirement such as `verification_argv[2]` names an exact command. At most 8 additional commands, each under the selector protocol's argv bounds (1–64 nonempty strings, 4,096 bytes each, 16,384 bytes total); a nonempty list requires a nonempty primary `verification_argv`. The declared total — the primary command (slot 0 when non-empty) plus the additional entries — must also fit the installation record's `worker_dispatch.budget.max_verification_commands` whenever the record declares `worker_dispatch`: the Worker request validates the spec's command count against that budget, so a declaration exceeding it could only admit Work that fails every dispatch (`request.invalid`). The mismatch is refused at the configuration boundary instead — a bounded config error when the `[selector]` policy resolves, and a suppressed tick diagnostic (or manual-intake config error) on the `[intake.selector]` path, whose profile is cross-checked against the record's budget at the intake launch boundary. Absent or empty keeps pre-#855 request bytes, proposal identity, and intake settings revision unchanged. On the intake path the list is emitted on the selector request only when declared and must be echoed verbatim by the adapter; on the in-installation selector path it joins proposal identity only when declared.
 - Configuration edits apply to new Work. Accepted Work retains its saved binding and effective policy (unchanged from #50/#51 semantics); a config reload cannot retarget live Work or unresolved effects. Switching the `[selector]` section in or out changes only which admission path new submissions take — it never rebinds existing Work.
 
 ## v0.3 operational profile (target schema revision 2)
@@ -228,7 +241,18 @@ or `<db-stem>.config.json` beside `--db` — which carries the host
 binding (`adapter`, `host_instance`, `repository`, `host_actors`,
 `capabilities`, `contract_version` — all required at load), the actor
 binding, `capacity`, `worker_argv`, `worker_isolation_profile`,
-`workspace_root`, `allowed_effects`, the runtime-boundary keys
+`workspace_root`, `allowed_effects`, the optional per-role capability
+floor `capabilities_required` (#321 — the runtime counterpart of the
+profile's `[capabilities.required]` table: launch-side gates compose
+each role's list with the lane's structural minimum, so a deployment
+extends what a bound identity must prove and never weakens what the
+lane's effects mechanically need; absent entries mean no configured
+floor, and names outside the closed host-capability vocabulary refuse
+at read — as do names whose only contract operation can never be
+implemented (`approve`, `request_changes`, `inline_comment`; the
+reconciliation is recorded in
+[required-capability-reconciliation](required-capability-reconciliation.md)),
+the runtime-boundary keys
 `worker_credential_ref`, `worker_provider_config`, and
 `worker_model_api_hosts`, the verification-boundary keys
 `verification_toolchain`, `verification_cache_paths`, and
@@ -252,7 +276,7 @@ supervisor composition — its malformed invariant-set declarations
 additionally refuse `submit`/`adopt` as `configuration_invalid`
 rather than stamping a spec under a set that failed validation
 (structural errors still fail at load) — and the
-`budget`/`policy`/`retention`/`loop` overrides. The profile's
+`budget`/`policy`/`retention`/`loop`/`maintenance` overrides. The profile's
 `[worker]` section is the declaration `check` stage 5 validates;
 `worker_argv` in the installation record is the launch source
 `taisan run` binds. The boundary keys name references and host
@@ -262,8 +286,9 @@ and never enter the record's consumers beyond the staged
 credential and deny-all Worker egress. The guide's
 [two-file section](v0.2.md#two-files-the-profile-and-the-installation-record)
 documents the reconciliation an operator performs; `check --probe`
-requests the opt-in adapter capability stage but no probe backend is
-wired into this runtime yet, so that stage fails closed
+requests the opt-in adapter capability stage — a `github` host gets a
+`GithubProbe` backend per bound host instance (#321), while an
+installation binding no github host keeps the stage fail-closed
 `capability.unknown` rather than fabricating a result.
 
 The v0.2 intake keys and defaults are:
@@ -285,6 +310,8 @@ by the [v0.2 walkthrough](v0.2.md#operation-walkthrough). Changing only
 the selector binding is a configuration-only adapter replacement; it
 never rewrites accepted Work bindings.
 
+Review-verdict publications (`docs/review-publication.md`) are PR reviews posted under the `review` role's bound actor and credential slot, requiring the `review_feedback` capability — never the `publication` role's issue-comment actor. Bind `roles.review` to the review App's GitHub login (`<app-slug>[bot]`, in the worker-repo deployment `coding-worker-shadow-review[bot]` for the `github-app:coding-worker-review` App config) with a `command:` credential slot minting that App's installation token envelope; a Work accepted without a `review` actor mints no review-verdict vehicle (it stays `pending` / `vehicle_unavailable`) and does not fall back to the publication actor. The hermes shadow-verdict watcher filters PR reviews by author `coding-worker-shadow-review[bot]`; a deployment using a different review App slug must align the watcher's author filter with this binding. Capability reports probe publication-class capabilities under the `publication` role binding's credential and actor, `review_feedback` under the `review` role binding's credential and actor, and thread writes (`thread_reply`, `thread_resolve`) under every bound reviewer role that performs them — both `review` and `discussion` when both are bound — so a Discussion-role thread write is never authorized by the review credential alone and each role's grant is verified with the credential that will perform the write. `comment_write` is performed by the publication role for lifecycle/resolution signal comments and by the `review` role for the upserted shadow-status comment (#926) plus `review`/`discussion` advisory review comments, so it is verified on the publication credential when bound and every bound reviewer credential that can perform the write — a denial or unproven credential on any applicable role keeps it denied or unknown; when no dedicated reviewer binding exists at all, the legacy single-token publication probe stands in — any bound reviewer role disables that fallback, so a review-lane capability with no applicable bound role (for example `review_feedback` with only a `discussion` binding) records `unknown` rather than borrowing the publication credential. A scoped (`run --work`) refresh treats the Work's required set plus every declared implicit Work capability (`comment_write` for the publication-role signal comments and review-role shadow-status comment vehicles, and the review-lane capabilities `review_feedback`, `thread_reply`, `thread_resolve`) as in scope, because accepted Work bindings never list those capabilities in their frozen required set yet Work-driven effects depend on all of them (or the legacy publication-probe fallback): a fresh role Denial/Authorization replaces a stale row rather than carrying it verbatim, and a failed probe of any role an in-scope capability uses never ingests a merged report carrying the previous authorization. An implicit capability the installation does not declare is absent from the report, so an unrelated role's unproven credential never gates the scoped publication result or its re-drive (_#903 FIND-009_, _#903 FIND-010_, _#903 FIND-011_, _#903 FIND-012_, _#903 FIND-016_, _#903 FIND-020_).
+
 ## Credential references and secret hygiene
 
 A `credential_ref` names a slot, not a secret. Resolution happens once per use at the adapter boundary; the resolved value stays inside the adapter process and is never persisted, logged, placed on argv, embedded in intents or receipts, or exported in evidence.
@@ -295,7 +322,17 @@ A `credential_ref` names a slot, not a secret. Resolution happens once per use a
 | `file:` | `file:/absolute/path` | Absolute path; regular file; owner-only permissions (`0600`, or `0400`) verified before reading; symlinks resolved and rechecked | Reads the file's exact bytes; a permission failure is `credential.unresolvable`, never a weaker read |
 | `command:` | `command:["argv",...]` | Non-empty argv; deterministic executable resolution (absolute path or pinned lookup); no shell | Executes the command in the adapter's trusted context and captures stdout; stderr and exit code bound the failure reason |
 
-Failure classes at resolution: `credential.missing` (slot undefined), `credential.unresolvable` (provider failed — unset variable, unreadable file, nonzero command), `credential.expired` (provider or adapter reports expiry), `credential.actor_mismatch` (resolved identity differs from the bound actor). Every failure is typed and bounded for display; the secret value can never appear in a failure message.
+Any provider may also answer a single JSON **credential envelope** instead of a bare token. The envelope is the minted-credential form for GitHub App installation tokens (#836): an installation token cannot answer REST `/user` and cannot introspect its own permission set, so the mint ships the grant set it observed in the `access_tokens` response beside the secret:
+
+```json
+{"kind":"github_app_installation","token":"ghs_…",
+ "actor":"<app-slug>[bot]","permissions":{"contents":"write","pull_requests":"write"},
+ "expires_at":<unix-seconds>}
+```
+
+`kind` must be `github_app_installation` exactly; `actor` is the claimed `<app-slug>[bot]` identity; `permissions` maps GitHub App permission domains to `read`/`write`/`admin`; `expires_at` is an optional unix-seconds floor. A resolved value that starts with `{` claims the envelope form — a malformed envelope is `credential.unresolvable`, never repaired into a bare token. The assertion travels only inside the resolved credential: the adapter proves identity live (GraphQL `viewer` answers `<app-slug>[bot]` for installation tokens) and proves repository scope under the token, cross-checks the claimed actor against the proven login, and verifies asserted permission domains against cheap live reads where one exists. A bare `ghs_` token resolves but carries no grant assertion — its permissions probe honestly reports `unknown`, never a guessed grant. `scripts/s1/mint-app-token.py` is the reference mint.
+
+Failure classes at resolution: `credential.missing` (slot undefined), `credential.unresolvable` (provider failed — unset variable, unreadable file, nonzero command), `credential.expired` (provider or adapter reports expiry), `credential.actor_mismatch` (resolved identity differs from the bound actor). On the review lanes — `review` and `discussion` bindings, the dedicated reviewer identities — the same violation is held and recorded as `reviewer_actor_mismatch`, since review effects publish only under that bound reviewer identity; every other lane keeps the generic class. Every failure is typed and bounded for display; the secret value can never appear in a failure message.
 
 ## Roles and permission matrix
 
@@ -325,18 +362,18 @@ Two boundaries, both auditable and non-destructive.
 
 **`init`** scaffolds `config.toml` only from observed evidence: it may discover adapter-reported identities (host instance, repository stable id, actor slug) through explicit user-supplied pointers, but never fabricates identities, permissions, or capabilities. A `github` host's repository id is the `owner/name` slug; `init` refuses any other form. It writes only installation-owned files via the existing atomic publish, and never mutates shared user configuration (`~/.gitconfig`, shell rc files, external tools' state). A partial init leaves either no config or a complete one.
 
-**`check`** runs an ordered read-only fail-closed preflight. Each stage names its failure and stops the sequence:
+**`check`** runs an ordered fail-closed preflight. Each stage names its failure and stops the sequence:
 
-1. Parse `config.toml` (schema_version, unknown keys, structural validity)
-2. Identity tuples: host/repository/actor scoping, allowlist coherence, role completeness, and repository-id form (a `github` host binds the `owner/name` slug)
+1. Parse `config.toml` (schema_version, unknown keys, structural validity), then capability semantics: a required capability that names a contract operation no adapter can implement is `capability.unsatisfiable`, and a record floor that diverges from the profile's `[capabilities.required]` for a role the record actually keys is `capability.floor_mismatch` (a role keyed with an explicit empty list is keyed — a floor of nothing that diverges from a non-empty profile floor; only an absent entry means no configured floor)
+2. Identity tuples: host/repository/actor scoping, allowlist coherence, role completeness, and repository-id form (a `github` host binds the `owner/name` slug). A plain check additionally requires recorded probe evidence for each bound role (`identity.probe_evidence_absent` until a `check --probe` pass records it) and refuses readiness while that marker is not bound to the configuration the probe verified — the recorded `probe_binding` digest covers the role's actor, host adapter id, host instance, pinned probed repository, credential reference and capability question set, so editing the host adapter, the pinned repository, the credential reference or a required-capability floor after a passing probe is `identity.probe_evidence_stale` until `check --probe` passes again — and while a durable invalidation marker stands for the config in the state root (`identity.probe_evidence_invalidated` — written when a probe run could not maintain the evidence); the probe itself bootstraps that evidence, and a `check --probe` that reaches the probe stage and fails clears any recorded marker so readiness never rests on contradicted evidence
 3. Credential references: provider shape valid, slots resolvable in *existence* (env present, file readable with `0600`, command exits zero) — values are never echoed
 4. Paths: state/workspace/bodies/handoff roots exist or are creatable, writable, correctly nested; a v2 profile additionally requires the absolute provider-config path and every verification toolchain/cache path to be present and readable
 5. Worker runtime: `worker.argv` resolves deterministically, `runtime_version` constraint matches the observed binary, and a v2 profile's runtime credential reference resolves in existence without echoing its value
 6. Isolation primitives and operational profile: `bwrap` and the CONNECT-proxy endpoint are present, and (v2) the model-API host set, in-process host driver, read-only mount set, and verification toolchain can be resolved. A missing primitive refuses v2 dispatch; it never degrades to hygiene-only
 7. Store: schema version recognized, no unknown/corrupt state
-8. `--probe` only: read-only `capabilities()` calls for each bound actor and the pinned repository context; reported per operation and actor
+8. `--probe` only: read-only `capabilities()` calls for each bound actor and the pinned repository context. The question set per bound role composes the lane's structural minimum (`review`/`discussion` only) with the profile's required capabilities and the record floor. For a `review`/`discussion` role the record keys, that equals the union the launch gate composes — the structural floor ∪ the record's `capabilities_required.<role>` — because stage 1 requires the profile floor and the record floor to agree there. When the record omits a role's floor entry the launch gate composes the structural floor only while the probe still asks the profile's declared floor: the probe is then stricter than dispatch, so a probe can hold readiness on a profile-declared requirement the launch gate does not compose. `publication` composes no structural floor and no launch gate consumes its record floor (the accepted F-7 asymmetry recorded in [required-capability-reconciliation](required-capability-reconciliation.md), §2 F-7) — its probe parity claim does not apply; the probe still asks its declared set so a declared-but-unprobeable requirement is visible. Support and grant are reported on independent axes per operation and actor: `supported`+`denied` and `unsupported`+`allowed` surface as distinct diagnostics, never collapsed into one verdict. A probe run that reaches this stage and fails — including a requested `--probe` with no wired backend — clears any recorded readiness marker (`probe_unix_seconds` and its `probe_binding`) so the next plain `check` still refuses readiness; a passing run records both — the marker and the configuration binding it is trusted against — and when that clear or refresh cannot be written to the config, the run records the contradiction durably in the state root (`probe-evidence-invalidated.<sha256-of-canonical-config-path>.json`, keyed by the resolved canonical config path so a symlink or another absolute spelling of the same config finds the same marker; the surface stage 4 validated usable in the same run) so a later plain `check` still refuses the stale marker — the invalidation is never best-effort. A `--probe` run that fails an earlier stage never consults the adapter and leaves the recorded marker standing (readiness is a setup-time claim the launch gate revalidates per dispatch)
 
-`check` is read-only: it creates no Work, mutates no config, and touches no remote state beyond the opt-in probe. Its output is a structured per-stage report — absent config, malformed TOML, missing/expired/unresolvable credentials, and unwritable paths are each distinct results with the exact key/path named. A passing `check` proves declared prerequisites, not live namespace or egress enforcement; the operational negative probes in [v0.3 §14](v0.3.md#14-operational-launch-verification-and-host-composition) are separate evidence.
+`check` creates no Work and touches no remote state beyond the opt-in probe; its only writes are the probe stage's evidence maintenance — the config's `identity_evidence` updates (a passing run's refresh, a failing run's readiness-marker clear; both atomic and loader-validated, and both a TOML round-trip, so comments in the config are not preserved across an evidence update) and, when an evidence update cannot be written, the bounded state-root invalidation marker. Its output is a structured per-stage report — absent config, malformed TOML, missing/expired/unresolvable credentials, and unwritable paths are each distinct results with the exact key/path named. A passing `check` proves declared prerequisites, not live namespace or egress enforcement; the operational negative probes in [v0.3 §14](v0.3.md#14-operational-launch-verification-and-host-composition) are separate evidence.
 
 ## Failure and repair semantics
 
@@ -350,6 +387,11 @@ Configuration, authentication, and environment failures follow the shared repair
 | Expired/denied credential | `credential.expired` / `credential.unresolvable` | Operator renews credential; `check` stage 3 passes | Fresh resolution succeeds; bound actor still matches |
 | Lost permission on a required op | `capability.denied` | Operator re-grants or binds an authorized actor | Fresh capability evidence `allowed` |
 | Unsupported required capability | `capability.unsupported` | Change required profile or adapter (new binding) | Cannot repair existing Work — new Work only |
+| Required capability with no implementable contract operation | `capability.unsatisfiable` | Operator drops the unsatisfiable name or binds a role/lane that does not require it | `check` stage 1 passes |
+| Record floor diverging from the profile's required set | `capability.floor_mismatch` | Operator reconciles `capabilities_required` with `[capabilities.required]` (or removes the role's record entry so it composes no configured floor) | `check` stage 1 passes |
+| No recorded probe evidence for a bound role | `identity.probe_evidence_absent` | Operator runs `check --probe` once to record the evidence | Fresh `check` reads `probe_unix_seconds` |
+| Recorded probe evidence bound to a different configuration | `identity.probe_evidence_stale` | Operator re-runs `check --probe` against the current host adapter, pinned repository, credential reference and capability floors (or reverts the configuration edit) | Fresh `check --probe` passes and records the current `probe_binding` |
+| Recorded probe evidence invalidated by a probe run that could not maintain it | `identity.probe_evidence_invalidated` | Operator repairs the config write path (or removes the state-root `probe-evidence-invalidated.*` marker only once the recorded `probe_unix_seconds` is itself removed) and re-runs `check --probe` until it passes | Fresh `check --probe` passes and the plain `check` reads current `probe_unix_seconds` |
 | Source unavailable | `source.unavailable` | Transient: hold/retry within recovery bounds | Fresh authoritative read |
 | Absent worker runtime | `runtime.missing` | Operator installs the pinned runtime | `check` stage 5 passes |
 | Runtime version mismatch | `runtime.version_mismatch` | Upgrade runtime or update the pin deliberately | Observed version satisfies the pin |
@@ -381,7 +423,7 @@ Values are illustrative, not executed evidence.
 | `credential_ref = "file:~/token.txt"` | Load error: `file:` requires an absolute path and `~` is not expanded |
 | `file:` target is `0644` | `credential.unresolvable` at check stage 3; secret never read under weak permissions |
 | Token rotated in place, same actor slug verified by probe | Existing Work and unresolved intents unaffected; next apply resolves the new secret |
-| Reviewer `credential_ref` now resolves to a different actor | `credential.actor_mismatch`; existing Work keeps its original reviewer binding — new binding serves new Work only |
+| Reviewer `credential_ref` now resolves to a different actor | `reviewer_actor_mismatch` (the review-lane name of the actor-mismatch violation); existing Work keeps its original reviewer binding — new binding serves new Work only |
 | `check` on a host with no `bwrap` | Stage 6 fails `runtime.missing` with the isolation primitive named; earlier stages' passes are still reported |
 | `check --probe` reports `push_ref: denied` for the publication actor | Admission of Work requiring `push_ref` will refuse at the admission boundary; nothing was dispatched |
 | Config adds `comment_write` to review requirements mid-Work | Existing Work's saved binding/policy unchanged; the new floor applies to Work accepted afterward |
@@ -412,13 +454,13 @@ Named checks for the configuration contract suite (CF). Planned contract scenari
 | CF-11 | Adapter/host removed from config | Existing Work's binding retained; reconciliation reports `unavailable`; new Work cannot bind it |
 | CF-12 | `init` on a host missing the runtime | Scaffold incomplete-failure report; no partial config published |
 | CF-13 | `check` stage ordering | A stage failure stops later stages; report names the failed stage and key/path |
-| CF-14 | `check` is read-only | Store, config, remote state byte-identical afterward; probe is opt-in only |
+| CF-14 | `check` does not mutate Work, the store, or remote state | Store and remote state byte-identical afterward; the probe is opt-in only and its sole writes are the sanctioned evidence maintenance — the config's `identity_evidence` updates (refresh on pass, readiness-marker clear on a failing probe) and, when an update cannot be written, the bounded state-root invalidation marker |
 | CF-15 | Unchanged broken config retried | Same failure, no automatic retry loop; resume requires changed evidence |
 | CF-16 | `TAISAN_CONFIG`/`TAISAN_STATE_DIR` precedence | Flag > env > XDG default; ambient cwd never used |
 | CF-17 | Workspace/state path nesting violation | Refused at check stage 4 |
 | CF-18 | `use = "source"` repo targeted by a publication intent | Refused structurally before any adapter call |
 | CF-19 | Model/runtime version pin vs. observed binary | Mismatch is `runtime.version_mismatch`; loaded config records the pin actually verified |
-| CF-20 | Credential resolving to wrong actor | `credential.actor_mismatch` — never silently rebinds |
+| CF-20 | Credential resolving to wrong actor | `credential.actor_mismatch` (`reviewer_actor_mismatch` on the review lanes) — never silently rebinds |
 | CF-21 | Recovery/retention key invalid in the same file | Same load-error path as other keys; one schema, one validator |
 | CF-22 | Deterministic runtime resolution | `worker.argv` resolution ignores ambient PATH surprises; explicit overrides only |
 | CF-23 | Sanitized example parses | The documented example loads under the same validator |

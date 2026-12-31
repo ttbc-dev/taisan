@@ -302,7 +302,7 @@ fn lp_20_equivalent_failure_pauses_at_the_limit() {
     assert_eq!(reset.equivalent_failure_streak, 1);
     assert_eq!(
         reset.equivalent_signature.as_deref(),
-        Some("checks:ci+lint:failure"),
+        Some("checks-json:[\"ci\",\"lint\"]"),
         "a non-equivalent failure resets the streak and the signature"
     );
     // Identical recurring failure (same failing set) reaches the limit.
@@ -338,7 +338,7 @@ fn lp_20_equivalent_failure_pauses_at_the_limit() {
     assert_eq!(usage.equivalent_failure_streak, 2);
     assert_eq!(
         usage.equivalent_signature.as_deref(),
-        Some("checks:ci+lint:failure")
+        Some("checks-json:[\"ci\",\"lint\"]")
     );
     let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
     assert!(

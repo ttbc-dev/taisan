@@ -94,6 +94,8 @@ fn insert_work(work_id: &str) -> Effect {
             provenance: WorkProvenance::Lane,
             created_seq: 0,
             change_binding: None,
+            terminal_intent: None,
+            terminal_intent_seq: None,
         },
         spec: spec(work_id, 1),
         issue_refs: vec![],
@@ -139,6 +141,7 @@ fn execution(exec_id: &str, work_id: &str, state: ExecutionState) -> Execution {
         paused_seconds_total: 0,
         next_role: None,
         resume_note: None,
+        paused_waiting_reason: None,
     }
 }
 

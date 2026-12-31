@@ -12,13 +12,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::arm::{
-    ArmOutcome, ArmRequest, ArmSource, ArmState, ReviewArm, arm_review_tx, armed_review_outstanding,
-};
+use crate::arm::{ArmOutcome, ArmRequest, ArmSource, ArmState, ReviewArm, arm_review_tx};
 use crate::domain::{EventSequence, WorkId, WorkUsage};
 use crate::identity::{ChangeRequestRef, CommitRevision, RepositoryRef};
-use crate::observation::{NormalizedEffectFact, ObservationFact};
-use crate::store::{HostAction, HostActionIntent, ReadView, StoreError, TxView};
+use crate::observation::{NormalizedEffectFact, Observation, ObservationFact};
+use crate::store::{Effect, HostAction, HostActionIntent, ReadView, StoreError, TxView};
 use crate::work::{WorkloopConfig, automatic_seconds_used};
 
 /// The §6 coverage class for one observed `(change, head)` (#322).
@@ -45,11 +43,15 @@ pub enum CoverageClass {
     /// The newest arm for the head dropped
     /// `automatic_time_exhausted` and the bound Work's automatic-time
     /// ceiling is still spent — or dropped `arm_bound` while the
-    /// change's armed count still meets the D7 bound — the re-arm
-    /// outcome is already decided (a fresh arm could only drop the
-    /// same way), so the scan records the decline instead of
-    /// emitting. The exhausted condition is re-evaluated each scan,
-    /// so a raised budget or bound un-declines the head (#694, #815).
+    /// change's armed count still meets the D7 bound, or dropped
+    /// `binding_unresolvable` while no binding resolves to a live Work
+    /// and bound Execution (unresolved, lane-plausible, missing Work, or
+    /// Work without an Execution) — the re-arm outcome is already
+    /// decided (a fresh arm could only drop the same way), so the scan
+    /// records the decline instead of emitting. The exhausted condition
+    /// is re-evaluated each scan, so a raised budget or bound, or a
+    /// binding/Work/Execution write, un-declines the head (#694, #815,
+    /// #872).
     Declined,
 }
 
@@ -81,8 +83,9 @@ pub struct ReviewCoverage {
     /// refused the emit outright), `rejected:<reason>` (boundary
     /// validation refused it before any write), `declined:<id>` (the
     /// newest arm for the head dropped `automatic_time_exhausted` and
-    /// the ceiling is still spent, or dropped `arm_bound` and the D7
-    /// bound is still met — no emit).
+    /// the ceiling is still spent, dropped `arm_bound` and the D7
+    /// bound is still met, or dropped `binding_unresolvable` and no
+    /// binding resolves to a live Work and bound Execution — no emit).
     pub decision: String,
     /// The Work the change attributes to, when resolvable — evidence
     /// for the arm's downstream binding, not a gate.
@@ -145,6 +148,7 @@ pub(crate) fn intent_changes(intent: &HostActionIntent) -> Vec<ChangeRequestRef>
     match &intent.action {
         HostAction::UpdateChangeRequest { change: c, .. }
         | HostAction::PostComment { change: c, .. }
+        | HostAction::UpsertComment { change: c, .. }
         | HostAction::PublishReviewFeedback { change: c, .. }
         | HostAction::ReplyToThread { change: c, .. }
         | HostAction::ResolveThread { change: c, .. }
@@ -186,37 +190,60 @@ pub fn classify_coverage(
 ) -> Result<CoverageClass, StoreError> {
     let arms = tx.arms_for_change(&change.repository, change.change_request.as_str())?;
     let open = arms.iter().find(|a| a.state.is_open());
-    if open.is_some_and(|arm| &arm.event_head == head) {
+    let effective_work_id = match work_id {
+        Some(id) => Some(id.clone()),
+        None => crate::arm::resolved_work_for_change(tx, change)?,
+    };
+    // Durable Work terminal intent (#910): an operator-cancelled Work
+    // owes no automatic review arm, successor, or re-arm. A sealed
+    // complete round (below) remains truthful evidence; otherwise the
+    // head is `declined`, never `covered` off a leftover open arm and
+    // never re-armed by the scan.
+    let cancelled_work = crate::arm::cancelled_work_for_change(tx, change)?.is_some()
+        || match &effective_work_id {
+            Some(id) => tx
+                .work(id)?
+                .is_some_and(|work| work.terminal_intent.is_some()),
+            None => false,
+        };
+    if !cancelled_work && open.is_some_and(|arm| &arm.event_head == head) {
         return Ok(CoverageClass::Covered);
     }
     let mut incomplete_round = false;
-    if let Some(work_id) = work_id {
+    if let Some(work_id) = &effective_work_id {
         for round in tx.rounds_for_work(work_id)? {
             if round.target.change == *change && &round.target.head == head {
                 if round.completeness == "complete" {
                     return Ok(CoverageClass::Covered);
                 }
-                incomplete_round = true;
+                if !cancelled_work {
+                    incomplete_round = true;
+                }
             }
         }
-        // `seal_round` persists only `complete` reviews, so round rows
-        // alone cannot express `incomplete`: the durable signal is the
-        // Review observation itself — recorded evidence that never
-        // sealed. A partial or unavailable read for this exact target
-        // marks the head's coverage incomplete (bounded re-arm).
-        for observation in tx.observations_for_work(work_id)? {
-            if let ObservationFact::Review {
-                target,
-                completeness,
-                ..
-            } = &observation.fact
-                && target.change == *change
-                && &target.head == head
-                && !completeness.is_complete()
-            {
-                incomplete_round = true;
+        if !cancelled_work {
+            // `seal_round` persists only `complete` reviews, so round rows
+            // alone cannot express `incomplete`: the durable signal is the
+            // Review observation itself — recorded evidence that never
+            // sealed. A partial or unavailable read for this exact target
+            // marks the head's coverage incomplete (bounded re-arm).
+            for observation in tx.observations_for_work(work_id)? {
+                if let ObservationFact::Review {
+                    target,
+                    completeness,
+                    ..
+                } = &observation.fact
+                    && target.change == *change
+                    && &target.head == head
+                    && !completeness.is_complete()
+                {
+                    incomplete_round = true;
+                }
             }
         }
+    }
+    if cancelled_work {
+        return Ok(CoverageClass::Declined);
     }
     // An `armed` arm that resolved this head owns its dispatch while
     // the review it dispatched is still outstanding — covered
@@ -226,10 +253,7 @@ pub fn classify_coverage(
     // (terminal vehicle, sealed round, refused request) covers
     // nothing — the emit path's `head_covered` derives the same.
     for arm in &arms {
-        if arm.state == ArmState::Armed
-            && arm.resolved_head.as_ref() == Some(head)
-            && armed_review_outstanding(tx, arm, head)?
-        {
+        if crate::arm::armed_arm_covers_head(tx, arm, head)? {
             return Ok(CoverageClass::Covered);
         }
     }
@@ -245,13 +269,15 @@ pub fn classify_coverage(
         .filter(|arm| &arm.event_head == head)
         .max_by_key(|arm| arm.recorded_seq);
     // A `dropped{automatic_time_exhausted}` arm whose bound Work's
-    // ceiling is still spent, or a `dropped{arm_bound}` arm while the
-    // change's armed count still meets the D7 bound, is a decided
-    // verdict for this head: re-arming mints a copy that can only drop
-    // the same way — an unbounded ledger of arm rows and recovery
-    // decisions for one exhausted obligation (#694, #815). The
-    // exhausted condition is re-evaluated each scan, so a raised
-    // budget or bound un-declines the head.
+    // ceiling is still spent, a `dropped{arm_bound}` arm while the
+    // change's armed count still meets the D7 bound, or a
+    // `dropped{binding_unresolvable}` arm while no binding resolves to
+    // a live Work and bound Execution, is a decided verdict for this
+    // head: re-arming mints a copy that can only drop the same way —
+    // an unbounded ledger of arm rows and recovery decisions for one
+    // exhausted obligation (#694, #815, #872). The exhausted condition
+    // is re-evaluated each scan, so a raised budget or bound, or a
+    // binding/Work/Execution write, un-declines the head.
     if let Some(arm) = latest
         && arm.state == ArmState::Dropped
     {
@@ -259,7 +285,8 @@ pub fn classify_coverage(
             Some("automatic_time_exhausted") => {
                 automatic_ceiling_still_spent(tx, arm, now_unix_seconds)?
             }
-            Some("arm_bound") => arm_bound_still_exhausted(&arms, config),
+            Some("arm_bound") => arm_bound_still_exhausted(tx, &arms, config)?,
+            Some("binding_unresolvable") => crate::arm::binding_unresolvable_still_holds(tx, arm)?,
             _ => false,
         };
         if decided {
@@ -278,8 +305,12 @@ pub fn classify_coverage(
 /// Whether the Work a dropped arm bound still sits past its
 /// automatic-time ceiling — the same rule [`dispatch`](crate::arm)
 /// applies at the mint seam. An arm that dropped before binding (no
-/// `bound_work_id`) or whose bound Work vanished is not evidence of a
-/// spent budget — it stays on the `failed` re-arm path.
+/// `bound_work_id`), whose bound Work vanished, or whose bound Work
+/// carries durable operator terminal intent is not evidence of a live
+/// spent budget — it stays on the `failed` re-arm path. Cancelled-bound
+/// arms are excluded the same way `arm_bound_still_exhausted` excludes
+/// them (#910): explicit recovery rebinds the change to a new Work, and
+/// the old Work's spent ceiling must not decline the recovered head.
 fn automatic_ceiling_still_spent(
     tx: &mut dyn TxView,
     arm: &ReviewArm,
@@ -291,6 +322,9 @@ fn automatic_ceiling_still_spent(
     let Some(work) = tx.work(work_id)? else {
         return Ok(false);
     };
+    if work.terminal_intent.is_some() {
+        return Ok(false);
+    }
     let usage = tx
         .work_usage(&work.id)?
         .unwrap_or_else(|| WorkUsage::new(&work.id));
@@ -303,9 +337,22 @@ fn automatic_ceiling_still_spent(
 /// ledger (`armed` is terminal, so the count falls only when the
 /// operator raises `policy.max_review_arms_per_change`). Re-evaluated
 /// each scan so a raised bound un-declines the head (#815).
-fn arm_bound_still_exhausted(arms: &[ReviewArm], config: &WorkloopConfig) -> bool {
-    arms.iter().filter(|a| a.state == ArmState::Armed).count() as u32
-        >= config.policy.max_review_arms_per_change
+fn arm_bound_still_exhausted(
+    tx: &mut dyn TxView,
+    arms: &[ReviewArm],
+    config: &WorkloopConfig,
+) -> Result<bool, StoreError> {
+    let mut armed = 0u32;
+    for arm in arms {
+        if arm.state != ArmState::Armed {
+            continue;
+        }
+        if crate::arm::arm_bound_to_cancelled_work(tx, arm)? {
+            continue;
+        }
+        armed += 1;
+    }
+    Ok(armed >= config.policy.max_review_arms_per_change)
 }
 
 /// One open pull the host's enumeration returned — the reconciler's
@@ -345,6 +392,11 @@ pub struct CoverageScanReport {
     /// Pulls the bound or deadline left unserviced — stable
     /// `change_request` ids for the phase's deferred list.
     pub deferred: Vec<String>,
+    /// The servicing deadline itself stopped at least one pull —
+    /// the phase report names its window's cut from this flag, so an
+    /// item-bound or arm-outcome deferral never masquerades as a
+    /// window cut (#329).
+    pub deadline_cut: bool,
 }
 
 /// What the whole `review_coverage` phase decided — the union of the
@@ -366,6 +418,17 @@ pub struct CoverageReport {
     /// reason; their service position is untouched so a later pass
     /// retries them.
     pub held: Vec<String>,
+    /// The servicing deadline itself stopped at least one repository
+    /// or pull — the phase report names its window's cut from this
+    /// flag, so an item-bound or arm-outcome deferral never
+    /// masquerades as a window cut (#329).
+    pub deadline_cut: bool,
+    /// The gate slot — not the servicing window — stopped at least
+    /// one repository or pull: the enumeration's exempt latency
+    /// shifted the servicing deadline onto the pass's own deadline
+    /// cap (#329 review). Named separately so the phase report can
+    /// label it the tick's cut, never the class window's.
+    pub gate_cut: bool,
 }
 
 /// Order the configured repository scope least-recently-serviced
@@ -460,13 +523,46 @@ pub fn scan_repository_coverage(
     });
     for pull in candidates {
         let key = pull.change.change_request.as_str().to_string();
-        if report.scanned >= bounds.max_pulls_per_repository
-            || deadline.is_some_and(|d| clock() >= d)
-        {
+        // The item bound is checked before the clock read so a
+        // cap-stopped pass never spends a clock call on the deadline.
+        if report.scanned >= bounds.max_pulls_per_repository {
             report.deferred.push(key);
             continue;
         }
-        let work_id = resolve_change_work(tx, &pull.change)?;
+        if deadline.is_some_and(|d| clock() >= d) {
+            report.deadline_cut = true;
+            report.deferred.push(key);
+            continue;
+        }
+        let work_id = crate::arm::resolved_work_for_change(tx, &pull.change)?;
+        // A cancelled Work's live-source poller is skipped, so the
+        // coverage scan's observed head is the only durable evidence a
+        // later explicit `adopt` recovery can validate against. Record
+        // it before classifying (including the sealed-round `covered`
+        // and `declined` paths that never reach `arm_review_tx`).
+        let cancelled_work = match &work_id {
+            Some(id) => tx
+                .work(id)?
+                .is_some_and(|work| work.terminal_intent.is_some()),
+            None => crate::arm::cancelled_work_for_change(tx, &pull.change)?.is_some(),
+        };
+        if cancelled_work
+            && !crate::arm::latest_observed_head(tx, &pull.change)?
+                .is_some_and(|(_, head, _)| head == pull.head)
+        {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: work_id.clone(),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: pull.change.clone(),
+                        head: pull.head.clone(),
+                    },
+                    observed_unix_seconds: now,
+                },
+            })?;
+        }
         report.scanned += 1;
         let class = classify_coverage(tx, &pull.change, &pull.head, work_id.as_ref(), config, now)?;
         let (decision, arm_id) = match class {
@@ -480,9 +576,16 @@ pub fn scan_repository_coverage(
                     .find(|a| a.state.is_open() && a.event_head == pull.head)
                 {
                     (format!("open_arm:{}", arm.arm_id), Some(arm.arm_id.clone()))
-                } else if let Some(arm) = arms.iter().find(|a| {
-                    a.state == ArmState::Armed && a.resolved_head.as_ref() == Some(&pull.head)
-                }) {
+                } else if let Some(arm) = {
+                    let mut covering = None;
+                    for arm in &arms {
+                        if crate::arm::armed_arm_covers_head(tx, arm, &pull.head)? {
+                            covering = Some(arm);
+                            break;
+                        }
+                    }
+                    covering
+                } {
                     (format!("armed:{}", arm.arm_id), Some(arm.arm_id.clone()))
                 } else {
                     // Coverage came from a sealed round, not the

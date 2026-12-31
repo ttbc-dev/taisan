@@ -738,7 +738,8 @@ pub struct FailedEvidenceBody {
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`fail`, `inconclusive`, ...).
+    /// The recorded outcome token (`fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`, ...).
     pub result: String,
     /// The bounded captured output tail, verbatim.
     pub output: String,
@@ -797,7 +798,8 @@ pub struct VerificationEvidenceBody {
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`pass`, `fail`, `inconclusive`).
+    /// The recorded outcome token (`pass`, `fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`; #854).
     pub result: String,
     /// A bounded tail of the recorded output — the captured tail is
     /// itself bounded, and the end is where a run's verdict summary
@@ -901,6 +903,9 @@ pub enum DispatchRefusal {
     EvidenceStale { detail: String },
     /// The review/fix target head is not the current accepted head.
     HeadStale { detail: String },
+    /// The target-branch head has not been observed yet, so a Review
+    /// dispatch cannot bind an exact target revision.
+    TargetUnobserved { detail: String },
     /// A selected finding occurrence does not belong to the sealed
     /// judgment snapshot.
     FindingMissing { detail: String },
@@ -933,11 +938,18 @@ pub enum DispatchRefusal {
     /// this `request_id` (#379): an unavailable endpoint is never a
     /// silent local re-dispatch under the same request identity.
     PlacementUnavailable { detail: String },
+    /// The reviewer identity's required permission set could not be
+    /// confirmed on the bound repository before a Review launch
+    /// (#321): the bound credential lacks a grant the review lane
+    /// needs, or the probe could not prove it. `capability` names the
+    /// first unconfirmed permission; the launch never happens.
+    ReviewerPermissionUnavailable { capability: String },
 }
 
 impl DispatchRefusal {
-    /// The `request.*` reason code the `dispatch_refused` fact and any
-    /// retained diagnostic carry.
+    /// The reason code the `dispatch_refused` fact and any retained
+    /// diagnostic carry — `request.*` for request-integrity refusals,
+    /// the named lane class for identity/permission refusals (#321).
     pub fn code(&self) -> &'static str {
         match self {
             Self::SnapshotMissing { .. } => "request.snapshot_missing",
@@ -948,6 +960,7 @@ impl DispatchRefusal {
             Self::EvidenceMissing { .. } => "request.evidence_missing",
             Self::EvidenceStale { .. } => "request.evidence_stale",
             Self::HeadStale { .. } => "request.head_stale",
+            Self::TargetUnobserved { .. } => "request.target_unobserved",
             Self::FindingMissing { .. } => "request.finding_missing",
             Self::JudgmentStale { .. } => "request.judgment_stale",
             Self::InvariantSetMissing { .. } => "request.invariant_set_missing",
@@ -959,11 +972,12 @@ impl DispatchRefusal {
             Self::BodyCorrupt { .. } => "request.body_corrupt",
             Self::RequestInvalid { .. } => "request.invalid",
             Self::PlacementUnavailable { .. } => "request.placement_unavailable",
+            Self::ReviewerPermissionUnavailable { .. } => "reviewer_permission_unavailable",
         }
     }
 
     /// The detail half of the refusal — provider/store prose that
-    /// never enters the closed `request.*` code.
+    /// never enters the typed refusal code.
     pub fn detail(&self) -> &str {
         match self {
             Self::SnapshotMissing { detail }
@@ -974,6 +988,7 @@ impl DispatchRefusal {
             | Self::EvidenceMissing { detail }
             | Self::EvidenceStale { detail }
             | Self::HeadStale { detail }
+            | Self::TargetUnobserved { detail }
             | Self::FindingMissing { detail }
             | Self::JudgmentStale { detail }
             | Self::InvariantSetMissing { detail }
@@ -985,6 +1000,7 @@ impl DispatchRefusal {
             | Self::BodyCorrupt { detail }
             | Self::RequestInvalid { detail }
             | Self::PlacementUnavailable { detail } => detail.as_str(),
+            Self::ReviewerPermissionUnavailable { capability } => capability.as_str(),
         }
     }
 }
@@ -2189,9 +2205,12 @@ pub enum ReportItemVerdict {
 }
 
 /// One `invariant_items[]` member — the Work's verdict claim for
-/// exactly one approved invariant id. `refs` optionally cites evidence
-/// (artifact or log digests); it is retained verbatim as claim
-/// evidence and never resolves authority by itself.
+/// exactly one approved invariant id. `refs` optionally cites retained
+/// evidence (`artifact:`, `verification_result:`, `verification_evidence:`,
+/// or `invariant_set:`). Non-empty refs are validated per evidence type
+/// and bound to the reviewed revision (#871): unresolvable refs
+/// adjudicate the member `inconclusive`, and an invalid `conforms` ref
+/// invalidates the whole report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportInvariantItem {

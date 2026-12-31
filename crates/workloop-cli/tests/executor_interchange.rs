@@ -749,6 +749,7 @@ impl RemoteTransport for UnixTransport {
 
 fn v2_dispatch(rig: &Rig) -> V2Dispatch {
     V2Dispatch {
+        workspace_root: None,
         bodies: rig.bodies.clone(),
         sources: vec![RepositorySource {
             repository: repo(),
@@ -1336,6 +1337,7 @@ fn artifact_states(store: &SqliteStore, execution_id: &ExecutionId) -> Vec<Strin
                 ArtifactFact::Missing => "missing".into(),
                 ArtifactFact::Corrupt { .. } => "corrupt".into(),
                 ArtifactFact::Unfulfillable { .. } => "unfulfillable".into(),
+                ArtifactFact::ManifestDebris { .. } => "manifest_debris".into(),
             }),
             _ => None,
         })

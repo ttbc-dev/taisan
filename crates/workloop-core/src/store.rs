@@ -462,6 +462,36 @@ pub enum Effect {
     InsertArmDecision {
         decision: crate::arm::ArmDecision,
     },
+    /// Full-row upsert of one review-verdict publication obligation
+    /// (`docs/review-publication.md`, #312). One row per
+    /// `(repository, change_request, head, verdict)` — enforced by the
+    /// `one_publication_per_verdict` unique index; `recorded_seq`
+    /// doubles as the row's optimistic version and `expected_seq` is
+    /// the `recorded_seq` the writer read (0 for a row believed
+    /// absent).
+    UpsertReviewPublication {
+        publication: crate::publication::ReviewPublication,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable publication-ledger decision row.
+    InsertPublicationDecision {
+        decision: crate::publication::PublicationDecision,
+    },
+    /// Full-row upsert of one review head-signal obligation
+    /// (`docs/review-signals.md`, #334). One row per
+    /// `(repository, change_request, head, artifact)` — enforced by
+    /// the `one_signal_per_artifact` unique index; `recorded_seq`
+    /// doubles as the row's optimistic version and `expected_seq` is
+    /// the `recorded_seq` the writer read (0 for a row believed
+    /// absent).
+    UpsertReviewSignal {
+        signal: crate::signal::ReviewSignal,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable signal-ledger decision row.
+    InsertSignalDecision {
+        decision: crate::signal::SignalDecision,
+    },
 }
 
 /// The active installation intake-settings record: the content
@@ -564,11 +594,28 @@ pub enum HostAction {
         marker: String,
         body: String,
     },
-    /// Publish review feedback bound to the head it examined.
+    /// Upsert the one marked comment on the change request (#334):
+    /// find the comment carrying `marker` — absent, create it; present
+    /// with a different body, patch it in place; present and already
+    /// current, apply without a write. Bound to an exact head like
+    /// `PostComment` — the head read immediately before writing must
+    /// still equal `expected_head`.
+    UpsertComment {
+        change: ChangeRequestRef,
+        expected_head: CommitRevision,
+        marker: String,
+        body: String,
+    },
+    /// Publish review feedback bound to the head it examined. Inline
+    /// comments ride the same review POST as the summary body (#904);
+    /// the field is omitted on the wire when empty so pre-#904 intents
+    /// and payload digests keep their original shape.
     PublishReviewFeedback {
         change: ChangeRequestRef,
         head: CommitRevision,
         body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inline_comments: Vec<crate::publication::InlineReviewComment>,
     },
     /// Post one marked reply on the identified thread, preserving its
     /// exact thread identity. The persisted tag is the contract
@@ -605,6 +652,7 @@ impl HostAction {
             Self::OpenChangeRequest { .. } => "open_change_request",
             Self::UpdateChangeRequest { .. } => "update_change_request",
             Self::PostComment { .. } => "post_comment",
+            Self::UpsertComment { .. } => "upsert_comment",
             Self::PublishReviewFeedback { .. } => "publish_review_feedback",
             Self::ReplyToThread { .. } => "thread_reply",
             Self::ResolveThread { .. } => "resolve_thread",
@@ -1101,6 +1149,19 @@ pub trait ReadView {
     }
 
     fn works(&self) -> Result<Vec<Work>, StoreError>;
+    /// Works whose own adoption record (`works.change_binding`) names
+    /// the change — the `change_binding`-JSON direction of the
+    /// arm↔Work linkage the execution-less wait re-checks on every arm
+    /// open/death transition (#831). A `works()` scan would deserialize
+    /// every Work row on that hot path; the predicate runs store-side
+    /// on the host-insensitive repository id (a stored record may
+    /// carry a pre-unification host spelling), so callers needing exact
+    /// linkage confirm the deserialized change equality themselves.
+    fn works_bound_to_change(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<Work>, StoreError>;
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError>;
 
     fn stop_intent(&self, invocation_id: &InvocationId) -> Result<Option<StopIntent>, StoreError>;
@@ -1313,6 +1374,15 @@ pub trait ReadView {
         Ok(Vec::new())
     }
 
+    /// Every verification run across all artifacts — the durable
+    /// fleet history the capacity projection reads to report queue
+    /// wait, service time and slot utilization. Stores that cannot
+    /// enumerate it return an empty history rather than a fabricated
+    /// metric.
+    fn verification_runs(&self) -> Result<Vec<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Recorded dispatch deferrals, keyed by Execution — the `capacity`
     /// Query's explanation of queue stalls.
     fn deferrals(&self) -> Result<Vec<Deferral>, StoreError>;
@@ -1320,6 +1390,36 @@ pub trait ReadView {
     /// Recorded outbox holds, keyed by intent — why each held pending
     /// intent was not attempted in the pass that last recorded it.
     fn outbox_holds(&self) -> Result<Vec<OutboxHold>, StoreError>;
+
+    /// The `limit` newest audit-log payloads for one kind, newest
+    /// first — the bounded tail a derivation reads to re-derive
+    /// per-pass state (e.g. `tick_report` stall markers, #329)
+    /// without scanning the whole log. Stores with no event log
+    /// return none.
+    fn recent_events(&self, _kind: &str, _limit: usize) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The `limit` newest audit-log payloads for one kind whose
+    /// payload carries no `scope`, newest first. Scoped diagnostic
+    /// passes interleave with the driver's passes in the same log, so
+    /// a derivation that must read the newest *unscoped* record (the
+    /// `tick_report` stall marker, #329) cannot let those records
+    /// consume the bound — however many sit between two unscoped
+    /// reports, the newest unscoped one is always in view.
+    /// `evaluated_phase`, when given, narrows further to reports whose
+    /// `phases` carry that phase evaluated (any status but `skipped`):
+    /// a pass that never reached the phase's gate writes a `skipped`
+    /// entry and is not evidence, so those reports cannot consume the
+    /// bound either. Stores with no event log return none.
+    fn recent_unscoped_events(
+        &self,
+        _kind: &str,
+        _evaluated_phase: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// Attention IDs already acknowledged for a Work.
     fn attention_acks(&self, work_id: &WorkId) -> Result<Vec<String>, StoreError>;
@@ -1337,14 +1437,15 @@ pub trait ReadView {
     /// Observations whose fact carries this change-request identity in
     /// any recorded change slot — `$.change` (`change_head`, `check`,
     /// `merge_check`, `change_merged`, `change_closed`),
-    /// `$.target.change` (`mergeability`, `review`, `assessment`), or
-    /// `$.subject.change` (a `host_read` of a change-scoped subject) —
-    /// in durable order. The read narrows by `(repository,
-    /// change_request)`; the serialized host spelling is deliberately
-    /// not part of the key — rows written before host-instance
-    /// unification carry raw endpoint spellings — so callers keep the
-    /// parsed-fact comparison. The default filters the full log;
-    /// stores index the slot instead (#733).
+    /// `$.target.change` (`mergeability`, `review`, `assessment`),
+    /// `$.subject.change` (a `host_read` of a change-scoped subject),
+    /// or an applied `HostActionResult`'s normalized effect `change`
+    /// (an opened-change receipt) — in durable order. The read narrows
+    /// by `(repository, change_request)`; the serialized host spelling
+    /// is deliberately not part of the key — rows written before
+    /// host-instance unification carry raw endpoint spellings — so
+    /// callers keep the parsed-fact comparison. The default filters the
+    /// full log; stores index the slots instead (#733).
     fn observations_for_change(
         &self,
         change: &ChangeRequestRef,
@@ -1352,7 +1453,7 @@ pub trait ReadView {
         Ok(self
             .all_observations()?
             .into_iter()
-            .filter(|o| o.fact.change() == Some(change))
+            .filter(|o| o.fact.carries_change(change))
             .collect())
     }
 
@@ -1384,7 +1485,10 @@ pub trait ReadView {
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError>;
 
     /// The durable change→Work binding for `(repository, change_request)`,
-    /// if one is recorded (review-arming.md §4).
+    /// if one is recorded (review-arming.md §4). A stored row whose
+    /// repository JSON carries a pre-unification raw host spelling still
+    /// matches on the host-insensitive repository id and canonicalized
+    /// ref.
     fn change_binding(
         &self,
         repository: &crate::identity::RepositoryRef,
@@ -1395,16 +1499,28 @@ pub trait ReadView {
         &self,
         work_id: &WorkId,
     ) -> Result<Option<crate::arm::ChangeBinding>, StoreError>;
+    /// Every change binding recorded against this Work, oldest first —
+    /// a Work may be bound to more than one change over its life, and
+    /// the execution-less wait predicate consults every one (#831).
+    fn change_bindings_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<crate::arm::ChangeBinding>, StoreError>;
 
     /// The single open (`pending`/`deferred`) arm for the pair, if any —
-    /// enforced by the `one_open_arm_per_change` index.
+    /// enforced by the `one_open_arm_per_change` index. A stored row
+    /// whose repository JSON carries a pre-unification raw host spelling
+    /// still matches on the host-insensitive repository id and
+    /// canonicalized ref.
     fn open_arm(
         &self,
         repository: &crate::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<crate::arm::ReviewArm>, StoreError>;
     /// Every arm row for the pair, oldest first — bound-hit counting and
-    /// supersede history.
+    /// supersede history. A stored row whose repository JSON carries a
+    /// pre-unification raw host spelling still matches on the
+    /// host-insensitive repository id and canonicalized ref.
     fn arms_for_change(
         &self,
         repository: &crate::identity::RepositoryRef,
@@ -1454,6 +1570,91 @@ pub trait ReadView {
         _repository: &RepositoryRef,
     ) -> Result<Option<EventSequence>, StoreError> {
         Ok(None)
+    }
+
+    /// Every publication obligation for the pair, oldest first by
+    /// insertion/commit order — not by the mutable optimistic version
+    /// `recorded_seq` (which bumps on delivery/reissue updates). The
+    /// newest non-superseded entry is the latest committed verdict
+    /// publication. Stores without the ledger return none.
+    fn publications_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every `pending` obligation — the service pass's work list.
+    fn pending_publications(
+        &self,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every obligation the Work's verdicts committed — the
+    /// queryable per-(head, verdict) publication state.
+    fn publications_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The obligation naming `action_id` as its current vehicle —
+    /// the receipt hook's reverse lookup.
+    fn publication_for_action(
+        &self,
+        _action_id: &str,
+    ) -> Result<Option<crate::publication::ReviewPublication>, StoreError> {
+        Ok(None)
+    }
+    /// The append-only decision rows for one obligation, oldest first.
+    fn publication_decisions(
+        &self,
+        _publication_id: &str,
+    ) -> Result<Vec<crate::publication::PublicationDecision>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Every signal obligation for the pair, oldest first by
+    /// insertion/commit order — not by the mutable optimistic version
+    /// `recorded_seq` (which bumps on delivery/reissue updates). The
+    /// newest entry is the latest committed status/lifecycle
+    /// obligation (#334). Stores without the ledger return none.
+    fn signals_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every `pending` signal obligation — the service pass's work
+    /// list.
+    fn pending_signals(&self) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every signal obligation the Work's lifecycle commits, oldest
+    /// first by insertion/commit order (not mutable `recorded_seq`) —
+    /// the queryable per-(head, state) signal state.
+    fn signals_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The obligation naming `action_id` as its current vehicle —
+    /// the receipt hook's reverse lookup.
+    fn signal_for_action(
+        &self,
+        _action_id: &str,
+    ) -> Result<Option<crate::signal::ReviewSignal>, StoreError> {
+        Ok(None)
+    }
+    /// The append-only signal decision rows for one obligation,
+    /// oldest first.
+    fn signal_decisions(
+        &self,
+        _signal_id: &str,
+    ) -> Result<Vec<crate::signal::SignalDecision>, StoreError> {
+        Ok(Vec::new())
     }
 
     /// The occurrence set of one sealed round.
@@ -1532,6 +1733,44 @@ pub trait ReadView {
     fn commands(&self) -> Result<Vec<CommandRecord>, StoreError>;
 
     fn last_seq(&self) -> Result<EventSequence, StoreError>;
+
+    /// The retained-body catalogue row for `body_id`, when the store
+    /// exposes the catalogue through this view. The default resolves
+    /// nothing — a store without retained-body support fails closed.
+    fn retained_body_entry(&self, _body_id: &str) -> Result<Option<BodyCatalogEntry>, StoreError> {
+        Ok(None)
+    }
+
+    /// The retained-body catalogue row for one `(category, path)` pair.
+    fn retained_body_entry_at(
+        &self,
+        _category: &str,
+        _path: &str,
+    ) -> Result<Option<BodyCatalogEntry>, StoreError> {
+        Ok(None)
+    }
+
+    /// Resolve one retained body's verified bytes from the managed CAS
+    /// root. Absent, non-`present`, unsafe, size-mismatched, or
+    /// identity-mismatched bodies resolve as `None` (fail-closed).
+    fn read_retained_body(
+        &self,
+        _category: &str,
+        _path: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+
+    /// Resolve one retained body by its content-addressed `body_id`.
+    fn read_retained_body_by_id(&self, body_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(entry) = self.retained_body_entry(body_id)? else {
+            return Ok(None);
+        };
+        if entry.state != "present" {
+            return Ok(None);
+        }
+        self.read_retained_body(&entry.category, &entry.path)
+    }
 }
 
 /// Write side of a transaction.
@@ -1560,6 +1799,25 @@ pub trait TxView: ReadView {
         &mut self,
         work_id: &WorkId,
         services: &[SourceRefreshService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the change-poll service cursors on the Work's
+    /// usage row — an in-place position update, deliberately not an
+    /// audited [`Effect`], for the same reason as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// Work instead of one event row per change per pass (#852).
+    fn write_change_poll_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[ChangePollService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the poll-enqueue arrival positions on the Work's
+    /// usage row — the same in-place position update as the service
+    /// cursors, kept separate so a deferred target never fabricates a
+    /// consumed service slot (#852).
+    fn write_poll_enqueues(
+        &mut self,
+        work_id: &WorkId,
+        enqueues: &[PollEnqueue],
     ) -> Result<(), StoreError>;
     /// Overwrites one per-head coverage-evidence row in place — the
     /// same deliberately-not-an-audited-[`Effect`] choice as
@@ -1744,4 +2002,17 @@ pub trait BodyCatalog {
     /// creation on a body that already left `present` is refused.
     fn set_body_pin(&self, body_id: &str, dependency: &str, pinned: bool)
     -> Result<(), StoreError>;
+    /// Record the managed bodies root that catalogue paths resolve
+    /// under so transaction-level readers (`ReadView`) can resolve the
+    /// same retained bytes the dispatch path resolves. Default no-op
+    /// for stores without a retained bodies root.
+    fn record_body_root(&self, _root: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// The CAS content identity of one retained body: `content_id` is
+/// `sha256_hex("retained-body-cas-v1", bytes)`.
+pub fn retained_body_content_id(bytes: &[u8]) -> String {
+    crate::domain::sha256_hex("retained-body-cas-v1", bytes)
 }

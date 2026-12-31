@@ -14,6 +14,9 @@ use workloop_core::domain::*;
 use workloop_core::placement::PlacementTarget;
 use workloop_core::ports::{ProcessControlPort, WorkerEnv};
 use workloop_core::store::{Effect, Store, StoreError};
+use workloop_core::verification_output::{
+    failure_identities, merge_failure_identities, retained_excerpt,
+};
 use workloop_core::worker::IsolationProfile;
 use workloop_core::worker_v2::WorkerRequestV2;
 
@@ -21,8 +24,8 @@ use crate::containment::{self, Gate, MountPlan};
 use crate::egress::ConnectProxy;
 use crate::isolation;
 use crate::verify_cmd::{
-    VerificationRun, read_log_tail, run_verification_command, settle_outcome,
-    verification_path_digest,
+    VerificationRun, read_log_failure_identities, read_log_tail, run_verification_command,
+    settle_outcome, verification_path_digest,
 };
 use crate::verify_mounts::{self, DependencyMountDecl};
 
@@ -563,10 +566,8 @@ fn persist_subject_pin(store: &impl Store, subject: &mut VerifySubject) -> Resul
 /// row under this exact argv and produced commit — anything else
 /// owes a run.
 fn requirement_settled(r: &VerificationResult, argv: &[String], produced: Option<&str>) -> bool {
-    (matches!(
-        r.result,
-        VerificationOutcome::Pass | VerificationOutcome::Fail
-    ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+    (r.result.is_terminal()
+        || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
         && r.argv == argv
         && produced == Some(r.produced.as_str())
 }
@@ -663,10 +664,7 @@ pub(crate) fn run_verifications(
                                 r.environment_digest
                                     == workloop_core::domain::deferred_bound_marker(class, executor)
                             })
-                        || matches!(
-                            r.result,
-                            VerificationOutcome::Pass | VerificationOutcome::Fail
-                        ))
+                        || r.result.is_terminal())
             });
             if already_settled {
                 continue;
@@ -715,9 +713,10 @@ pub(crate) fn run_verifications(
             crate::remote_verify::record_deferral(
                 store,
                 subject,
-                &spec.verification_argv,
+                spec,
                 subject.produced().unwrap_or_default(),
                 &recorded,
+                crate::remote_verify::DeferralReuseContext::Unbound,
                 "drive_unwired",
                 "verification is remote-placed but no remote \
                  verification drive is configured",
@@ -1134,7 +1133,12 @@ fn ensure_verification_baseline(
             // Machinery failure on base is not a known failure — an
             // inconclusive command says nothing about what the work
             // inherited.
-            if operational || outcome == VerificationOutcome::Inconclusive {
+            if operational
+                || !matches!(
+                    outcome,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                )
+            {
                 inconclusive += 1;
                 continue;
             }
@@ -1312,6 +1316,16 @@ impl VerifySubject {
         match self {
             Self::Handoff(h) => h.verification_placement.as_ref(),
             Self::Adopted(a) => a.verification_placement.as_ref(),
+        }
+    }
+
+    /// The durable enqueue sequence of the verification subject —
+    /// the handoff/adopted row's recording sequence, stable across
+    /// every verification drive pass. The slot queue's FIFO key.
+    pub(crate) fn enqueued_seq(&self) -> i64 {
+        match self {
+            Self::Handoff(h) => h.recorded_seq,
+            Self::Adopted(a) => a.recorded_seq,
         }
     }
 
@@ -2625,6 +2639,19 @@ fn execute_verification_command(
     timeout: Duration,
     output_cap: u64,
 ) -> (VerificationOutcome, String, bool) {
+    // #854: a declared argv may opt into the typed exit-code
+    // contract with a reserved leading element. It is stripped before
+    // any execution path — the declared argv stays verbatim in the
+    // caller's evidence/digest binding — so the executable never sees
+    // the marker.
+    let (contract, exec_argv) = verification_outcome_contract(argv);
+    if !argv.is_empty() && exec_argv.is_empty() {
+        return (
+            VerificationOutcome::Inconclusive,
+            "verification argv has no executable after the exit-contract marker".into(),
+            false,
+        );
+    }
     let worktree = scratch.join(format!("verify-{tag}"));
     let log_path = scratch.join(format!("verify-out-{tag}.log"));
     let _ = std::fs::create_dir_all(scratch);
@@ -2633,6 +2660,20 @@ fn execute_verification_command(
     // then add fresh — `worktree add` refuses a registered path.
     let _ = git(&layout.repository, &["worktree", "prune"]);
     let _ = std::fs::remove_dir_all(&worktree);
+    // The log path is fixed per requirement and reused across retries.
+    // Clear any prior attempt's log before this attempt can inherit it:
+    // a refusal or a pre-create spawn failure never writes a fresh log
+    // and must not read the previous attempt's evidence back. The path
+    // is supervisor-owned scratch; remove a link itself, never follow it.
+    match std::fs::symlink_metadata(&log_path) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = std::fs::remove_dir_all(&log_path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(&log_path);
+        }
+        Err(_) => {}
+    }
     let (result, output, operational) = match git(
         &layout.repository,
         &[
@@ -2688,7 +2729,7 @@ fn execute_verification_command(
                             ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
                         ],
                     };
-                    run_verification_command(argv, &worktree, &log_path, &env, timeout)
+                    run_verification_command(exec_argv, &worktree, &log_path, &env, timeout)
                 }
                 Enforcement::Contained(ctx) => {
                     // #672: mount points materialize host-side in
@@ -2780,7 +2821,7 @@ fn execute_verification_command(
                         Ok(tree_binds) => run_verification_contained(
                             ctx,
                             layout,
-                            argv,
+                            exec_argv,
                             &worktree,
                             &gitdir,
                             &log_path,
@@ -2793,11 +2834,23 @@ fn execute_verification_command(
                     }
                 }
             };
+            // Only a run that actually produced this attempt's log may
+            // supply captured bytes or failure identities: a refusal or
+            // a spawn failure before the log is created must not read a
+            // prior attempt's file back.
+            let log_produced = matches!(
+                &run,
+                VerificationRun::Finished(_) | VerificationRun::TimedOut
+            );
             // Read back only the bounded tail — never the whole file:
             // a large writer must not size the supervisor's memory.
             // The cap is the dispatch profile's: 64 KiB recorded v1,
             // 8 MiB approved v2.
-            let captured = read_log_tail(&log_path, output_cap);
+            let captured = if log_produced {
+                read_log_tail(&log_path, output_cap)
+            } else {
+                String::new()
+            };
             // A spawn refusal, a typed pre-launch refusal, or a
             // relay-reported infrastructure failure is operational —
             // the machinery could not run the command; the marker,
@@ -2813,22 +2866,64 @@ fn execute_verification_command(
                 VerificationRun::Finished(s) if s.code().is_some_and(|c| c != 0)
             ) && (crate::egress::relay_status(&captured).is_some()
                 || crate::containment::bwrap_setup_failure(&captured)));
-            let (outcome, output) = settle_outcome(run, &captured, timeout);
+            let (outcome, output) = settle_outcome(run, &captured, timeout, contract);
             // An operational failure is never a verdict: the
             // machinery could not run the command, so the outcome
             // is `Inconclusive` under the marker — the same shape
             // the remote collector records for `unavailable`
             // (#602 Stage D final, L1). A `Fail` here would mint a
             // certified negative for a command that never ran.
-            (
-                if operational {
-                    VerificationOutcome::Inconclusive
-                } else {
-                    outcome
-                },
-                output,
-                operational,
-            )
+            let outcome = if operational {
+                VerificationOutcome::Inconclusive
+            } else {
+                outcome
+            };
+            // #913: the local coordinator-side runner is a second
+            // verification consumer of the same recorded-output
+            // contract. A failing test can sit before the retained
+            // tail (v1 64 KiB / v2 8 MiB), so prepend the bounded
+            // failure identities scanned from the log within the same
+            // output cap.
+            let identities = if outcome == VerificationOutcome::Pass || !log_produced {
+                Vec::new()
+            } else {
+                // Merge the bounded prefix scan with identities already
+                // present in the captured tail so a diagnostic past the
+                // scan cap is never trimmed away by the output budget.
+                let scanned = read_log_failure_identities(&log_path, output_cap);
+                let captured_identities = failure_identities(&captured);
+                merge_failure_identities(&scanned, &captured_identities)
+            };
+            // `settle_outcome` may prepend a synthetic diagnostic
+            // (timeout, out-of-contract exit) ahead of the captured
+            // output. That line is evidence metadata, not captured
+            // bytes: keep it ahead of the excerpt so trimming the
+            // captured tail never drops why the run was
+            // inconclusive. Apply the output budget unconditionally —
+            // including pass outcomes, where lossy UTF-8 decoding can
+            // expand an `output_cap`-sized byte capture up to three
+            // times its size, and when no failure identity is
+            // recognised.
+            let (prefix, body) = if captured.is_empty() {
+                ("", output.as_str())
+            } else {
+                match output.strip_suffix(captured.as_str()) {
+                    Some(prefix) if prefix.is_empty() || prefix.ends_with('\n') => {
+                        (prefix, captured.as_str())
+                    }
+                    _ => ("", output.as_str()),
+                }
+            };
+            let remaining = output_cap.saturating_sub(prefix.len() as u64);
+            let excerpt = retained_excerpt(
+                body,
+                &identities,
+                remaining,
+                usize::try_from(remaining).unwrap_or(usize::MAX),
+                |s| s.len() as u64,
+            );
+            let output = format!("{prefix}{excerpt}");
+            (outcome, output, operational)
         }
     };
     let _ = git(

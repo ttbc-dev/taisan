@@ -268,7 +268,7 @@ fn v03_operational_claims_separate_baseline_from_target() {
     for required in [
         "The rechecked stop path sends SIGKILL directly",
         "the SIGTERM stage and grace wait are not implemented",
-        "The setup preflight, not the read-only `check`",
+        "The setup preflight, not `check`",
     ] {
         assert!(
             operational.contains(required),
