@@ -58,7 +58,7 @@ the footer's 12-character snapshot digest (`shadow_status.rs:148-164,298-518`).
   writes the role's bound actor and requires `CommentWrite`
   (`signal.rs:536`). The adapter gate resolves the role's `credential_ref`
   at use time and requires the resolved credential to authenticate as the
-  intent's actor (`crates/workloop-github/src/adapter.rs:355-407`). Pinned
+  intent's actor (`crates/workloop-github/src/adapter.rs:355-417`). Pinned
   by `contract_review_signals.rs::status_vehicle_uses_review_role_actor_and_lifecycle_keeps_publication`
   and the fixture end-to-end assertion in
   `fixture_adapter.rs::a_sealed_verdicts_obligation_delivers_as_a_pr_review_through_the_fixture_outbox`
@@ -90,7 +90,7 @@ the footer's 12-character snapshot digest (`shadow_status.rs:148-164,298-518`).
   `shadow-status` marker, hidden heads marker escaping, and head guard are
   untouched (`shadow_status.rs:232-254,451`). The adapter still finds/patches only a comment whose trailing
   marker envelope matches and whose author equals `intent.actor`
-  (`crates/workloop-github/src/adapter.rs:4666-4670,5878-5882`), so an
+  (`crates/workloop-github/src/adapter.rs:4298-4302,4810-4814,6099-6103`), so an
   existing publication-actor comment under the same marker is foreign to
   the new review-actor intent and is neither adopted nor edited; the
   adapter tests `a_shadow_status_upsert_with_identical_leading_marker_body_writes_nothing`
@@ -116,7 +116,7 @@ the footer's 12-character snapshot digest (`shadow_status.rs:148-164,298-518`).
 - **Failure handling remains bounded and advisory.** Because the status
   intent now runs under the review role, a failed status delivery is
   classified as an advisory review side effect
-  (`crates/workloop-core/src/work.rs:9261-9289,10637-10645`): it records the failure
+  (`crates/workloop-core/src/work.rs:9261-9289,10669-10677`): it records the failure
   on the signal row, charges the advisory transport account, and retries
   through the bounded service pass
   (`max_review_publication_attempts`) rather than pausing the publication
