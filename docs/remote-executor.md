@@ -123,15 +123,22 @@ the recorded incarnation proving the writer gone, or operator fencing
 through the named Attention/`remote_fence` flow (§4.3) — never a
 coordinator-side expiry of the recorded binding.
 
-Remote verification shares this single execution slot under a
-durable FIFO admission queue (#891): every prepared run carries the
-subject's stable enqueue sequence, and a free slot admits the oldest
-prepared waiter first, so a newer arrival — including a continuously
-producing Work — cannot overtake an older request (bounded
-fairness). A run that already spent a start ordinal is reconciled
-rather than deferred against its own unproven residue: the drive
-re-mints the start under a fresh ordinal and lets the endpoint's own
-admission answer, and an `unknown` start answer transitions to
+Remote verification shares this bounded execution-slot pool under a
+durable FIFO admission queue (#891, #696): every prepared run carries
+the subject's stable enqueue sequence, and a free slot admits the
+oldest prepared waiter first, so a newer arrival — including a
+continuously producing Work — cannot overtake an older request
+(bounded fairness). The verify drive probes against the
+`max_concurrent_invocations` bound sealed on its run row at mint
+(absent/legacy: 1), never against a reloaded live descriptor. A run
+that already spent a start ordinal is reconciled rather than deferred
+against its own unproven residue: a pending start attempt replays its
+sealed canonical command bytes verbatim under the recorded operation
+id (a pre-field record gets one bounded fresh-ordinal resend), so the
+endpoint re-runs admission on one recorded operation instead of
+accumulating a new unanswered op record each saturated pass; that
+replayed saturation answer still records the `slot_busy` deferral
+marker, and an `unknown` start answer transitions to
 observation-driven reconciliation instead of a blind start loop. At
 the deadline only a run proven never-started — no start ordinal
 spent, or a verified `refused:limit_exceeded` that admitted no
@@ -275,13 +282,18 @@ A *sealed* start receipt is therefore final for that request by
 construction: the durable operation ledger admits exactly one `start`
 command per request, and a non-transient answer replays byte-for-byte
 — the transient `limit_exceeded` answer is the strip-and-resend case
-above, never such a receipt. That resend rule belongs
-to bound-request dispatch — the remote-verification drive instead
-re-mints its `start` under a fresh ordinal on each pass
-(`mint_and_issue` in `crates/workloop-exec/src/remote_verify.rs`), so
-a spent `limit_exceeded` attempt is recorded on the run detail
-without ever sealing a verdict, and the pass deadline bounds the
-wait for the slot.
+above, never such a receipt. That resend rule applies to both bound
+dispatch and the remote-verification drive: `mint_and_issue` in
+`crates/workloop-exec/src/remote_verify.rs` seals the pending start's
+canonical command bytes on the run detail before sending, and every
+later pass replays those exact bytes under the same operation id
+until `started` or a terminal verdict lands. A spent
+`limit_exceeded` attempt is recorded on the run detail without ever
+sealing a verdict, the `slot_busy` deferral marker stands while it
+waits, and the pass deadline bounds the wait for the slot. Only the
+execution-slot scope (`limit_scope: "execution_slots"`, or the
+absent member from a pre-#696 endpoint) is transient; any other
+`limit_exceeded` scope is a durable verdict that replays verbatim.
 
 ### 2.2 Two independent pluggability axes
 

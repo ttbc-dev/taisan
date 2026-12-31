@@ -3201,6 +3201,16 @@ fn a_pending_start_replays_verbatim() {
         json!(1),
         "no fresh ordinal mints while the attempt is pending: {detail}"
     );
+    assert_eq!(
+        detail["wait_reason"], "slot_busy",
+        "the pending replay's saturation answer still records the wait: {detail}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").expect("a wait marker row");
+    assert!(
+        result.environment_digest.contains("deferred:slot_busy"),
+        "a pending attempt waiting on slot saturation still records the \
+         slot_busy deferral marker: {result:?}"
+    );
 
     // The pass the slot frees, the same verbatim command admits.
     factory.feed(vec![

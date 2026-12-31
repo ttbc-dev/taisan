@@ -3718,20 +3718,38 @@ fn a_dead_incarnation_pending_start_foreign_scope_refusal_fences() {
 
     let mut transport = FakeTransport::new(
         "boot-2",
-        vec![Step::Answer(json!({
-            "status": "refused",
-            "reason": "limit_exceeded",
-            "limit_scope": "verify_task_bytes"
-        }))],
+        vec![
+            Step::Answer(json!({
+                "status": "refused",
+                "reason": "limit_exceeded",
+                "limit_scope": "verify_task_bytes"
+            })),
+            // The bounded probes: live, never a bound proof.
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+        ],
     );
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
 
-    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
     assert!(
         report.awaiting_dispatch.is_empty(),
         "a durable verdict is never parked for a resend: {:?}",
         report.awaiting_dispatch
     );
+    assert!(
+        report.fenced.is_empty(),
+        "the foreign-scope refusal takes the probe-and-fence path"
+    );
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+
     assert_eq!(
         report.fenced,
         vec![(

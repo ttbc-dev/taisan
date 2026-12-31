@@ -5683,6 +5683,7 @@ fn bound_endpoint() -> BoundEndpoint {
         coordinator_credential_ref: "env:TAISAN_COORDINATOR_KEY".into(),
         allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
         limits: ExecutorLimits::default(),
+        max_concurrent_invocations: 1,
     }
 }
 

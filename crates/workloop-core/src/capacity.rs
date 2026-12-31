@@ -107,12 +107,7 @@ pub fn possibly_live(state: &WriterState) -> bool {
 /// caller's dispatch scan; a store too dead to write still fails at
 /// the caller's own deferral apply, keeping the scan's per-item versus
 /// infrastructure distinction.
-pub fn remote_slot_busy(
-    tx: &dyn ReadView,
-    endpoint_id: &str,
-    excluding: &str,
-    limit: u32,
-) -> bool {
+pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str, limit: u32) -> bool {
     if limit == 0 {
         return true;
     }

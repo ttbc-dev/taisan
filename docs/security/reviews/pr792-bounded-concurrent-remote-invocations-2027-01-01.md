@@ -1,0 +1,72 @@
+# Per-change security review — bounded concurrent remote invocations (#696, PR #792)
+
+Date: 2027-01-01
+Scope: `issue-696-agent` rebased onto `main` (contract §4 execution-slot
+pool, endpoint config/admission, coordinator capacity probe, receipt-scope
+classification, verification pending-start replay, and normative docs).
+
+## Surfaces reviewed
+
+- `crates/workloop-core/src/executor.rs` — closed receipt vocabulary and the
+  shared `limit_scope` classification (`EXECUTION_SLOTS_LIMIT_SCOPE`,
+  `result_is_slot_saturation`, `receipt_is_slot_saturation`). No secret or
+  credential material is read or echoed; classification is a pure status/
+  reason/scope predicate.
+- `crates/workloop-core/src/capacity.rs`, `projection.rs`, `work.rs` —
+  coordinator endpoint-pool probe counts possibly-live peer bindings and
+  slot-holding verification runs against the sealed
+  `max_concurrent_invocations`; every unreadable/corrupt state read fails
+  closed to busy. The probe runs inside the caller's transaction against the
+  same snapshot as the global capacity claim.
+- `crates/workloop-executor/src/config.rs` — `max_concurrent_invocations`
+  defaults to 1 and rejects 0 at load; no weakening of credential, socket,
+  or containment configuration.
+- `crates/workloop-executor/src/service.rs` — start admission counts durable
+  `started` and `live_unknown` request records across every incarnation and
+  keeps the shared service lock, so concurrent starts cannot exceed the
+  bound; saturation leaves the staged credential and request `prepared`, and
+  `limit_scope: "execution_slots"` is left unanswered on the operation
+  ledger. Foreign-scope `limit_exceeded` and all other refusals stay durable
+  and replay verbatim.
+- `crates/workloop-exec/src/remote_reconcile.rs`,
+  `remote_verify.rs`, `supervisor.rs` — the coordinator deferral/wait paths,
+  verification FIFO queue, mint-time sealed bound, and verbatim pending-start
+  replay preserve the sealed-binding rule (no live-config rebinding), do not
+  extend the authorization deadline, and never bypass ownership checks.
+- `docs/executor-transport-contract.md` §4, `docs/remote-executor.md`,
+  `docs/remote-executor-endpoint.md`, `docs/remote-executor-quickstart.md`
+  — normative pool/admission text, mixed-version scope classification, and
+  the decision table + fault-case test map.
+
+## Invariants checked
+
+- Credential refs/values: unchanged; no new argv/env/request/log/error
+  surface carries a resolved credential. Saturation keeps the staged
+  `runtime-auth` file at its original retention point; overlapping
+  Invocations keep separate request directories and reclaim only their own
+  bodies.
+- Containment/isolation: each concurrent Invocation retains its own
+  workspace, output, staging and process lifecycle; stopping or reclaiming
+  one sibling leaves the other's process, credential and state intact
+  (`overlapping_invocations_keep_isolated_resources_and_cleanup`).
+- Identity before effect / durable receipts: start admission scan and
+  `live_unknown` commit serialize under the service lock; transient
+  execution-slot refusals are never stored, foreign-scope refusals are
+  stored and replayed byte-for-byte, pending verify starts replay the same
+  operation id instead of accumulating new records.
+- Fail-closed state: corrupt or unreadable binding/run detail holds the
+  endpoint pool busy; zero concurrency is rejected at configuration load.
+- Deadline authority: waiting on saturation stays inside the sealed
+  authorization deadline and does not extend it; a spent/unproven start
+  reconciles stop and fences while holding its slot fail-closed.
+
+## Verdict
+
+No findings. The change widens endpoint concurrency only through an
+explicit validated operator bound, preserves the trust boundary and
+fail-closed capacity accounting, and adds regression coverage for the
+scope-distinction, pending-replay, slot-wait, and overlapping-isolation
+cases. Residual accepted risks remain those in `AGENTS.md` "Out of scope"
+(sandbox escapes, same-UID state-root writer, private transport, operator
+environment trust, and resource exhaustion inside declared per-Invocation
+limits).

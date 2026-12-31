@@ -2939,6 +2939,114 @@ fn a_proven_stop_frees_one_slot_under_the_bound() {
     assert_eq!(fx.port.spawn_calls(), 3);
 }
 
+/// Overlapping Invocations under the bound keep their own workspace,
+/// output, credential staging, and stop/reclaim lifecycle (#696):
+/// stopping and reclaiming the first request seals only its own
+/// record and removes only its own bodies — the sibling's process,
+/// staged credential, and lifecycle stay intact.
+#[test]
+fn overlapping_invocations_keep_isolated_resources_and_cleanup() {
+    let fx = slotted_fixture("overlap-isolation", 2);
+    let deadline = now_seconds() + 3600;
+    let config = launch_config(deadline);
+    let launch_digest = launch_config_digest_of(&config);
+
+    // Request A holds slot one with its own staged credential.
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_digest,
+        b"secret-a",
+    ));
+    assert_eq!(ack.status, "staged");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    // Request B holds slot two with its own credential.
+    let peer = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer, "op-prepare-2", deadline);
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        "e-9:inv:9",
+        "inv-42",
+        &launch_digest,
+        b"secret-b",
+    ));
+    assert_eq!(ack.status, "staged");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    let dir_a = fx.state.request_path(REQUEST_ID);
+    let dir_b = fx.state.request_path("e-9:inv:9");
+    assert!(dir_a != dir_b, "each Invocation has its own request dir");
+    let auth_a = dir_a.join("runtime-auth");
+    let auth_b = dir_b.join("runtime-auth");
+    assert_eq!(std::fs::read(&auth_a).expect("a credential"), b"secret-a");
+    assert_eq!(std::fs::read(&auth_b).expect("b credential"), b"secret-b");
+    for (dir, marker) in [(&dir_a, "a"), (&dir_b, "b")] {
+        for name in ["workspace", "out"] {
+            std::fs::create_dir_all(dir.join(name)).expect("sibling dirs");
+            std::fs::write(dir.join(name).join(marker), marker).expect("marker");
+        }
+    }
+
+    // Stopping A proves its writer gone and frees only its slot; B's
+    // record, process observation, credential, and workspace stay.
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+    assert_eq!(
+        fx.state
+            .request("e-9:inv:9")
+            .expect("peer request")
+            .expect("peer record")
+            .state,
+        "started",
+        "stopping one overlapping Invocation never stops its sibling"
+    );
+    let observe = ExecutorCommandV1::new(
+        peer.clone(),
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&fx.service, &observe).expect("observe");
+    assert_eq!(
+        receipt.result["status"], "running",
+        "the sibling process is still live: {}",
+        receipt.result
+    );
+
+    // Reclaiming A's bodies removes only A's workspace/out/credential.
+    fx.state.reclaim_bodies(REQUEST_ID).expect("reclaim a");
+    assert!(!auth_a.exists(), "A's staged credential is reclaimed");
+    assert!(!dir_a.join("workspace").exists());
+    assert!(!dir_a.join("out").exists());
+    assert_eq!(
+        std::fs::read(&auth_b).expect("b credential intact"),
+        b"secret-b"
+    );
+    assert!(dir_b.join("workspace").join("b").is_file());
+    assert!(dir_b.join("out").join("b").is_file());
+    assert_eq!(fx.port.spawn_calls(), 2);
+}
+
 /// The configured bound refuses zero at load (#696): a bound that
 /// admits no Invocation can never be honored — it fails closed in
 /// configuration, not at the first refused start.
