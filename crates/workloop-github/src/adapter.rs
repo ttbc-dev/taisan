@@ -3688,6 +3688,20 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let is_verdict_publication_artifact =
             |review: &RemoteReview| matches_publication(review, false);
         let is_own_verdict_publication = |review: &RemoteReview| matches_publication(review, true);
+        // Inline comments attached to taisan's own verdict-publication
+        // review are part of that artifact too (#904): never ingest them
+        // as independent review findings on the poll head.
+        let own_verdict_review_ids: HashSet<String> = reviews
+            .iter()
+            .filter(|review| is_verdict_publication_artifact(review))
+            .map(|review| review.review_id.clone())
+            .collect();
+        let findings = findings.map(|findings| {
+            findings
+                .into_iter()
+                .filter(|finding| !own_verdict_review_ids.contains(&finding.review_id))
+                .collect::<Vec<_>>()
+        });
         let has_independent_review = reviews
             .iter()
             .any(|review| !is_verdict_publication_artifact(review));
@@ -4710,7 +4724,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }),
                 }
             }
-            HostAction::PublishReviewFeedback { change, head, body } => match self
+            HostAction::PublishReviewFeedback {
+                change,
+                head,
+                body,
+                inline_comments,
+            } => match self
                 .client
                 .reviews(&intent.repository, &change.change_request)
             {
@@ -4758,6 +4777,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                     review_id: review.review_id.clone(),
                                     head: head.clone(),
                                     body_digest,
+                                    comments_digest: Some(
+                                        workloop_core::publication::review_comments_digest(
+                                            inline_comments,
+                                        ),
+                                    ),
                                 }),
                             })
                         }
@@ -6023,7 +6047,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }
                 }
             }
-            HostAction::PublishReviewFeedback { change, head, body } => {
+            HostAction::PublishReviewFeedback {
+                change,
+                head,
+                body,
+                inline_comments,
+            } => {
                 // Same immediate head re-read as the comment write:
                 // the review binds the revision it was posted against,
                 // so a moved head aborts before the write lands on a
@@ -6085,6 +6114,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     &change.change_request,
                     &head.object,
                     body,
+                    inline_comments,
                 ) {
                     Ok(review) if review.commit_sha != head.object => {
                         // The host bound the review to a different
@@ -6162,6 +6192,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                     review_id: review.review_id,
                                     head: head.clone(),
                                     body_digest,
+                                    comments_digest: Some(
+                                        workloop_core::publication::review_comments_digest(
+                                            inline_comments,
+                                        ),
+                                    ),
                                 }],
                             )),
                             now,

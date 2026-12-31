@@ -2851,6 +2851,7 @@ fn review_feedback_applies_bound_to_the_examined_head() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -2862,6 +2863,7 @@ fn review_feedback_applies_bound_to_the_examined_head() {
                 review_id,
                 head: bound,
                 body_digest,
+                ..
             },
         ] => {
             assert_eq!(*seen, change);
@@ -2905,6 +2907,7 @@ fn review_feedback_aborts_when_the_head_moved() {
             change: change.clone(),
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -2952,6 +2955,7 @@ fn a_lost_review_response_reconciles_from_the_listing() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.client_mut().lose_response("publish_review");
@@ -3012,6 +3016,7 @@ fn review_feedback_reconcile_identifies_by_body_and_head() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -3042,6 +3047,7 @@ fn review_feedback_reconcile_identifies_by_body_and_head() {
             change: change2.clone(),
             head: head2,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -3252,6 +3258,7 @@ fn foreign_authored_review_never_settles_a_review_intent() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     let writes_before = adapter.client().writes().len();
@@ -3318,6 +3325,7 @@ fn foreign_authored_review_never_settles_a_review_intent() {
             change: change2,
             head: head2,
             body: "own feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW + 20).unwrap();
@@ -3405,6 +3413,7 @@ fn unattributable_review_author_is_indeterminate_not_present() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     let writes_before = adapter.client().writes().len();
@@ -3509,6 +3518,7 @@ fn foreign_attributed_effect_reconcile_appends_no_duplicate_receipt() {
             change,
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -3870,6 +3880,7 @@ fn definite_read_refusals_cover_all_actions_and_bounded_reconcile() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.client_mut().refuse_next("reviews", "FORBIDDEN");
@@ -4432,6 +4443,7 @@ fn indeterminate_reconcile_never_overwrites_attribution_verdict() {
             change,
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -4498,6 +4510,7 @@ fn post_write_readbacks_bind_host_reported_attribution() {
             change,
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -4630,6 +4643,7 @@ fn malformed_write_responses_record_unknown() {
             change,
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -6411,6 +6425,144 @@ fn own_verdict_publication_review_is_never_ingested_as_review_evidence() {
             } if id == "rv-real"
         )),
         "a genuine review by the same actor remains review evidence"
+    );
+}
+
+/// #904 — inline comments attached to taisan's own verdict-publication
+/// review are part of that artifact, never independent review
+/// findings: a poll that also sees an independent review must filter
+/// the own review's inline comments out of the ingested occurrence set.
+#[test]
+fn own_verdict_publication_inline_comments_are_not_ingested_as_review_findings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "self-inline-ingest");
+    let eid = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .map(|e| e.id))
+        })
+        .unwrap()
+        .unwrap();
+    let target = DiffTarget {
+        change: change.clone(),
+        head: head.clone(),
+        base: None,
+        target_revision: None,
+    };
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &work_id,
+                &eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: target.clone(),
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-genuine".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-1".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:1".into()),
+                        thread_id: None,
+                        summary: Some("real finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    assert_eq!(publication.inline_comments.len(), 1);
+    let own_comment_body = publication.inline_comments[0].body.clone();
+
+    // The remote holds taisan's own verdict review (summary body and
+    // its attached inline comment) plus a genuine independent review on
+    // the same head.
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+    adapter.client_mut().seed_review_finding(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        &own_comment_body,
+    );
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-real",
+        &head.object,
+        "review-agent",
+        "independent review",
+    );
+    adapter.client_mut().seed_review_finding(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-real",
+        &head.object,
+        "real independent finding",
+    );
+
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+    let recorded = observations(&store, &work_id);
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source_revision: Some(id),
+                ..
+            } if id == "rv-publication"
+        )),
+        "taisan's own verdict review is never a review fact"
+    );
+    let real = recorded
+        .iter()
+        .find_map(|o| match &o.fact {
+            ObservationFact::Review {
+                source_revision: Some(id),
+                occurrences,
+                ..
+            } if id == "rv-real" => Some(occurrences),
+            _ => None,
+        })
+        .expect("independent review fact");
+    assert!(
+        !real
+            .iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some(own_comment_body.as_str())),
+        "own verdict inline comments must not enter the occurrence set"
+    );
+    assert!(
+        real.iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some("real independent finding")),
+        "an independent review's findings are still ingested"
     );
 }
 

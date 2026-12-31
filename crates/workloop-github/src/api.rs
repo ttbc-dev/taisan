@@ -24,6 +24,7 @@ use workloop_core::identity::{
 };
 use workloop_core::mergeability::MergeabilityState;
 use workloop_core::observation::{CheckConclusion, IssueState};
+use workloop_core::publication::InlineReviewComment;
 
 use crate::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
@@ -550,16 +551,18 @@ pub trait GitHubApi {
 
     /// Publish one review feedback record bound to `head` — the
     /// review-lane `COMMENT` event, never an approval or a
-    /// change-request decision. The adapter re-reads the change's head
-    /// immediately before calling; the returned review is the host's
-    /// stored read-back, `commit_sha` carrying the revision GitHub
-    /// bound the review to.
+    /// change-request decision — with optional inline review comments
+    /// attached to the same review POST (#904). The adapter re-reads the
+    /// change's head immediately before calling; the returned review is
+    /// the host's stored read-back, `commit_sha` carrying the revision
+    /// GitHub bound the review to.
     fn publish_review(
         &mut self,
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
         head: &str,
         body: &str,
+        comments: &[InlineReviewComment],
     ) -> Result<RemoteReview, ApiError>;
 
     /// Read one review thread by its stable thread identity — the

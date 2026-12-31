@@ -1006,6 +1006,10 @@ pub enum NormalizedEffectFact {
         review_id: String,
         head: CommitRevision,
         body_digest: String,
+        /// Digest of the inline comments attached to the review (#904).
+        /// Absent on receipts recorded before inline comments existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comments_digest: Option<String>,
     },
     ReplyPosted {
         change: ChangeRequestRef,

@@ -10478,17 +10478,30 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
                 && target.as_ref().is_none_or(|t| &t.head == expected_head)
         }
         (
-            HostAction::PublishReviewFeedback { change, head, body },
+            HostAction::PublishReviewFeedback {
+                change,
+                head,
+                body,
+                inline_comments,
+            },
             NormalizedEffectFact::ReviewPublished {
                 change: reviewed,
                 head: reviewed_head,
                 body_digest,
+                comments_digest,
                 ..
             },
         ) => {
-            // The recorded body is the review's identity: a receipt
-            // carrying the right change/head but a different stored
-            // body never matches the intent.
+            // The recorded body is the review's identity and the
+            // inline comments digest binds the attached comments (#904):
+            // a receipt carrying the right change/head but a different
+            // stored body or attached inline payload never matches.
+            let comments_match = match comments_digest {
+                Some(digest) => {
+                    *digest == crate::publication::review_comments_digest(inline_comments)
+                }
+                None => inline_comments.is_empty(),
+            };
             reviewed == change
                 && reviewed_head == head
                 && *body_digest
@@ -10496,6 +10509,7 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
                         "review-v1",
                         &canonical_json(&serde_json::json!({ "body": body })),
                     )
+                && comments_match
         }
         (
             HostAction::ReplyToThread {
@@ -21149,6 +21163,7 @@ mod lifecycle_tests {
                     change: change.clone(),
                     head: head.clone(),
                     body: "v".into(),
+                    inline_comments: Vec::new(),
                 },
                 false,
             ),

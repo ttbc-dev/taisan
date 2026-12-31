@@ -1196,6 +1196,7 @@ mod tests {
             round_id: round_id.map(str::to_string),
             marker: format!("wl-review-verdict-{id}"),
             body: format!("body-{id}"),
+            inline_comments: Vec::new(),
             action_id: None,
             state,
             attempts: 1,

@@ -2308,6 +2308,7 @@ impl GitHubApi for GhCliApi {
         change_id: &ChangeRequestId,
         head: &str,
         body: &str,
+        comments: &[workloop_core::publication::InlineReviewComment],
     ) -> Result<RemoteReview, ApiError> {
         let slug = Self::slug(repository)?;
         if !valid_revision(head) {
@@ -2316,19 +2317,38 @@ impl GitHubApi for GhCliApi {
             });
         }
         let number = self.pull_number(repository, change_id)?;
+        let mut payload = serde_json::json!({
+            // The feedback record binds the revision it examined —
+            // a review without `commit_id` would float onto
+            // whatever head raced in between guard and write.
+            "commit_id": head,
+            "body": body,
+            // The review-lane event: feedback, never an approval
+            // or a change-request decision.
+            "event": "COMMENT",
+        });
+        if !comments.is_empty() {
+            // One review POST carries the summary body and its inline
+            // comments atomically (#904), all anchored to the post-image
+            // (RIGHT) line on the guarded head.
+            payload["comments"] = serde_json::Value::Array(
+                comments
+                    .iter()
+                    .map(|comment| {
+                        serde_json::json!({
+                            "path": comment.path,
+                            "line": comment.line,
+                            "side": "RIGHT",
+                            "body": comment.body,
+                        })
+                    })
+                    .collect(),
+            );
+        }
         let value = self.api(
             "POST",
             &format!("repos/{slug}/pulls/{number}/reviews"),
-            Some(&serde_json::json!({
-                // The feedback record binds the revision it examined —
-                // a review without `commit_id` would float onto
-                // whatever head raced in between guard and write.
-                "commit_id": head,
-                "body": body,
-                // The review-lane event: feedback, never an approval
-                // or a change-request decision.
-                "event": "COMMENT",
-            })),
+            Some(&payload),
         )?;
         let review_id = value
             .get("id")

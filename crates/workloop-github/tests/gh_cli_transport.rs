@@ -2259,7 +2259,7 @@ esac
     );
     let mut api = GhCliApi::with_gh(gh);
     let review = api
-        .publish_review(&repository(), &change_id(), "head-9", "feedback")
+        .publish_review(&repository(), &change_id(), "head-9", "feedback", &[])
         .unwrap();
     assert_eq!(review.review_id, "501");
     assert_eq!(review.commit_sha, "head-9");
@@ -2272,6 +2272,48 @@ esac
             && body.contains("\"body\":\"feedback\""),
         "the POST binds the examined revision as a comment review: {body}"
     );
+    assert!(
+        !body.contains("\"comments\""),
+        "an empty inline comment list is omitted from the POST: {body}"
+    );
+}
+
+#[test]
+fn publish_review_posts_inline_comments_anchored_on_the_right_side() {
+    let dir = tempdir("publish-review-inline");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$1 $2" in
+  "api graphql") echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}' ;;
+esac
+case "$2" in
+  repos/owner/repo/pulls/7/reviews) echo '{"id":502,"commit_id":"head-9","body":"summary","user":{"login":"rev-bot"}}' ;;
+esac
+"#,
+    );
+    let comments = vec![workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    }];
+    let mut api = GhCliApi::with_gh(gh);
+    let review = api
+        .publish_review(&repository(), &change_id(), "head-9", "summary", &comments)
+        .unwrap();
+    assert_eq!(review.review_id, "502");
+    let body = stdin_json(&dir);
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["commit_id"], "head-9");
+    assert_eq!(payload["body"], "summary");
+    assert_eq!(payload["event"], "COMMENT");
+    let posted = payload["comments"].as_array().expect("comments array");
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0]["path"], "src/a.rs");
+    assert_eq!(posted[0]["line"], 12);
+    assert_eq!(posted[0]["side"], "RIGHT");
+    assert_eq!(posted[0]["body"], "finding body");
 }
 
 #[test]
@@ -2299,7 +2341,7 @@ esac
     let mut api = GhCliApi::with_gh(&gh);
     assert!(
         matches!(
-            api.publish_review(&repository(), &change_id(), "head-9", "b"),
+            api.publish_review(&repository(), &change_id(), "head-9", "b", &[]),
             Err(ApiError::Refused { .. })
         ),
         "a 422 is a definite refusal"
@@ -2307,7 +2349,7 @@ esac
     fs::write(dir.join("mode.txt"), "lost").unwrap();
     assert!(
         matches!(
-            api.publish_review(&repository(), &change_id(), "head-9", "b"),
+            api.publish_review(&repository(), &change_id(), "head-9", "b", &[]),
             Err(ApiError::Unknown { .. })
         ),
         "a lost response is unknown — the review may have landed"

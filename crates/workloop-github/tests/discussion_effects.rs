@@ -191,6 +191,7 @@ fn each_effect_type_persists_its_own_intent_and_receipt() {
             change: change(),
             head: rev("head-1"),
             body: "looks right".into(),
+            inline_comments: Vec::new(),
         },
     );
     let reply_id = insert_intent(
@@ -287,6 +288,7 @@ fn applied_receipts_cite_the_freshly_read_object_identity() {
             change: change(),
             head: rev("head-1"),
             body: "review body".into(),
+            inline_comments: Vec::new(),
         },
     );
     let reply_id = insert_intent(
@@ -417,6 +419,7 @@ fn denied_review_stays_explicit_and_never_satisfies_the_stage() {
             change: change(),
             head: rev("head-1"),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
 
@@ -463,6 +466,7 @@ fn denied_review_stays_explicit_and_never_satisfies_the_stage() {
                     review_id: "rv-forged".into(),
                     head: rev("head-1"),
                     body_digest: "d".into(),
+                    comments_digest: None,
                 }],
             },
             observed_unix_seconds: NOW + 1,
@@ -504,6 +508,7 @@ fn unsupported_and_denied_are_distinct_result_classes() {
             change: change(),
             head: rev("head-1"),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
 

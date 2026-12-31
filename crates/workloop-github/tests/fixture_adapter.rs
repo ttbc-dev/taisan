@@ -2260,6 +2260,99 @@ fn a_sealed_verdicts_obligation_delivers_as_a_pr_review_through_the_fixture_outb
     }
 }
 
+/// #904 — a findings verdict posts anchored findings as inline PR
+/// review comments on the same head-bound review as the summary body;
+/// unanchored findings fold into the summary body's documented section
+/// and the review body never duplicates an inline finding.
+#[test]
+fn a_findings_verdict_posts_anchored_findings_as_inline_review_comments() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "pub-e2e-inline");
+    authorize(
+        &store,
+        &[HostCapability::CommentWrite, HostCapability::ReviewFeedback],
+    );
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "head-1");
+
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target("head-1"),
+                source: reviewer().actor.as_str().into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![
+                    OccurrenceInput {
+                        source_key: "f-1".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:12".into()),
+                        thread_id: None,
+                        summary: Some("anchored finding".into()),
+                        disposition: None,
+                    },
+                    OccurrenceInput {
+                        source_key: "f-2".into(),
+                        content_digest: None,
+                        severity: Some("style".into()),
+                        position: None,
+                        thread_id: None,
+                        summary: Some("folded finding".into()),
+                        disposition: None,
+                    },
+                ],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    let row = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        row.state,
+        workloop_core::publication::PublicationState::Delivered,
+        "the inline-comment review receipt settled the obligation"
+    );
+    assert_eq!(row.inline_comments.len(), 1);
+    assert_eq!(row.inline_comments[0].path, "src/a.rs");
+    assert_eq!(row.inline_comments[0].line, 12);
+    assert!(
+        row.inline_comments[0]
+            .body
+            .contains("🔴 **bug** — anchored finding")
+    );
+    assert!(
+        row.inline_comments[0]
+            .body
+            .contains("\"path\":\"src/a.rs\"")
+    );
+    assert!(!row.body.contains("anchored finding"));
+    assert!(
+        row.body
+            .contains("Findings without a resolvable inline anchor:")
+    );
+    assert!(row.body.contains("folded finding"));
+
+    let reviews = gh.review_records(&change());
+    assert_eq!(reviews.len(), 1, "one PR review carries body + comments");
+    assert_eq!(reviews[0].body, row.body, "summary body posts verbatim");
+    assert_eq!(reviews[0].inline_comments, row.inline_comments);
+    assert_eq!(reviews[0].head, "head-1");
+    assert_eq!(reviews[0].actor, reviewer());
+}
+
 /// #903 — an own-authored review already on the remote (the landed
 /// write whose receipt was lost) is adopted by the pre-write reconcile
 /// and settles the obligation without a duplicate post.

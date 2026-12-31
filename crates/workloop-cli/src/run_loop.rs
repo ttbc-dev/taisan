@@ -7848,6 +7848,7 @@ mod tests {
             change_id: &ChangeRequestId,
             head: &str,
             body: &str,
+            _comments: &[workloop_core::publication::InlineReviewComment],
         ) -> Result<RemoteReview, ApiError> {
             let fault = self.take_fault("publish_review");
             let lost = match &fault {

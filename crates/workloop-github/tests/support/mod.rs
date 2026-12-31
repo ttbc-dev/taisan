@@ -89,6 +89,9 @@ pub struct InMemoryGitHub {
     checks: Vec<(String, RemoteCheckRun)>,
     /// `(repository, change id)` → reviews, oldest first.
     reviews: BTreeMap<(String, String), Vec<RemoteReview>>,
+    /// `review id` → the inline review comments attached to that review
+    /// on the same POST (#904).
+    review_comments: BTreeMap<String, Vec<workloop_core::publication::InlineReviewComment>>,
     /// `thread id` → the stored review thread: identity, owning
     /// change, resolution state, and its comments (marker envelope
     /// included in `body`, as the wire stores it). Thread identities
@@ -708,6 +711,14 @@ impl InMemoryGitHub {
     fn pull_key(repository: &RepositoryRef, change_id: &ChangeRequestId) -> (String, String) {
         (repository.to_string(), change_id.as_str().to_string())
     }
+
+    /// Test control: the inline review comments stored with `review_id`.
+    pub fn stored_review_comments(
+        &self,
+        review_id: &str,
+    ) -> Option<&[workloop_core::publication::InlineReviewComment]> {
+        self.review_comments.get(review_id).map(Vec::as_slice)
+    }
 }
 
 impl GitHubApi for InMemoryGitHub {
@@ -1263,6 +1274,7 @@ impl GitHubApi for InMemoryGitHub {
         change_id: &ChangeRequestId,
         head: &str,
         body: &str,
+        comments: &[workloop_core::publication::InlineReviewComment],
     ) -> Result<RemoteReview, ApiError> {
         if let Some(err) = self.take_refusal("publish_review") {
             return Err(err);
@@ -1284,6 +1296,20 @@ impl GitHubApi for InMemoryGitHub {
             body: body.to_string(),
             changes_requested: false,
         };
+        self.review_comments
+            .insert(stored.review_id.clone(), comments.to_vec());
+        for (index, comment) in comments.iter().enumerate() {
+            self.findings.push((
+                repository.to_string(),
+                change_id.to_string(),
+                RemoteReviewFinding {
+                    finding_id: format!("rf-{}-{}", stored.review_id, index + 1),
+                    review_id: stored.review_id.clone(),
+                    commit_sha: head.to_string(),
+                    body: comment.body.clone(),
+                },
+            ));
+        }
         self.reviews.entry(key).or_default().push(stored.clone());
         self.writes
             .push(format!("publish_review_feedback:{repository}:{change_id}"));
