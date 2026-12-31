@@ -1007,7 +1007,7 @@ fn required_check_failure_counts_only_new_failed_validation() {
     assert_eq!(expanded.equivalent_failure_streak, 1);
     assert_eq!(
         expanded.equivalent_signature.as_deref(),
-        Some("checks:ci+sec:failure")
+        Some("checks-json:[\"ci\",\"sec\"]")
     );
     assert!(equivalent_failure_decisions(&rig).is_empty());
 
@@ -1022,7 +1022,7 @@ fn required_check_failure_counts_only_new_failed_validation() {
     );
     assert_eq!(
         polled.equivalent_signature.as_deref(),
-        Some("checks:ci+sec:failure")
+        Some("checks-json:[\"ci\",\"sec\"]")
     );
 
     // A distinct producer's recurring failure is a new validation.
@@ -1040,7 +1040,7 @@ fn required_check_failure_counts_only_new_failed_validation() {
     );
     assert_eq!(
         recurring.equivalent_signature.as_deref(),
-        Some("checks:ci+sec:failure")
+        Some("checks-json:[\"ci\",\"sec\"]")
     );
 }
 
@@ -1396,7 +1396,7 @@ fn multi_check_failures_accumulate_across_fix_revisions() {
     assert_eq!(first.equivalent_failure_streak, 1);
     assert_eq!(
         first.equivalent_signature.as_deref(),
-        Some("checks:ci+sec:failure")
+        Some("checks-json:[\"ci\",\"sec\"]")
     );
 
     let fix_head = CommitRevision::new(repo(), "1".repeat(40)).unwrap();
@@ -1424,7 +1424,7 @@ fn multi_check_failures_accumulate_across_fix_revisions() {
     );
     assert_eq!(
         mid.equivalent_signature.as_deref(),
-        Some("checks:ci+sec:failure")
+        Some("checks-json:[\"ci\",\"sec\"]")
     );
     post("sec", fix_head, CheckConclusion::Failure, NOW + 32);
     let end = usage(&rig);
@@ -1434,6 +1434,6 @@ fn multi_check_failures_accumulate_across_fix_revisions() {
     );
     assert_eq!(
         end.equivalent_signature.as_deref(),
-        Some("checks:ci+sec:failure")
+        Some("checks-json:[\"ci\",\"sec\"]")
     );
 }

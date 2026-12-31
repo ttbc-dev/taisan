@@ -13780,7 +13780,46 @@ fn mechanical_lane_settle(
             let mut usage = tx
                 .work_usage(&work.id)?
                 .unwrap_or_else(|| WorkUsage::new(&work.id));
-            if !already_counted {
+            let standing_required_streak =
+                usage.equivalent_signature.as_deref().is_some_and(|key| {
+                    !is_bound_verification_signature_key(key)
+                        && (key.starts_with("checks:") || key.starts_with("checks-json:"))
+                });
+            // A bound result evaluated lazily in the same transaction as a
+            // newer required-check failure (the latest observation is that
+            // failure on the current head) must not overwrite the newer
+            // required-check streak.
+            let driven_by_newer_check_failure = if standing_required_streak {
+                match current_target(tx, &work.id) {
+                    Ok(Some(target)) => tx
+                        .observations_for_work(&work.id)
+                        .map(|observations| {
+                            observations.last().is_some_and(|o| {
+                                matches!(
+                                    &o.fact,
+                                    ObservationFact::Check {
+                                        change,
+                                        head,
+                                        check_id,
+                                        conclusion: CheckConclusion::Failure,
+                                        ..
+                                    } if change == &target.change
+                                        && head == &target.head
+                                        && spec
+                                            .payload
+                                            .required_checks
+                                            .iter()
+                                            .any(|required| required == check_id)
+                                )
+                            })
+                        })
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !already_counted && !driven_by_newer_check_failure {
                 record_failure_observation(
                     &mut usage,
                     FailureObservation::from_optional(failure_signature),

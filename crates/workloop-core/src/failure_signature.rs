@@ -83,24 +83,20 @@ impl FailureSignature {
         if self.kind == REQUIRED_CHECKS_FAILURE_KIND
             && self.requirements.as_slice() == [REQUIRED_CHECKS_REQUIREMENT]
         {
-            // The legacy `checks:<ids>:failure` spelling joins the ids with
-            // `+`, which is ambiguous when an arbitrary configured check id
-            // itself contains `+` (`{a+b}` vs `{a, b}`). Keep the legacy
-            // spelling for unambiguous sets so existing durable rows still
-            // match, and use a distinct JSON encoding whenever `+` would make
-            // the joined form ambiguous. The two prefixes are disjoint, so the
-            // encodings cannot collide with each other.
-            if self.identities.iter().any(|id| id.contains('+')) {
+            // The legacy `checks:<id>:failure` spelling is kept only for a
+            // single check id without `+`. Any multi-member set joined with
+            // `+` could collide with a pre-upgrade durable single-check key
+            // whose id itself contains `+` (`{a, b}` vs `{a+b}`), so every
+            // multi-member set uses the unambiguous JSON encoding.
+            if self.identities.len() == 1 && !self.identities[0].contains('+') {
                 return format!(
-                    "checks-json:{}",
-                    serde_json::to_string(&self.identities).unwrap_or_default()
+                    "{}:{}:{}",
+                    REQUIRED_CHECKS_REQUIREMENT, self.identities[0], REQUIRED_CHECKS_FAILURE_KIND
                 );
             }
             return format!(
-                "{}:{}:{}",
-                REQUIRED_CHECKS_REQUIREMENT,
-                self.identities.join("+"),
-                REQUIRED_CHECKS_FAILURE_KIND
+                "checks-json:{}",
+                serde_json::to_string(&self.identities).unwrap_or_default()
             );
         }
         serde_json::to_string(self).unwrap_or_default()
@@ -274,12 +270,18 @@ mod tests {
     }
 
     #[test]
-    fn required_checks_canonical_key_keeps_legacy_spelling() {
-        let sig = FailureSignature::required_checks(["lint".into(), "ci".into()]).unwrap();
-        assert_eq!(sig.canonical_key(), "checks:ci+lint:failure");
+    fn required_checks_canonical_key_keeps_single_check_legacy_spelling() {
+        let sig = FailureSignature::required_checks(["ci".into()]).unwrap();
+        assert_eq!(sig.canonical_key(), "checks:ci:failure");
+        let multi = FailureSignature::required_checks(["lint".into(), "ci".into()]).unwrap();
+        assert_eq!(
+            multi.canonical_key(),
+            "checks-json:[\"ci\",\"lint\"]",
+            "multi-member sets use the unambiguous encoding"
+        );
         let dup =
             FailureSignature::required_checks(["ci".into(), "lint".into(), "ci".into()]).unwrap();
-        assert_eq!(sig, dup);
+        assert_eq!(multi, dup);
     }
 
     #[test]
@@ -293,13 +295,14 @@ mod tests {
             .unwrap()
             .canonical_key();
         assert_ne!(single_plus, pair);
-        assert_eq!(
-            pair, "checks:a+b:failure",
-            "unambiguous legacy spelling kept"
-        );
+        assert_eq!(pair, "checks-json:[\"a\",\"b\"]");
         assert!(
             single_plus.starts_with("checks-json:"),
-            "ambiguous set uses the disjoint encoding: {single_plus}"
+            "single plus id uses the unambiguous encoding: {single_plus}"
+        );
+        assert_ne!(
+            pair, "checks:a+b:failure",
+            "a new multi-member set cannot collide with a pre-upgrade single-plus key"
         );
 
         // Cross-pair collision shape: `{a+b, c}` vs `{a, b+c}`.
