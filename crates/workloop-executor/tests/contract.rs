@@ -2809,6 +2809,126 @@ fn an_ambiguous_stored_start_refusal_holds_the_endpoint_slot() {
     assert_eq!(fx.port.spawn_calls(), 0);
 }
 
+/// A fresh start operation id for a prepared request whose prior start
+/// carries an ambiguous durable refusal (a foreign-scope
+/// `limit_exceeded` verdict) returns the recorded verdict verbatim and
+/// never re-runs admission over it — no second process is created
+/// (contract §4 one-start slot, §4.1 never-re-admit rows, #696 review).
+#[test]
+fn a_fresh_start_id_replays_an_ambiguous_durable_refusal() {
+    let fx = fixture("fresh-start-ambiguous");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    let command = ExecutorCommandV1::new(
+        identity(&fx.service),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let verdict = ExecutorReceiptV1::new(
+        identity(&fx.service),
+        fx.service.incarnation().to_string(),
+        command.operation_id.clone(),
+        command.operation_kind,
+        command.payload_digest.clone(),
+        command.command_digest.clone(),
+        json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        }),
+    )
+    .expect("verdict");
+    fx.state
+        .put_operation(
+            &command.request_id,
+            &OpRecord {
+                operation_id: command.operation_id.clone(),
+                operation_kind: command.operation_kind.as_str().into(),
+                command_body_b64: workloop_executor::auth::base64_nopad_encode(
+                    &command.to_canonical_bytes().expect("command bytes"),
+                ),
+                command_digest: command.command_digest.clone(),
+                receipt_body_b64: Some(workloop_executor::auth::base64_nopad_encode(
+                    &verdict.to_canonical_bytes().expect("verdict bytes"),
+                )),
+                receipt_digest: Some(verdict.receipt_digest.clone()),
+            },
+        )
+        .expect("seed the recorded verdict");
+
+    // A fresh start id answers the recorded verdict verbatim — no
+    // admission re-run, no spawn.
+    let fresh = ExecutorCommandV1::new(
+        identity(&fx.service),
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&fx.service, &fresh).expect("receipt");
+    for member in ["status", "reason", "limit_scope"] {
+        assert_eq!(
+            receipt.result[member], verdict.result[member],
+            "the fresh start id returns the recorded durable verdict ({member})"
+        );
+    }
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+/// A prepared record whose stored start receipt cannot decode is
+/// corrupt — the occupancy scan fails closed: a peer start is refused
+/// with the slot-scoped saturation answer, never admitted over an
+/// unproven writer (#696 review).
+#[test]
+fn a_corrupt_stored_start_receipt_holds_the_endpoint_slot_fail_closed() {
+    let fx = fixture("corrupt-receipt-slot");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    let command = ExecutorCommandV1::new(
+        identity(&fx.service),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    fx.state
+        .put_operation(
+            &command.request_id,
+            &OpRecord {
+                operation_id: command.operation_id.clone(),
+                operation_kind: command.operation_kind.as_str().into(),
+                command_body_b64: workloop_executor::auth::base64_nopad_encode(
+                    &command.to_canonical_bytes().expect("command bytes"),
+                ),
+                command_digest: command.command_digest.clone(),
+                // A stored start receipt that cannot decode.
+                receipt_body_b64: Some("!!!not-base64!!!".into()),
+                receipt_digest: Some("digest".into()),
+            },
+        )
+        .expect("seed the corrupt receipt");
+
+    let peer = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer, "op-prepare-2", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(receipt.result["limit_scope"], "execution_slots");
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
 /// Concurrent arrivals cannot exceed the configured bound (#696):
 /// admission (occupancy scan plus the `live_unknown` commit) is
 /// serialized on the service lock, so racing starts admit at most
