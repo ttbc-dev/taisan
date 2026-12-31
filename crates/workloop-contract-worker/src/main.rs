@@ -593,6 +593,20 @@ fn run_request(args: &Args, ws: &Path) {
         }
     }
     let remote = remote_invocation();
+    let manifest_file = declared_file(args.file.clone());
+    // Refuse a declared-file shape the producing branch cannot honor
+    // before any workspace write — under remote custody the reserved
+    // `artifact.json` slot is the only one collection binds.
+    if args.mode == "clean-exit" && !read_only {
+        let file = manifest_file.as_ref().unwrap_or_else(|_| {
+            eprintln!("--file must stay inside the workspace");
+            std::process::exit(2);
+        });
+        if remote && Path::new(file) != Path::new("artifact.json") {
+            eprintln!("--file {file}: remote custody binds the reserved artifact.json slot");
+            std::process::exit(2);
+        }
+    }
     // The slot's custody classification is fixed before the worker
     // touches the workspace: the post-run sweep can move HEAD, the
     // index, and the workspace file, so only the pre-run HEAD tree is
@@ -600,7 +614,6 @@ fn run_request(args: &Args, ws: &Path) {
     // reserved `artifact.json` slot; the manifest write gate reads the
     // file it actually writes (`--file` under a local launch).
     let reserved_slot_before = slot_custody_at_head(ws, "artifact.json");
-    let manifest_file = declared_file(args.file.clone());
     let manifest_slot_before = match &manifest_file {
         Ok(file) => slot_custody_at_head(ws, file),
         Err(()) => reserved_slot_before,

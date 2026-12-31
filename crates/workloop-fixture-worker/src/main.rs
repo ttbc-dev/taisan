@@ -7,7 +7,7 @@
 
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -193,6 +193,30 @@ fn member_claims(
 
 fn workspace() -> PathBuf {
     std::env::current_dir().expect("fixture worker has a cwd")
+}
+
+/// `--file` names a path inside the managed workspace only. An
+/// absolute path or a `..` traversal is a denied host write; `.`
+/// components normalize away so the declared path compares verbatim
+/// against git's normalized tree paths.
+fn declared_file(arg: &str) -> Result<String, ()> {
+    let path = Path::new(arg);
+    if path.is_absolute() {
+        return Err(());
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            _ => return Err(()),
+        }
+    }
+    let normalized = normalized.to_str().ok_or(())?.to_string();
+    if normalized.is_empty() {
+        return Err(());
+    }
+    Ok(normalized)
 }
 
 fn write_artifact(path: &Path, body: &str) {
@@ -451,11 +475,33 @@ fn run_request(args: &Args, ws: &Path) {
         }
     }
     let remote = remote_invocation();
+    let manifest_file = declared_file(&args.file).unwrap_or_else(|_| {
+        eprintln!("--file {}: must stay inside the workspace", args.file);
+        std::process::exit(2);
+    });
+    // Refuse a non-default `--file` under remote custody before any
+    // workspace write: the reserved `artifact.json` slot is the only
+    // one the collection binds.
+    if remote
+        && behavior == "clean-exit"
+        && !read_only
+        && Path::new(&manifest_file) != Path::new("artifact.json")
+    {
+        eprintln!("--file {manifest_file}: remote custody binds the reserved artifact.json slot");
+        std::process::exit(2);
+    }
     // The slot's custody classification is fixed before the fixture
     // touches the workspace: the runtime (and the post-run sweep) can
     // move HEAD, the index, and the workspace file, so only the
-    // pre-run HEAD tree is the repository's own word.
-    let slot_before = slot_custody_at_head(ws, "artifact.json");
+    // pre-run HEAD tree is the repository's own word. The strip gate
+    // always reads the reserved `artifact.json` slot; the manifest
+    // write gate reads the file it actually writes.
+    let reserved_slot_before = slot_custody_at_head(ws, "artifact.json");
+    let manifest_slot_before = if manifest_file == "artifact.json" {
+        reserved_slot_before
+    } else {
+        slot_custody_at_head(ws, &manifest_file)
+    };
     // A producing run leaves real workspace content — `produced.txt`
     // bound to this invocation — so the produced commit carries a
     // delta beyond the artifact manifest itself (the same shape the
@@ -493,23 +539,19 @@ fn run_request(args: &Args, ws: &Path) {
     // would strand orchestrator evidence in the produced commit, so
     // it is refused outright in the producing branch.
     if remote && behavior == "clean-exit" && !read_only {
-        if Path::new(&args.file) != Path::new("artifact.json") {
-            eprintln!(
-                "--file {}: remote custody binds the reserved artifact.json slot",
-                args.file
-            );
-            std::process::exit(2);
-        }
-        let slot = ws.join(&args.file);
-        if !matches!(slot_before, SlotCustody::Content) {
+        let slot = ws.join(&manifest_file);
+        if !matches!(manifest_slot_before, SlotCustody::Content) {
             write_artifact(&slot, &bound_manifest(&request));
         }
     }
     if (args.git_commit || remote) && !read_only {
-        git_commit_produced(ws, remote, slot_before);
+        git_commit_produced(ws, remote, reserved_slot_before);
     }
     if !remote && behavior == "clean-exit" && !read_only {
-        write_artifact(&ws.join(&args.file), &bound_manifest(&request));
+        let slot = ws.join(&manifest_file);
+        if !matches!(manifest_slot_before, SlotCustody::Content) {
+            write_artifact(&slot, &bound_manifest(&request));
+        }
     }
     let log_path = out.join("runtime.log");
     let mut log_content = format!("fixture worker run {request_path}\n");
@@ -1037,6 +1079,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// `--file` normalizes `.` components to the git tree-path spelling
+    /// and refuses paths that escape the workspace.
+    #[test]
+    fn declared_file_normalizes_dot_components_and_refuses_escapes() {
+        assert_eq!(declared_file("./artifact.json").unwrap(), "artifact.json");
+        assert_eq!(declared_file("./notes.json").unwrap(), "notes.json");
+        assert_eq!(declared_file("dir/./notes.json").unwrap(), "dir/notes.json");
+        assert!(declared_file("../escape.txt").is_err());
+        assert!(declared_file("/tmp/escape.txt").is_err());
+        assert!(declared_file(".").is_err());
     }
 
     /// The HEAD-blob shape probe never buffers a committed blob past
