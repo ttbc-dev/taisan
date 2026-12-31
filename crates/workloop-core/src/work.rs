@@ -11196,12 +11196,19 @@ fn assess_check_failure(
     // failing check report on a new head counts, later reports of the
     // same unchanged set on that head are duplicates; a distinct
     // producer or a changed failing set still counts.
+    let webhook_event = obs
+        .delivery
+        .as_ref()
+        .is_some_and(|delivery| delivery.source == "github.webhook");
     let duplicate_reread = usage.equivalent_signature.as_deref() == Some(signature_key.as_str())
         && earlier_required_failure_on_head
         && prior_latest.is_some_and(|(prior_time, _, conclusion, prior_producer)| {
-            prior_time != obs.observed_unix_seconds
-                && conclusion == &CheckConclusion::Failure
+            conclusion == &CheckConclusion::Failure
                 && prior_producer == producer
+                // Two distinct webhook deliveries sharing the clamped
+                // event timestamp are separate failed validations (#831);
+                // any other same-second re-read is a duplicate.
+                && (prior_time != obs.observed_unix_seconds || !webhook_event)
         });
     if duplicate_reread {
         return Ok(());
@@ -13866,11 +13873,6 @@ fn mechanical_lane_settle(
                 // (`docs/evidence-gates.md`): hold for classification or
                 // human action instead of arming the next Fix. The
                 // recovery decision signature is still deduped on replay.
-                let counted_suffix = if already_counted {
-                    ""
-                } else {
-                    " [equivalent-failure-observation-counted-v1]"
-                };
                 pause_for_repair_continuation(
                     tx,
                     &execution,
@@ -13878,7 +13880,8 @@ fn mechanical_lane_settle(
                     &format!(
                         "{detail} — failure identity is unknown (unclassifiable \
                          verification diagnostics); automatic fix requeue withheld \
-                         pending classification or operator action{counted_suffix}"
+                         pending classification or operator action \
+                         [equivalent-failure-observation-counted-v1]"
                     ),
                     vec![RepairPrerequisite::OperatorDecision],
                     Some(RepairContinuation {
@@ -13905,11 +13908,6 @@ fn mechanical_lane_settle(
                 // both publish and completion gates closed on this
                 // evidence, and a newer produced artifact drives the next
                 // evidence state.
-                let counted_suffix = if already_counted {
-                    ""
-                } else {
-                    " [equivalent-failure-observation-counted-v1]"
-                };
                 pause_for_repair_continuation(
                     tx,
                     &execution,
@@ -13917,7 +13915,8 @@ fn mechanical_lane_settle(
                     &format!(
                         "{detail} — automatic fix requeue authorized: artifact \
                          {}, failed verification results [{evidence}]; bound \
-                         recovery.max_fix_invocations{counted_suffix}",
+                         recovery.max_fix_invocations \
+                         [equivalent-failure-observation-counted-v1]",
                         artifact.artifact_id,
                     ),
                     vec![RepairPrerequisite::AutomaticRequeue],
