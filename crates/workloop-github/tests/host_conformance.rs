@@ -497,6 +497,7 @@ fn unsupported_operation_action(capability: &str) -> Option<HostAction> {
             change,
             head: rev("conformance-head"),
             body: "unsupported".into(),
+            inline_comments: Vec::new(),
         }),
         "thread_reply" => Some(HostAction::ReplyToThread {
             change,
@@ -1535,6 +1536,7 @@ fn review_feedback_applies_with_readback(
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     fixture.apply(store, config);

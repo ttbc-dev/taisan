@@ -1006,6 +1006,15 @@ pub enum NormalizedEffectFact {
         review_id: String,
         head: CommitRevision,
         body_digest: String,
+        /// Digest of the inline comments attached to the review (#904).
+        /// Absent on receipts recorded before inline comments existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comments_digest: Option<String>,
+        /// True when the host refused the inline anchors and the review
+        /// was posted once body-only with the inline findings folded
+        /// into `degraded_review_body` (#904).
+        #[serde(default, skip_serializing_if = "is_false")]
+        comments_degraded: bool,
     },
     ReplyPosted {
         change: ChangeRequestRef,
@@ -1034,6 +1043,10 @@ pub enum NormalizedEffectFact {
         observed: CommitRevision,
         relation: RefRelation,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// An evidence-backed assessment. `succeeded` requires verified
