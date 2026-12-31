@@ -1904,6 +1904,106 @@ fn a_retryable_pending_signal_holds_the_terminal_settle() {
 }
 
 #[test]
+fn unbound_role_pending_signal_does_not_hold_the_terminal_settle() {
+    let store = store();
+    let mut cfg = config();
+    cfg.budget.max_invocations = 1;
+    // Review actor bound, Publication actor absent: the head signal has
+    // a deliverable role, the lifecycle/status artifacts do not.
+    cfg.host.actors = vec![RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    }];
+    let (work, execution) = submit_with(&store, &cfg, "sig-unbound-role");
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    // Deliver the publication review and the review-authored head signal;
+    // the publication-role lifecycle/status rows stay pending and
+    // vehicle-less because no Publication actor is bound.
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .remove(0);
+    deliver_review(
+        &store,
+        &work,
+        publication.action_id.as_deref().unwrap(),
+        &publication.change,
+        &publication.head,
+        &publication.body,
+    );
+    let head = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver_head(
+        &store,
+        &work,
+        head.action_id.as_deref().expect("head vehicle"),
+        &head.change,
+        &head.marker,
+        &head.body,
+    );
+    let rows = signals(&store, &work);
+    assert_eq!(signal_for(&rows, "settled").state, SignalStatus::Pending);
+    assert!(signal_for(&rows, "settled").action_id.is_none());
+    assert!(
+        signal_for(&rows, "status:settled").action_id.is_none(),
+        "status row has no Publication actor to mint under"
+    );
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    set_execution_state(&store, &execution, from, ExecutionState::Paused);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution.clone(),
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-unbound-role-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "unbound-role pending rows never block the terminal settle: {decision:?}"
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == execution && d.reason == "outbox_reconciliation"),
+        "no outbox reconciliation deferral for undeliverable rows"
+    );
+    let execution_state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_eq!(execution_state, ExecutionState::Failed);
+}
+
+#[test]
 fn an_artifact_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
     let store = store();
     let (work, _) = submit(&store, "sig-ahead");

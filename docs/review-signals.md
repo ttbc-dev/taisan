@@ -139,15 +139,17 @@ another run's identity.
 
 ## 3. The artifacts and their vehicles
 
-Every non-status artifact body carries a `head:` line (the bound head
-SHA), a `run:` line (the run identity above), and a `work:` line;
-resolution bodies add `decision:` and `evidence:` lines. A
-field-presence contract test covers each artifact type. The status
-artifact uses the hermes shadow-status body below instead; its head
-travels in the hidden heads marker and the footer, while run and work
-identity remain on the `review_signals` row and the
-`WorkDetailView.signals` projection (the hermes status shape carries
-only head/verdict/snapshot fields, not run/work lines).
+Every non-status, non-head (lifecycle signal and resolution) artifact
+body carries a `head:` line (the bound head SHA), a `run:` line (the
+run identity above), and a `work:` line; resolution bodies add
+`decision:` and `evidence:` lines. A field-presence contract test covers
+those artifact types. The `status:*` artifact uses the hermes
+shadow-status body (§3.1) and the `head:*` artifact uses the hermes
+shadow-review-head body (§3.2) instead; their heads travel in their
+markers and visible lines, while run and work identity remain on the
+`review_signals` row and the `WorkDetailView.signals` projection (the
+hermes shapes carry only head/verdict/snapshot/state fields, not
+run/work lines).
 
 - **Signal artifacts** mint a head-guarded `PostComment` vehicle with
   a per-obligation marker (`wl-review-signal-<signal_id>`,
@@ -310,6 +312,10 @@ signal row so retries and reissues reuse identical bytes:
   operational history, the `shadow-status` comment stays the
   human-facing readout, and this comment is the hermes-compatible
   automation signal. They coexist; no existing marker/body changes.
+- A bare `head:settled` tag (no publication id) resolves the newest
+  non-superseded verdict publication for the head rather than falling
+  through to `in_progress`; a missing/unavailable verdict renders
+  `error`.
 - Counts come from the durable verdict publication row, never from
   currently-open findings, so a later judgment never rewrites a
   `reviewed` head signal. Taisan emits no hermes `skipped` state: its

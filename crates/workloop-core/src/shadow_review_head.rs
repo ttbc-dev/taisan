@@ -320,6 +320,12 @@ mod tests {
             .expect("visible line");
         assert!(!line.contains("bad -->"), "{line}");
         assert!(!line.contains("<!--"), "{line}");
+        // The visible line never carries a raw mention or autolink: the
+        // shared sanitizer inserts a zero-width break at both triggers.
+        assert!(!line.contains("@victim"), "{line}");
+        assert!(!line.contains("://evil"), "{line}");
+        assert!(line.contains("@\u{200B}victim"), "{line}");
+        assert!(line.contains(":\u{200B}//evil.example"), "{line}");
         assert!(
             line.chars().count()
                 <= "`0123456789ab` — **error**: ".chars().count() + MAX_REASON_CHARS + 1

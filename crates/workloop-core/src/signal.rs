@@ -90,9 +90,11 @@ pub struct ReviewSignal {
     pub head: CommitRevision,
     /// The `(head, state)` idempotency tag: `armed` | `running` |
     /// `settled` for lifecycle signals, `status:armed:<arm_id>` |
-    /// `status:running:<request_id>` | `status:settled:<publication_id>` |
+    /// `status:running:<request_id>` | `status:settled:<publication_id>[:<n>]` |
     /// `status:judgment:<command_id>` | `status:head[:<n>]` for the
-    /// upserted status artifact, and
+    /// upserted status artifact, `head:armed:<arm_id>` |
+    /// `head:running:<request_id>` | `head:settled:<publication_id>[:<n>]`
+    /// for the upserted hermes shadow-review-head artifact (#928), and
     /// `resolution:<kind>:<command_id>` for a halt/judgment resolution
     /// comment. The settled key carries the verdict publication id so
     /// same-head verdict publication changes refresh the comment; the
@@ -411,6 +413,83 @@ fn shadow_status_body(
     }))
 }
 
+const INCONCLUSIVE_HEAD_REASON: &str =
+    "inconclusive verdict — no completed review verdict covers this head";
+
+/// Which transition/verdict source a `head:*` artifact tag names.
+enum HeadSignalSource<'a> {
+    InProgress,
+    /// The settled publication id when the tag carries one; a bare
+    /// `head:settled` reads the newest publication for the head.
+    Settled(Option<&'a str>),
+    Unknown,
+}
+
+fn head_signal_source(artifact: &str) -> HeadSignalSource<'_> {
+    if let Some(rest) = artifact.strip_prefix("head:settled:") {
+        let publication_id = rest.split(':').next().unwrap_or_default();
+        if publication_id.is_empty() {
+            HeadSignalSource::Settled(None)
+        } else {
+            HeadSignalSource::Settled(Some(publication_id))
+        }
+    } else if artifact == "head:settled" {
+        HeadSignalSource::Settled(None)
+    } else if artifact == "head:armed"
+        || artifact.starts_with("head:armed:")
+        || artifact == "head:running"
+        || artifact.starts_with("head:running:")
+    {
+        HeadSignalSource::InProgress
+    } else {
+        HeadSignalSource::Unknown
+    }
+}
+
+/// Resolve the durable publication a `head:*` artifact renders from:
+/// a keyed settled tag selects its exact publication, a bare
+/// `head:settled` selects the newest verdict publication for the head,
+/// and non-settled/unknown tags resolve none.
+fn head_publication_for_artifact<'a>(
+    artifact: &str,
+    publications: &'a [ReviewPublication],
+    head: &CommitRevision,
+) -> Option<&'a ReviewPublication> {
+    match head_signal_source(artifact) {
+        HeadSignalSource::Settled(Some(publication_id)) => publications
+            .iter()
+            .find(|publication| publication.publication_id == publication_id),
+        HeadSignalSource::Settled(None) => newest_verdict_publication(publications, head),
+        HeadSignalSource::InProgress | HeadSignalSource::Unknown => None,
+    }
+}
+
+/// Map a durable verdict publication to the hermes head-signal state:
+/// `reviewed` carries the recorded finding count, `inconclusive` maps
+/// to `error` (taisan persists no skip reason, so `skipped` is never
+/// fabricated), and a missing verdict is an explicit error.
+fn head_outcome_from_publication(
+    publication: Option<&ReviewPublication>,
+) -> (HeadSignalState, Option<u32>, Option<String>) {
+    match publication {
+        Some(publication) if publication.verdict == PublicationVerdict::Inconclusive => (
+            HeadSignalState::Error,
+            None,
+            Some(INCONCLUSIVE_HEAD_REASON.to_string()),
+        ),
+        Some(publication) => (
+            HeadSignalState::Reviewed,
+            Some(publication.findings_count),
+            None,
+        ),
+        None => (
+            HeadSignalState::Error,
+            None,
+            Some("review verdict unavailable".to_string()),
+        ),
+    }
+}
+
 /// Render the one upserted hermes `shadow-review-head` artifact body
 /// (#928). Armed/running transitions render `in_progress`; a settled
 /// transition looks up its durable verdict publication and renders
@@ -424,34 +503,17 @@ fn shadow_review_head_body(
     artifact: &str,
     now_unix_seconds: i64,
 ) -> Result<String, StoreError> {
-    let (state, findings, reason) = if let Some(rest) = artifact.strip_prefix("head:settled:") {
-        let publication_id = rest.split(':').next().unwrap_or_default();
-        let publication = tx
-            .publications_for_change(&change.repository, change.change_request.as_str())?
-            .into_iter()
-            .find(|publication| publication.publication_id == publication_id);
-        match publication {
-            Some(publication) if publication.verdict == PublicationVerdict::Inconclusive => (
-                HeadSignalState::Error,
-                None,
-                Some(
-                    "inconclusive verdict — no completed review verdict covers this head"
-                        .to_string(),
-                ),
-            ),
-            Some(publication) => (
-                HeadSignalState::Reviewed,
-                Some(publication.findings_count),
-                None,
-            ),
-            None => (
-                HeadSignalState::Error,
-                None,
-                Some("review verdict unavailable".to_string()),
-            ),
+    let (state, findings, reason) = match head_signal_source(artifact) {
+        HeadSignalSource::InProgress => (HeadSignalState::InProgress, None, None),
+        HeadSignalSource::Settled(_) | HeadSignalSource::Unknown => {
+            let publications =
+                tx.publications_for_change(&change.repository, change.change_request.as_str())?;
+            head_outcome_from_publication(head_publication_for_artifact(
+                artifact,
+                &publications,
+                head,
+            ))
         }
-    } else {
-        (HeadSignalState::InProgress, None, None)
     };
     Ok(render_head_signal(&HeadSignalView {
         sha: head.object.clone(),
@@ -1331,6 +1393,126 @@ mod tests {
             name,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn shadow_review_head_inconclusive_verdict_renders_error() {
+        let head_a = head("head-a");
+        let inconclusive = publication(
+            "pub-inconclusive",
+            "head-a",
+            PublicationState::Pending,
+            PublicationVerdict::Inconclusive,
+            None,
+            1,
+        );
+        let (state, findings, reason) = head_outcome_from_publication(Some(&inconclusive));
+        assert_eq!(state, HeadSignalState::Error);
+        assert_eq!(findings, None);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("inconclusive verdict")),
+            "{reason:?}"
+        );
+        let body = render_head_signal(&HeadSignalView {
+            sha: head_a.object.clone(),
+            state,
+            findings,
+            reason,
+            at_unix_seconds: 1_700_000_000,
+        });
+        assert!(body.contains("**error**: inconclusive verdict"), "{body}");
+        assert!(body.contains("\"state\":\"error\""), "{body}");
+
+        // Pass/findings keep the recorded count; a missing publication is
+        // an explicit error rather than a false in_progress/reviewed.
+        let mut findings_pub = publication(
+            "pub-findings",
+            "head-a",
+            PublicationState::Pending,
+            PublicationVerdict::Findings,
+            Some("round-1"),
+            2,
+        );
+        findings_pub.findings_count = 2;
+        let (state, findings, reason) = head_outcome_from_publication(Some(&findings_pub));
+        assert_eq!(state, HeadSignalState::Reviewed);
+        assert_eq!(findings, Some(2));
+        assert_eq!(reason, None);
+        let (state, findings, reason) = head_outcome_from_publication(None);
+        assert_eq!(state, HeadSignalState::Error);
+        assert_eq!(findings, None);
+        assert_eq!(reason.as_deref(), Some("review verdict unavailable"));
+
+        // Artifact tag classification: settled tags never fall through to
+        // in_progress; a bare head:settled still resolves from the latest
+        // verdict for the head.
+        assert!(matches!(
+            head_signal_source("head:settled:pub-1:2"),
+            HeadSignalSource::Settled(Some("pub-1"))
+        ));
+        assert!(matches!(
+            head_signal_source("head:settled"),
+            HeadSignalSource::Settled(None)
+        ));
+        assert!(matches!(
+            head_signal_source("head:armed:arm-1"),
+            HeadSignalSource::InProgress
+        ));
+        assert!(matches!(
+            head_signal_source("head:running:req-1"),
+            HeadSignalSource::InProgress
+        ));
+        assert!(matches!(
+            head_signal_source("head:other"),
+            HeadSignalSource::Unknown
+        ));
+    }
+
+    #[test]
+    fn settled_head_without_publication_discriminant_is_not_in_progress() {
+        let head_a = head("head-a");
+        let pass = publication(
+            "pub-pass",
+            "head-a",
+            PublicationState::Pending,
+            PublicationVerdict::Pass,
+            Some("round-1"),
+            1,
+        );
+        let mut findings = publication(
+            "pub-findings",
+            "head-a",
+            PublicationState::Pending,
+            PublicationVerdict::Findings,
+            Some("round-2"),
+            2,
+        );
+        findings.findings_count = 1;
+        let publications = vec![pass, findings];
+        assert!(matches!(
+            head_signal_source("head:settled"),
+            HeadSignalSource::Settled(None)
+        ));
+        let selected = head_publication_for_artifact("head:settled", &publications, &head_a)
+            .expect("bare head:settled resolves the latest verdict publication");
+        assert_eq!(selected.publication_id, "pub-findings");
+        let (state, count, reason) = head_outcome_from_publication(Some(selected));
+        assert_eq!(state, HeadSignalState::Reviewed);
+        assert_eq!(count, Some(1));
+        assert_eq!(reason, None);
+        // An unknown head tag never resolves to an in_progress readout.
+        assert!(matches!(
+            head_signal_source("head:other"),
+            HeadSignalSource::Unknown
+        ));
+        let (state, _, _) = head_outcome_from_publication(head_publication_for_artifact(
+            "head:other",
+            &publications,
+            &head_a,
+        ));
+        assert_eq!(state, HeadSignalState::Error);
     }
 
     #[test]
