@@ -9230,7 +9230,9 @@ fn assess(
         // increment the equivalent-failure streak.
         ObservationFact::Check { conclusion, .. } => {
             if conclusion == &CheckConclusion::Failure {
-                assess_check_failure(tx, &execution, obs, now_unix_seconds)
+                assess_check_failure(tx, &execution, obs, now_unix_seconds)?;
+                persist_bound_deferral_on_check_failure(tx, &execution, now_unix_seconds)?;
+                Ok(())
             } else {
                 Ok(())
             }
@@ -9281,7 +9283,14 @@ fn assess(
     let Some(current) = tx.execution(&execution.id)? else {
         return Ok(());
     };
-    assess_completion(tx, config, &current, now_unix_seconds)
+    let check_failure_ingest = matches!(
+        &obs.fact,
+        ObservationFact::Check {
+            conclusion: CheckConclusion::Failure,
+            ..
+        }
+    );
+    assess_completion(tx, config, &current, now_unix_seconds, check_failure_ingest)
 }
 
 /// Decide one mergeability observation: a required-window conflict mints
@@ -11053,6 +11062,101 @@ fn seal_round(
     Ok(())
 }
 
+const EQUIVALENT_FAILURE_COUNTED_MARKER: &str = "[equivalent-failure-observation-counted-v1]";
+const EQUIVALENT_FAILURE_DEFERRED_MARKER: &str = "[equivalent-failure-observation-deferred-v1]";
+
+/// Persist a deferred invariant-violation decision when a required-check
+/// failure arrives while bound-verification negative evidence already
+/// exists, even if the Execution is not in a state that runs completion.
+fn persist_bound_deferral_on_check_failure(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let Some(work) = tx.work(&execution.work_id)? else {
+        return Ok(());
+    };
+    let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))? else {
+        return Ok(());
+    };
+    if !spec.payload.lanes.invariant_check {
+        return Ok(());
+    }
+    let Some(usage) = tx.work_usage(&work.id)? else {
+        return Ok(());
+    };
+    let standing_required = usage.equivalent_signature.as_deref().is_some_and(|key| {
+        !is_bound_verification_signature_key(key)
+            && (key.starts_with("checks:") || key.starts_with("checks-json:"))
+    });
+    if !standing_required {
+        return Ok(());
+    }
+    let Some(resolution) = mechanical_lane_resolution(tx, &work, &spec)? else {
+        return Ok(());
+    };
+    if !resolution.any_negative {
+        return Ok(());
+    }
+    let Some(LaneArtifactReadiness::Ready(artifact)) = lane_assessed_artifact(tx, &work)? else {
+        return Ok(());
+    };
+    let mut negative_items: Vec<&str> = resolution
+        .items
+        .iter()
+        .filter(|item| item.verdict == crate::observation::AssessmentVerdict::Negative)
+        .map(|item| item.id.as_str())
+        .collect();
+    negative_items.sort_unstable();
+    let mut negative_result_ids: Vec<&str> = resolution
+        .items
+        .iter()
+        .filter(|item| item.verdict == crate::observation::AssessmentVerdict::Negative)
+        .flat_map(|item| {
+            item.refs
+                .iter()
+                .filter_map(|r| r.id.strip_prefix("verification:"))
+        })
+        .collect();
+    negative_result_ids.sort_unstable();
+    negative_result_ids.dedup();
+    let evidence_signature = serde_json::json!({
+        "kind": "mechanical-invariant-violation",
+        "artifact": artifact.artifact_id.as_str(),
+        "verification_results": negative_result_ids,
+        "negative_items": negative_items,
+    })
+    .to_string();
+    let decisions = tx.recovery_decisions(&work.id)?;
+    if decisions.iter().any(|decision| {
+        decision.signature.as_deref() == Some(evidence_signature.as_str())
+            && matches!(
+                decision.classification.as_str(),
+                "invariant_violation" | "equivalent_failure"
+            )
+    }) {
+        return Ok(());
+    }
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work.id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: "invariant_violation".into(),
+            signature: Some(evidence_signature),
+            prerequisites: vec![RepairPrerequisite::AutomaticRequeue],
+            detail: format!(
+                "invariant item's bound verification recorded a failure — deferred                  pending newer required-check failure {EQUIVALENT_FAILURE_DEFERRED_MARKER}"
+            ),
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    let _ = now_unix_seconds;
+    Ok(())
+}
+
 /// A failed check on the current head counts toward the equivalent-
 /// failure bound; reaching it pauses for human action.
 fn assess_check_failure(
@@ -11217,15 +11321,11 @@ fn assess_check_failure(
         .delivery
         .as_ref()
         .is_some_and(|delivery| delivery.source == "github.webhook");
-    let duplicate_reread = usage.equivalent_signature.as_deref() == Some(signature_key.as_str())
+    let duplicate_reread = !webhook_event
+        && usage.equivalent_signature.as_deref() == Some(signature_key.as_str())
         && earlier_required_failure_on_head
-        && prior_latest.is_some_and(|(prior_time, _, conclusion, prior_producer)| {
-            conclusion == &CheckConclusion::Failure
-                && prior_producer == producer
-                // Two distinct webhook deliveries sharing the clamped
-                // event timestamp are separate failed validations (#831);
-                // any other same-second re-read is a duplicate.
-                && (prior_time != obs.observed_unix_seconds || !webhook_event)
+        && prior_latest.is_some_and(|(_, _, conclusion, prior_producer)| {
+            conclusion == &CheckConclusion::Failure && prior_producer == producer
         });
     if duplicate_reread {
         return Ok(());
@@ -13530,6 +13630,7 @@ fn mechanical_lane_settle(
     work: &Work,
     execution: &Execution,
     now_unix_seconds: i64,
+    check_failure_ingest: bool,
 ) -> Result<MechanicalSettle, StoreError> {
     let spec = tx
         .spec(&work.id, Some(work.approved_spec))?
@@ -13771,34 +13872,6 @@ fn mechanical_lane_settle(
                 "negative_items": negative_items,
             })
             .to_string();
-            let decisions = tx.recovery_decisions(&work.id)?;
-            let already_recorded = decisions.iter().any(|decision| {
-                decision.classification == "invariant_violation"
-                    && decision.signature.as_deref() == Some(evidence_signature.as_str())
-            });
-            let already_equivalent = decisions.iter().any(|decision| {
-                decision.classification == "equivalent_failure"
-                    && decision.signature.as_deref() == Some(evidence_signature.as_str())
-            });
-            // The existing evidence signature also dedupes the streak
-            // observation: one evidence set is counted once across
-            // repeated passes, restarts, and replay (#914). The failure
-            // signature itself stays separate from the recovery
-            // decision signature.
-            const COUNTED_MARKER: &str = "[equivalent-failure-observation-counted-v1]";
-            const DEFERRED_MARKER: &str = "[equivalent-failure-observation-deferred-v1]";
-            let has_counted_decision = decisions.iter().any(|decision| {
-                decision.signature.as_deref() == Some(evidence_signature.as_str())
-                    && (decision.classification == "equivalent_failure"
-                        || (decision.classification == "invariant_violation"
-                            && decision.detail.contains(COUNTED_MARKER)))
-            });
-            let has_deferred_decision = decisions.iter().any(|decision| {
-                decision.signature.as_deref() == Some(evidence_signature.as_str())
-                    && decision.classification == "invariant_violation"
-                    && decision.detail.contains(DEFERRED_MARKER)
-            });
-            let already_counted = has_counted_decision;
             let failure_signature = bound_verification_failure_signature(
                 &negative_items,
                 &negative_result_ids,
@@ -13811,6 +13884,33 @@ fn mechanical_lane_settle(
             let mut usage = tx
                 .work_usage(&work.id)?
                 .unwrap_or_else(|| WorkUsage::new(&work.id));
+            let decisions = tx.recovery_decisions(&work.id)?;
+            let already_equivalent = decisions.iter().any(|decision| {
+                decision.classification == "equivalent_failure"
+                    && decision.signature.as_deref() == Some(evidence_signature.as_str())
+            });
+            // The existing evidence signature also dedupes the streak
+            // observation: one evidence set is counted once across
+            // repeated passes, restarts, and replay (#914). The failure
+            // signature itself stays separate from the recovery
+            // decision signature.
+            const COUNTED_MARKER: &str = EQUIVALENT_FAILURE_COUNTED_MARKER;
+            const DEFERRED_MARKER: &str = EQUIVALENT_FAILURE_DEFERRED_MARKER;
+            let has_counted_decision = decisions.iter().any(|decision| {
+                decision.signature.as_deref() == Some(evidence_signature.as_str())
+                    && (decision.classification == "equivalent_failure"
+                        || (decision.classification == "invariant_violation"
+                            && decision.detail.contains(COUNTED_MARKER)))
+            });
+            let has_deferred_decision = decisions.iter().any(|decision| {
+                decision.signature.as_deref() == Some(evidence_signature.as_str())
+                    && decision.classification == "invariant_violation"
+                    && decision.detail.contains(DEFERRED_MARKER)
+            });
+            let deferred_was_counted = has_deferred_decision
+                && failure_key.as_deref().is_some()
+                && usage.equivalent_signature.as_deref() == failure_key.as_deref();
+            let already_counted = has_counted_decision || deferred_was_counted;
             let standing_required_streak =
                 usage.equivalent_signature.as_deref().is_some_and(|key| {
                     !is_bound_verification_signature_key(key)
@@ -13820,7 +13920,8 @@ fn mechanical_lane_settle(
             // newer required-check failure (the latest observation is that
             // failure on the current head) must not overwrite the newer
             // required-check streak.
-            let driven_by_newer_check_failure = if standing_required_streak {
+            let driven_by_newer_check_failure = if standing_required_streak && check_failure_ingest
+            {
                 match current_target(tx, &work.id) {
                     Ok(Some(target)) => tx
                         .observations_for_work(&work.id)
@@ -13850,7 +13951,10 @@ fn mechanical_lane_settle(
             } else {
                 false
             };
-            if !already_counted && !driven_by_newer_check_failure {
+            let deferred_now = !identity_unknown
+                && standing_required_streak
+                && (has_deferred_decision || driven_by_newer_check_failure);
+            if !already_counted && !deferred_now {
                 record_failure_observation(
                     &mut usage,
                     FailureObservation::from_optional(failure_signature),
@@ -13860,11 +13964,11 @@ fn mechanical_lane_settle(
                     usage: usage.clone(),
                 })?;
             }
-            let counted_now = has_counted_decision || !driven_by_newer_check_failure;
-            let detail_marker = if counted_now {
-                COUNTED_MARKER
-            } else {
+            let counted_now = already_counted || !deferred_now;
+            let detail_marker = if has_deferred_decision || !counted_now {
                 DEFERRED_MARKER
+            } else {
+                COUNTED_MARKER
             };
             // The limit decision belongs to this observation's failure
             // signature, never to another validation path that may have
@@ -13903,11 +14007,7 @@ fn mechanical_lane_settle(
                 // (`docs/evidence-gates.md`): hold for classification or
                 // human action instead of arming the next Fix. The
                 // recovery decision signature is still deduped on replay.
-                let record_decision = if counted_now {
-                    !has_counted_decision
-                } else {
-                    !has_deferred_decision && !already_recorded
-                };
+                let record_decision = !has_deferred_decision && !has_counted_decision;
                 pause_for_repair_continuation(
                     tx,
                     &execution,
@@ -13942,11 +14042,7 @@ fn mechanical_lane_settle(
                 // both publish and completion gates closed on this
                 // evidence, and a newer produced artifact drives the next
                 // evidence state.
-                let record_decision = if counted_now {
-                    !has_counted_decision
-                } else {
-                    !has_deferred_decision && !already_recorded
-                };
+                let record_decision = !has_deferred_decision && !has_counted_decision;
                 pause_for_repair_continuation(
                     tx,
                     &execution,
@@ -14145,7 +14241,7 @@ fn invariant_lane_gate(
     // pending machine evidence holds every check mint — machine-owned
     // unresolved is never a reason for LLM re-evaluation (Stage B, D-1).
     let subject_is_newest = publish_subject_is_newest_producer(tx, work, producing)?;
-    let hold = match mechanical_lane_settle(tx, config, work, execution, now_unix_seconds)? {
+    let hold = match mechanical_lane_settle(tx, config, work, execution, now_unix_seconds, false)? {
         MechanicalSettle::Proven => return Ok(subject_is_newest),
         MechanicalSettle::Violated | MechanicalSettle::Nonpositive => return Ok(false),
         MechanicalSettle::Hold => true,
@@ -17545,6 +17641,7 @@ fn assess_completion(
     config: &WorkloopConfig,
     execution: &Execution,
     now_unix_seconds: i64,
+    check_failure_ingest: bool,
 ) -> Result<(), StoreError> {
     if execution.state != ExecutionState::Waiting {
         return Ok(());
@@ -18045,7 +18142,14 @@ fn assess_completion(
     // the durable record — and a conclusive bound `Fail` records the
     // same repair pause a negative report earns. Anything unresolved
     // leaves the whole checker gate in force.
-    let mechanical = mechanical_lane_settle(tx, config, &work, execution, now_unix_seconds)?;
+    let mechanical = mechanical_lane_settle(
+        tx,
+        config,
+        &work,
+        execution,
+        now_unix_seconds,
+        check_failure_ingest,
+    )?;
     match mechanical {
         // A recorded nonpositive disposition or a pending-evidence hold
         // ends the completion read for this pass — and pending machine
@@ -19139,7 +19243,7 @@ fn sweep_one(
         // lane now belongs to the new check's evidence, not to this
         // pass's re-assessment.
         if execution.state == ExecutionState::Waiting {
-            assess_completion(tx, config, &execution, now_unix_seconds)?;
+            assess_completion(tx, config, &execution, now_unix_seconds, false)?;
             match tx.execution(&execution.id)?.map(|e| e.state) {
                 Some(ExecutionState::Succeeded) => return Ok(SweepOutcome::Completed),
                 Some(ExecutionState::Failed) => return Ok(SweepOutcome::TerminalFailure),

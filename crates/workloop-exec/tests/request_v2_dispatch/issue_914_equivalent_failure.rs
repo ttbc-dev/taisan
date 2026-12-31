@@ -978,7 +978,8 @@ fn required_check_failure_counts_only_new_failed_validation() {
     );
 
     // A duplicate failure conclusion for the same check/head is not a
-    // new failed validation.
+    // new failed validation, even within the same observed second.
+    post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 12);
     post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 12);
     let duplicate = usage(&rig);
     assert_eq!(duplicate.equivalent_failure_streak, 1);
@@ -1435,5 +1436,133 @@ fn multi_check_failures_accumulate_across_fix_revisions() {
     assert_eq!(
         end.equivalent_signature.as_deref(),
         Some("checks-json:[\"ci\",\"sec\"]")
+    );
+}
+
+#[test]
+fn bound_failure_recorded_after_check_observation_still_counts() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into()];
+    let rig = assess_rig_full("ic-914-bound-after-check", ic_argv("[]"), true, &cfg, items);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::Check {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+                check_id: "ci".into(),
+                producer: cfg.host.actors[0].actor.clone(),
+                conclusion: CheckConclusion::Failure,
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    assert_eq!(
+        usage(&rig).equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+
+    // The bound failure evidence is recorded after the check observation;
+    // a later settle must count it rather than treating the old check
+    // observation as newer.
+    seed_bound_failure(
+        &rig,
+        "vr-bound-after-check",
+        &rig.artifact_id,
+        &rig.produced,
+        TAP_ONE_FAILURE,
+    );
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let after = usage(&rig);
+    assert!(
+        after
+            .equivalent_signature
+            .as_deref()
+            .is_some_and(workloop_core::failure_signature::is_bound_verification_signature_key),
+        "the newer bound failure evidence is counted: {:?}",
+        after.equivalent_signature
+    );
+    assert_eq!(after.equivalent_failure_streak, 1);
+}
+
+#[test]
+fn older_bound_failure_deferred_at_check_ingest_is_not_counted_on_later_sweep() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into()];
+    let rig = assess_rig_full("ic-914-older-bound-defer", ic_argv("[]"), true, &cfg, items);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    seed_bound_failure(
+        &rig,
+        "vr-older-bound-defer",
+        &rig.artifact_id,
+        &rig.produced,
+        TAP_ONE_FAILURE,
+    );
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::Check {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+                check_id: "ci".into(),
+                producer: cfg.host.actors[0].actor.clone(),
+                conclusion: CheckConclusion::Failure,
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_signature.as_deref(),
+        Some("checks:ci:failure"),
+        "older bound evidence deferred at check ingest stays deferred on later sweeps"
+    );
+    assert_eq!(after.equivalent_failure_streak, 1);
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(
+        decisions.len(),
+        1,
+        "the deferred evidence keeps exactly one durable decision: {decisions:?}"
+    );
+    assert!(
+        decisions[0]
+            .detail
+            .contains("[equivalent-failure-observation-deferred-v1]"),
+        "the single decision records the deferred state: {decisions:?}"
     );
 }

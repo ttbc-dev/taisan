@@ -479,7 +479,7 @@ Material progress is a separately persisted versioned observation. Accepted new 
 | W1/E1 used two automatic fixes; E2 requests another | Accept the third only if other guards/bounds pass. Persist W1 usage three and E2's own Invocation charge |
 | E2 requests a fourth automatic fix after W1 usage three | Reject exhausted Work bound even with unused E2 Invocation slots |
 | Correction C1 fails exact check T with key K; C2 fails T with only timestamp/path changes | Two distinct post-correction validations under K; Attention. Duplicate delivery of C2 does not add a third |
-| New head/report has unclassifiable diagnostics | Preserve unknown; cannot assert a different cause, clear K, or automatically re-execute |
+| New head/report has unclassifiable diagnostics | Preserve the raw evidence as unknown; break continuity by resetting the consecutive streak and clearing stored key K without asserting another cause, and hold for classification or human action — never automatically re-execute |
 | T becomes valid and passes after explicit repair | Reset T's consecutive streak with retained evidence; retain previous failures, correction usage, and automatic elapsed time |
 | Restart after transport retry two during backoff | Preserve operation identity, consumed retries, and not-before time. The next retry is three, not one |
 | One hour automatic work, two hours human wait, then resume | Automatic time remains one hour; Execution runtime has charged one active hour — the wait is excluded (#710) — and the absolute Work deadline continues |

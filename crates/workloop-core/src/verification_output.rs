@@ -419,8 +419,6 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
             }
         } else if is_rustc_error_header(raw, line) {
             pending_rustc = Some(line.to_string());
-        } else if is_eslint_warning_line(line) && !is_indented_rustc_bracket(raw, line) {
-            // Warnings keep the file context but are not failure identities.
         } else if is_diagnostic(line) && !is_indented_rustc_bracket(raw, line) {
             saw_failure_line = true;
             let eslint_path = if is_eslint_error_line(line) && eslint_unix_location(line).is_none()
@@ -438,6 +436,8 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
                 &mut identities,
                 normalized_diagnostic_identity(&bounded_line, eslint_path)?,
             )?;
+        } else if is_eslint_warning_line(line) && !is_indented_rustc_bracket(raw, line) {
+            // Warnings keep the file context but are not failure identities.
         }
     }
     if let Some(header) = pending_rustc.take() {
@@ -3286,6 +3286,23 @@ error: test failed, to rerun pass `--lib`\n";
         assert!(
             ids.iter().any(|id| id == "rust_test:foobar"),
             "the distinct extension survives: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn error_line_that_also_matches_warning_shape_is_retained_and_normalized() {
+        let line = "/repo/src/a.js:1:1:  warning  thing [Error/rule]\n";
+        let ids = normalized_failure_identities(line).expect("mixed-shape error is known");
+        assert!(!ids.is_empty());
+        let retained = failure_identities(line);
+        assert!(
+            !retained.is_empty(),
+            "collector retains the mixed-shape error"
+        );
+        assert_eq!(
+            normalized_failure_identities(&retained.join("\n")).expect("known retained"),
+            ids,
+            "warning-before-error ordering matches retained collection"
         );
     }
 
