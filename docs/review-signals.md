@@ -345,7 +345,9 @@ signal row so retries and reissues reuse identical bytes:
     `inconclusive`; the bounded reason states that no completed review
     verdict covers the head).
 - The marker payload is canonical single-line JSON with `sha` (the
-  full transition head), `state` (`in_progress` | `reviewed` |
+  full transition head verbatim, never truncated — `CommitRevision`
+  bounds the opaque object id and exact-head automation must equate it
+  to the reviewed revision), `state` (`in_progress` | `reviewed` |
   `error`), `findings` on `reviewed`, `reason` on `error`, and `at`
   (the transition's commit time as RFC3339 UTC seconds, matching the
   shadow-status header). `<`, `>`, `@`, and `-` are unicode-escaped so
@@ -549,8 +551,9 @@ Contract cases the tests pin:
   `advisory_head_intents_are_not_settlement_blocking_actions`,
   `legacy_failed_head_signal_records_advisory_warning_without_pause`);
 - the shadow-review-head body renders the hermes shape for
-  in_progress/reviewed (0 and N findings)/error, escapes and bounds
-  untrusted fields, mints its upsert vehicle under the Review actor
+  in_progress/reviewed (0 and N findings)/error, preserves the full head
+  SHA verbatim in the marker (including long/escaped opaque ids), escapes
+  and bounds untrusted fields, mints its upsert vehicle under the Review actor
   (publication fallback on legacy bindings), supersedes head rows only
   within class, skips vehicles for moved-past heads, reissues failed
   head vehicles with the stored body unchanged, and patches one

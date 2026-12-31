@@ -23,11 +23,11 @@ issue comment through the existing `UpsertComment` write path.
 
 - **Untrusted data**: the head signal renders only the transition head
   SHA (typed `CommitRevision`, truncated and line-shape-neutralized at
-  `shadow_review_head.rs:73-85`) and fixed taisan-controlled state/reason
-  strings (`shadow_review_head.rs:45-55,193-199`); `reason` is still
+  `shadow_review_head.rs:72-84`) and fixed taisan-controlled state/reason
+  strings (`shadow_review_head.rs:48-55,194-200`); `reason` is still
   flattened, sanitized through the existing `sanitize_finding_field`,
-  bounded to 300 chars (`shadow_review_head.rs:88-105`), and the marker
-  JSON escapes `<`, `>`, `@`, `-` (`shadow_review_head.rs:157-190`,
+  bounded to 300 chars (`shadow_review_head.rs:87-104`), and the marker
+  JSON escapes `<`, `>`, `@`, `-` (`shadow_review_head.rs:156-191`,
   `escape_marker_json_text`). The body inputs are limited to the typed
   head, state enum, recorded publication finding count, and fixed
   inconclusive reason (`signal.rs:507-529`). A hostile reason cannot
@@ -60,7 +60,7 @@ issue comment through the existing `UpsertComment` write path.
 - **Secret exposure**: no secrets or resolved credentials enter the
   body, marker, or error text; the renderer's only inputs are the typed
   head, state, finding count, and bounded reason
-  (`shadow_review_head.rs:61-68,88-105,157-190`,
+  (`shadow_review_head.rs:59-68,87-104,156-191`,
   `signal.rs:507-529`).
 
 Verdict: no findings. One judgement call recorded: `inconclusive`

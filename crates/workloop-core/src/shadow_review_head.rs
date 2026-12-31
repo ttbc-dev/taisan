@@ -29,7 +29,6 @@ use crate::text::forges_line_shape;
 /// marker name, so the two forms never collide.
 pub(crate) const SHADOW_REVIEW_HEAD_MARKER: &str = "shadow-review-head";
 
-const MAX_SHA_MARKER_FIELD_BYTES: usize = 200;
 const MAX_REASON_CHARS: usize = 300;
 const DEFAULT_REASON: &str = "no reason recorded";
 
@@ -156,12 +155,14 @@ fn signal_line(view: &HeadSignalView) -> String {
 /// mentions, or a CommonMark-invalid `--` sequence.
 fn head_marker(view: &HeadSignalView) -> String {
     let mut payload = serde_json::Map::new();
+    // The marker's `sha` is the exact transition head, never truncated:
+    // exact-head automation equates it to the reviewed revision, and a
+    // typed CommitRevision already bounds the opaque object id (<=512
+    // bytes, no control characters) while the marker escaping keeps the
+    // payload inert.
     payload.insert(
         "sha".to_string(),
-        serde_json::Value::String(truncate_marker_field_to(
-            &view.sha,
-            MAX_SHA_MARKER_FIELD_BYTES,
-        )),
+        serde_json::Value::String(view.sha.clone()),
     );
     payload.insert(
         "state".to_string(),
@@ -355,6 +356,33 @@ mod tests {
             !raw_payload.contains('@'),
             "escaped @ in marker payload: {raw_payload}"
         );
+    }
+
+    #[test]
+    fn marker_sha_preserves_the_full_head_verbatim() {
+        // A long opaque commit object (with characters the marker
+        // escaping expands) must round-trip verbatim rather than being
+        // truncated with an ellipsis.
+        let long_head = format!("{}-{}", "a".repeat(250), "-".repeat(50));
+        let body = render_head_signal(&HeadSignalView {
+            sha: long_head.clone(),
+            state: HeadSignalState::Reviewed,
+            findings: Some(0),
+            reason: None,
+            at_unix_seconds: 1_700_000_000,
+        });
+        let marker = marker_payload(&body);
+        assert_eq!(marker["sha"], long_head);
+        assert!(!marker["sha"].as_str().unwrap().contains('…'));
+        let max_head = "b".repeat(512);
+        let body = render_head_signal(&HeadSignalView {
+            sha: max_head.clone(),
+            state: HeadSignalState::InProgress,
+            findings: None,
+            reason: None,
+            at_unix_seconds: 1_700_000_000,
+        });
+        assert_eq!(marker_payload(&body)["sha"], max_head);
     }
 
     #[test]
