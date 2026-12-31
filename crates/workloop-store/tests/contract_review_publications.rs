@@ -455,11 +455,7 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     let visible = visible_body(&row.body);
     assert!(
         visible.contains(
-            "✅ clean — reviewed `head-1`, no findings, nothing to converge\n\
-             verdict `aaaaaaaaaaaa`"
-                .split("`aaaaaaaaaaaa`")
-                .next()
-                .unwrap()
+            "✅ clean — reviewed `head-1`, no findings, all threads resolved\nverdict `"
         ),
         "{}",
         row.body
@@ -467,9 +463,10 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     assert!(
         visible.contains("verdict `")
             && visible.contains("on `head-1` — no findings.")
-            && visible.contains("reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld")
-            && visible.contains("snapshot `review-snapshot-")
-            && visible.contains("· snapshot_sha256 `"),
+            && visible.contains("reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported.")
+            && visible.contains("snapshot `live-local-repo-pr-1` · snapshot_sha256 `")
+            && !visible.contains("inconclusive withheld")
+            && !visible.contains("withheld from inline output"),
         "{}",
         row.body
     );
@@ -488,7 +485,7 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     }
     assert_eq!(row.verdict_sha256.len(), 64);
     assert_eq!(row.snapshot_sha256.len(), 64);
-    assert!(row.snapshot_id.starts_with("review-snapshot-"));
+    assert_eq!(row.snapshot_id, "live-local-repo-pr-1");
     assert!(row.category_counts.is_empty());
     assert_eq!(
         row.reconciled_counts,
@@ -629,8 +626,10 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
         row.body
     );
     assert!(visible.contains(
-        "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld"
+        "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported."
     ));
+    assert!(!visible.contains("inconclusive withheld"));
+    assert!(!visible.contains("withheld from inline output"));
     assert!(visible.contains(&format!(
         "snapshot `{}` · snapshot_sha256 `{}`",
         row.snapshot_id,
@@ -1721,7 +1720,7 @@ fn publication_metadata_is_recorded_and_survives_reissue_unchanged() {
     assert_eq!(row.snapshot_sha256.len(), 64);
     assert!(row.verdict_sha256.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(row.snapshot_sha256.chars().all(|c| c.is_ascii_hexdigit()));
-    assert!(row.snapshot_id.starts_with("review-snapshot-"));
+    assert_eq!(row.snapshot_id, "live-local-repo-pr-1");
     assert_eq!(
         row.category_counts,
         vec![
@@ -1748,10 +1747,15 @@ fn publication_metadata_is_recorded_and_survives_reissue_unchanged() {
         "verdict `{}` on `head-1` — 🔴 bug×2  🔵 docs×1.",
         &row.verdict_sha256[..12]
     )));
+    assert!(visible.contains("reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported."));
     assert!(visible.contains("1 inconclusive candidate(s) withheld from inline output."));
-    assert!(visible.contains(
-        "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 1 inconclusive withheld"
-    ));
+    assert!(!visible.contains("· 1 inconclusive withheld"));
+    assert!(
+        visible.find("reconciled: 0 still-open").unwrap()
+            < visible
+                .find("1 inconclusive candidate(s) withheld from inline output.")
+                .unwrap()
+    );
     assert!(visible.contains(&format!(
         "snapshot `{}` · snapshot_sha256 `{}`",
         row.snapshot_id,
