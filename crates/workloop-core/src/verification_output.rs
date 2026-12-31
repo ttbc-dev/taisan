@@ -87,6 +87,10 @@ pub struct FailureIdentityCollector {
     /// A distinct failure identity exceeded a bucket or the total cap,
     /// or the input already carried the truncation marker.
     overflowed: bool,
+    /// Saw a `failures:` line inside a libtest stdout block and must
+    /// inspect the next line to distinguish the real summary (indented
+    /// failing-test list) from arbitrary captured stdout.
+    libtest_pending_failures: bool,
 }
 
 impl FailureIdentityCollector {
@@ -95,6 +99,14 @@ impl FailureIdentityCollector {
     /// retained identity is bounded to [`MAX_FAILURE_IDENTITY_CHARS`].
     pub fn push_line(&mut self, raw: &str) {
         let trimmed = raw.trim();
+        if self.libtest_pending_failures {
+            self.libtest_pending_failures = false;
+            if is_libtest_failures_list_line(raw) {
+                self.in_libtest_stdout_section = false;
+            } else {
+                return;
+            }
+        }
         if trimmed.is_empty() {
             self.eslint_file = None;
             self.flush_pending_rustc(None);
@@ -120,11 +132,15 @@ impl FailureIdentityCollector {
             if is_libtest_stdout_header(trimmed) {
                 return;
             }
-            if is_libtest_stdout_end(trimmed) {
-                self.in_libtest_stdout_section = false;
-            } else {
+            if trimmed == "failures:" {
+                self.libtest_pending_failures = true;
                 return;
             }
+            if is_libtest_result_summary(trimmed) {
+                self.in_libtest_stdout_section = false;
+                return;
+            }
+            return;
         } else if is_libtest_stdout_header(trimmed) {
             self.in_libtest_stdout_section = true;
             return;
@@ -340,7 +356,8 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
     let mut rust_test_target: Option<String> = None;
     let mut in_libtest_stdout_section = false;
     let mut eslint_file: Option<String> = None;
-    for raw in output.lines() {
+    let mut lines = output.lines().peekable();
+    while let Some(raw) = lines.next() {
         let line = raw.trim();
         if line == FAILURE_IDENTITIES_TRUNCATED_MARKER {
             return None;
@@ -379,11 +396,20 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
             if is_libtest_stdout_header(line) {
                 continue;
             }
-            if is_libtest_stdout_end(line) {
-                in_libtest_stdout_section = false;
-            } else {
+            if line == "failures:" {
+                if lines
+                    .peek()
+                    .is_some_and(|next| is_libtest_failures_list_line(next))
+                {
+                    in_libtest_stdout_section = false;
+                }
                 continue;
             }
+            if is_libtest_result_summary(line) {
+                in_libtest_stdout_section = false;
+                continue;
+            }
+            continue;
         } else if is_libtest_stdout_header(line) {
             in_libtest_stdout_section = true;
             continue;
@@ -527,8 +553,11 @@ fn eslint_unix_location(line: &str) -> Option<(&str, &str)> {
             pos += 1;
         }
         let path = line[..index].trim();
+        if path.is_empty() || is_eslint_message_line(path) {
+            continue;
+        }
         let message = line[pos..].trim();
-        if path.is_empty() || message.is_empty() {
+        if message.is_empty() {
             return None;
         }
         return Some((path, message));
@@ -702,7 +731,7 @@ fn tap_description(line: &str) -> Option<String> {
     let rest = rest
         .strip_prefix('-')
         .map_or(rest, |after| after.trim_start());
-    let description = normalize_volatile(strip_tap_directive(rest.trim()));
+    let description = normalize_name_volatile(strip_tap_directive(rest.trim()));
     (!description.is_empty()).then_some(description)
 }
 
@@ -831,7 +860,7 @@ fn rust_test_already_qualified(identities: &BTreeSet<String>, line: &str) -> boo
     let Some(name) = rust_test_name(line) else {
         return false;
     };
-    let normalized = normalize_volatile(name.trim());
+    let normalized = normalize_name_volatile(name.trim());
     if normalized.is_empty() {
         return false;
     }
@@ -852,7 +881,7 @@ fn rust_test_already_qualified(identities: &BTreeSet<String>, line: &str) -> boo
 
 fn normalized_rust_test_name(line: &str, target: Option<&str>) -> Option<String> {
     let name = rust_test_name(line)?;
-    let name = normalize_volatile(name.trim());
+    let name = normalize_name_volatile(name.trim());
     if name.is_empty() {
         return None;
     }
@@ -919,8 +948,14 @@ fn is_libtest_stdout_header(line: &str) -> bool {
     line.starts_with("---- ") && line.ends_with(" stdout ----")
 }
 
-fn is_libtest_stdout_end(line: &str) -> bool {
-    line == "failures:" || line.starts_with("test result:")
+fn is_libtest_failures_list_line(line: &str) -> bool {
+    !line.trim().is_empty() && line.starts_with("    ")
+}
+
+fn is_libtest_result_summary(line: &str) -> bool {
+    (line.starts_with("test result: ok.") || line.starts_with("test result: FAILED."))
+        && line.contains(" passed; ")
+        && line.contains(" failed; ")
 }
 
 /// The test name of a Rust test harness failure line
@@ -1154,6 +1189,17 @@ fn normalize_volatile(input: &str) -> String {
     let with_tmp = replace_temp_paths(&collapsed);
     let with_time = replace_timestamps(&with_tmp);
     replace_durations(&with_time)
+}
+
+/// Test names and TAP descriptions stay verbatim apart from whitespace
+/// collapse and temp-root normalization; timestamp/duration-shaped
+/// words are semantic parts of the test identity.
+fn normalize_name_volatile(input: &str) -> String {
+    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return collapsed;
+    }
+    replace_temp_paths(&collapsed)
 }
 
 fn replace_temp_paths(input: &str) -> String {
@@ -2163,8 +2209,10 @@ mod tests {
 
     #[test]
     fn normalized_failure_identities_ignore_volatile_execution_details() {
-        let first = "not ok 1 - starts in /tmp/run-aaa/work/a.test.js at 2026-12-29T10:11:12Z after 123ms (issue #249 review)\n# fail 1\n";
-        let second = "not ok 77 - starts in /tmp/run-bbb/work/a.test.js at 2026-12-29 10:11:13Z after 456s (issue #249 review)\n# fail 1\n";
+        let first =
+            "not ok 1 - starts in /tmp/run-aaa/work/a.test.js (issue #249 review)\n# fail 1\n";
+        let second =
+            "not ok 77 - starts in /tmp/run-bbb/work/a.test.js (issue #249 review)\n# fail 1\n";
         let first_ids = normalized_failure_identities(first).expect("known identities");
         let second_ids = normalized_failure_identities(second).expect("known identities");
         assert_eq!(first_ids, second_ids);
@@ -3236,6 +3284,59 @@ error: test failed, to rerun pass `--lib`\n";
     }
 
     #[test]
+    fn context_word_durations_in_test_names_stay_distinct() {
+        let five = normalized_failure_identities("not ok 1 - retries after 5s\n# fail 1\n")
+            .expect("known");
+        let ten = normalized_failure_identities("not ok 1 - retries after 10s\n# fail 1\n")
+            .expect("known");
+        assert_ne!(five, ten);
+        let rust_five =
+            normalized_failure_identities("test retries after 5s ... FAILED\n").expect("known");
+        let rust_ten =
+            normalized_failure_identities("test retries after 10s ... FAILED\n").expect("known");
+        assert_ne!(rust_five, rust_ten);
+    }
+
+    #[test]
+    fn libtest_stdout_arbitrary_failures_lines_do_not_end_suppression() {
+        let output = "running 1 test\ntest tests::alpha ... FAILED\n\nfailures:\n\n---- tests::alpha stdout ----\nfailures:\n    \nerror[E0001]: fake diagnostic printed by captured stdout\ntest result: fake summary\ntest fake ... FAILED\n\nfailures:\n    tests::alpha\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\nerror: test failed, to rerun pass `--lib`\n";
+        let raw = normalized_failure_identities(output).expect("known");
+        assert_eq!(raw, vec!["rust_test:tests::alpha".to_string()]);
+        let retained = failure_identities(output);
+        assert!(
+            retained
+                .iter()
+                .all(|entry| !entry.contains("fake") && !entry.contains("E0001")),
+            "{retained:?}"
+        );
+    }
+
+    #[test]
+    fn stylish_message_source_position_is_not_unix_formatter() {
+        let a = normalized_failure_identities(
+            "/repo/src/a.js\n  14:5  error  something at 12:3: bad  rule\n",
+        )
+        .expect("known");
+        let b = normalized_failure_identities(
+            "/repo/src/a.js\n  99:2  error  something at 12:3: bad  rule\n",
+        )
+        .expect("known");
+        assert_eq!(a, b);
+        assert_eq!(
+            a,
+            vec![diagnostic_identity(
+                Some("/repo/src/a.js"),
+                "error something at 12:3: bad rule"
+            )]
+        );
+        let other = normalized_failure_identities(
+            "/repo/src/b.js\n  14:5  error  something at 12:3: bad  rule\n",
+        )
+        .unwrap();
+        assert_ne!(a, other);
+    }
+
+    #[test]
     fn semantic_durations_in_test_names_stay_distinct() {
         let five = normalized_failure_identities("not ok 1 - handles 5s timeout\n# fail 1\n")
             .expect("known 5s failure");
@@ -3257,13 +3358,14 @@ error: test failed, to rerun pass `--lib`\n";
             slow, other,
             "date-shaped words in a test name stay verbatim"
         );
-        // Execution-context timestamps/durations still normalize.
+        // Execution-context timestamps/durations still normalize in
+        // diagnostic messages (not test names/descriptions).
         let timed_a = normalized_failure_identities(
-            "not ok 1 - starts at 2026-12-29T10:11:12Z after 123ms\n# fail 1\n",
+            "  14:5  error  started at 2026-12-29T10:11:12Z after 123ms  rule\n",
         )
         .unwrap();
         let timed_b = normalized_failure_identities(
-            "not ok 2 - starts at 2026-12-30T11:12:13Z after 456s\n# fail 1\n",
+            "  99:2  error  started at 2026-12-30T11:12:13Z after 456s  rule\n",
         )
         .unwrap();
         assert_eq!(timed_a, timed_b);

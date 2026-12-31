@@ -13902,11 +13902,15 @@ fn mechanical_lane_settle(
                         || (decision.classification == "invariant_violation"
                             && decision.detail.contains(COUNTED_MARKER)))
             });
-            let has_deferred_decision = decisions.iter().any(|decision| {
-                decision.signature.as_deref() == Some(evidence_signature.as_str())
-                    && decision.classification == "invariant_violation"
-                    && decision.detail.contains(DEFERRED_MARKER)
-            });
+            let deferred_detail = decisions
+                .iter()
+                .find(|decision| {
+                    decision.signature.as_deref() == Some(evidence_signature.as_str())
+                        && decision.classification == "invariant_violation"
+                        && decision.detail.contains(DEFERRED_MARKER)
+                })
+                .map(|decision| decision.detail.clone());
+            let has_deferred_decision = deferred_detail.is_some();
             let deferred_was_counted = has_deferred_decision
                 && failure_key.as_deref().is_some()
                 && usage.equivalent_signature.as_deref() == failure_key.as_deref();
@@ -14008,15 +14012,18 @@ fn mechanical_lane_settle(
                 // human action instead of arming the next Fix. The
                 // recovery decision signature is still deduped on replay.
                 let record_decision = !has_deferred_decision && !has_counted_decision;
+                let pause_detail = deferred_detail.clone().unwrap_or_else(|| {
+                    format!(
+                        "{detail} — failure identity is unknown (unclassifiable \
+                         verification diagnostics); automatic fix requeue withheld \
+                         pending classification or operator action {detail_marker}"
+                    )
+                });
                 pause_for_repair_continuation(
                     tx,
                     &execution,
                     classification,
-                    &format!(
-                        "{detail} — failure identity is unknown (unclassifiable \
-                         verification diagnostics); automatic fix requeue withheld \
-                         pending classification or operator action {detail_marker}"
-                    ),
+                    &pause_detail,
                     vec![RepairPrerequisite::OperatorDecision],
                     Some(RepairContinuation {
                         role: None,
@@ -14043,16 +14050,19 @@ fn mechanical_lane_settle(
                 // evidence, and a newer produced artifact drives the next
                 // evidence state.
                 let record_decision = !has_deferred_decision && !has_counted_decision;
-                pause_for_repair_continuation(
-                    tx,
-                    &execution,
-                    classification,
-                    &format!(
+                let pause_detail = deferred_detail.clone().unwrap_or_else(|| {
+                    format!(
                         "{detail} — automatic fix requeue authorized: artifact \
                          {}, failed verification results [{evidence}]; bound \
                          recovery.max_fix_invocations {detail_marker}",
                         artifact.artifact_id,
-                    ),
+                    )
+                });
+                pause_for_repair_continuation(
+                    tx,
+                    &execution,
+                    classification,
+                    &pause_detail,
                     vec![RepairPrerequisite::AutomaticRequeue],
                     Some(RepairContinuation {
                         role: Some(InvocationRole::Fix),
