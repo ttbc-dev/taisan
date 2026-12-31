@@ -343,6 +343,25 @@ pub(crate) fn status_signal_shows_in_progress(signal: &ReviewSignal) -> bool {
             .any(|line| line == format!("**{}**", crate::shadow_status::IN_PROGRESS_HEADLINE))
 }
 
+/// Whether a head artifact tag represents an in-flight review attempt
+/// (`head:armed[:...]` / `head:running[:...]`).
+fn is_in_progress_head_artifact(artifact: &str) -> bool {
+    artifact == "head:armed"
+        || artifact.starts_with("head:armed:")
+        || artifact == "head:running"
+        || artifact.starts_with("head:running:")
+}
+
+/// Whether a stored head signal currently renders `in_progress` —
+/// either by its per-attempt armed/running artifact tag or by a body
+/// that carries the visible in-progress line.
+pub(crate) fn head_signal_shows_in_progress(signal: &ReviewSignal) -> bool {
+    is_in_progress_head_artifact(&signal.artifact)
+        || signal
+            .body
+            .contains("**in progress**: a shadow review is running on this head.")
+}
+
 /// Render the one upserted status artifact body in the hermes
 /// shadow-status format (#902). The body is derived from the recorded
 /// transition and latest verdict publication in this same transaction
@@ -848,6 +867,94 @@ pub(crate) fn commit_lifecycle(
     Ok(())
 }
 
+/// Commit one settled episode for an already-recorded verdict without
+/// re-emitting the paired lifecycle/other-class rows. Used when one
+/// upserted comment class was left in-progress and must be restored
+/// independently (a duplicate same-head verdict re-seal).
+#[allow(clippy::too_many_arguments)]
+fn commit_settled_episode(
+    tx: &mut dyn TxView,
+    work: &Work,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    class_prefix: &str,
+    publication_id: &str,
+    run_id: &str,
+    detail: Option<String>,
+    execution: Option<&Execution>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let artifact = settled_episode_artifact(tx, change, class_prefix, publication_id)?;
+    commit_signal(
+        tx,
+        work,
+        change,
+        head,
+        &artifact,
+        run_id,
+        detail,
+        execution,
+        now_unix_seconds,
+    )?;
+    Ok(())
+}
+
+/// Re-settle only the shadow-status comment for an already-recorded
+/// verdict whose status was left in-progress.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_settled_status_episode(
+    tx: &mut dyn TxView,
+    work: &Work,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    publication_id: &str,
+    run_id: &str,
+    detail: Option<String>,
+    execution: Option<&Execution>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    commit_settled_episode(
+        tx,
+        work,
+        change,
+        head,
+        "status:settled",
+        publication_id,
+        run_id,
+        detail,
+        execution,
+        now_unix_seconds,
+    )
+}
+
+/// Re-settle only the shadow-review-head comment for an already-recorded
+/// verdict whose head signal was left in-progress.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_settled_head_episode(
+    tx: &mut dyn TxView,
+    work: &Work,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    publication_id: &str,
+    run_id: &str,
+    detail: Option<String>,
+    execution: Option<&Execution>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    commit_settled_episode(
+        tx,
+        work,
+        change,
+        head,
+        "head:settled",
+        publication_id,
+        run_id,
+        detail,
+        execution,
+        now_unix_seconds,
+    )
+}
+
 /// Refresh the upserted shadow-status comment for an observed head
 /// move. Shared by the observation ingest path (`work::assess`) and
 /// the arm path, which writes a head-claim `ChangeHead` observation
@@ -1090,7 +1197,10 @@ pub(crate) fn note_signal_receipt(
 /// forever. An obligation defers exactly while a vehicle could still
 /// deliver — attempts unspent, the Work's latest Execution live and
 /// write-granted, an actor bound for the artifact's role,
-/// `comment_write` reported usable.
+/// `comment_write` reported usable. Head-signal artifacts (`head:*`)
+/// are advisory review-lane effects (minted under the Review role) and
+/// never hold terminal settlement; they retry only while a live
+/// Execution can carry them.
 pub(crate) fn settle_blocking_signals(
     tx: &dyn ReadView,
     work: &Work,
@@ -1114,6 +1224,7 @@ pub(crate) fn settle_blocking_signals(
         .filter(|s| {
             s.work_id == work.id
                 && s.attempts < work.policy.max_review_publication_attempts
+                && !is_head_artifact(&s.artifact)
                 && signal_role(work, &s.artifact).is_some()
         })
         .map(|s| s.signal_id)

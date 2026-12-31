@@ -4109,6 +4109,192 @@ fn moved_past_head_review_head_artifact_is_superseded_without_vehicle() {
 }
 
 #[test]
+fn resettle_head_signal_when_status_already_left_in_progress() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-head-resettle-independent");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("pass publication");
+
+    let request = start_same_head_review_attempt(&store, &work, &execution, "arm-head-stuck", "2");
+    let rows = signals(&store, &work);
+    let head_running = signal_for(&rows, &format!("head:running:{request}")).clone();
+    let status_running = signal_for(&rows, &format!("status:running:{request}")).clone();
+    deliver_head(
+        &store,
+        &work,
+        head_running.action_id.as_deref().unwrap(),
+        &head_running.change,
+        &head_running.marker,
+        &head_running.body,
+    );
+    deliver(
+        &store,
+        &work,
+        status_running.action_id.as_deref().unwrap(),
+        &status_running.change,
+        &status_running.marker,
+        &status_running.body,
+    );
+
+    // A head move/revert refreshes only the shadow-status class, so the
+    // status comment leaves InProgress while the delivered head signal
+    // still renders in-progress.
+    observe_head(&store, &work, "head-2");
+    observe_head(&store, &work, "head-1");
+    let rows = signals(&store, &work);
+    let latest_status = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.head == rev("head-1")
+                && row.artifact.starts_with("status:")
+                && row.state != SignalStatus::Superseded
+        })
+        .expect("latest status row");
+    assert!(
+        !latest_status
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "{}",
+        latest_status.body
+    );
+
+    // The identical verdict re-seal takes seal_round's early return; the
+    // head class must still re-settle independently.
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let resettled = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.artifact
+                .starts_with(&format!("head:settled:{}:", publication.publication_id))
+        })
+        .expect("head signal re-settles even when status already left in-progress");
+    assert_eq!(resettled.state, SignalStatus::Pending);
+    assert_head_signal_body(resettled, "reviewed", Some(0), None);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row
+                .artifact
+                .starts_with(&format!("status:settled:{}:", publication.publication_id)))
+            .count(),
+        0,
+        "status class was not in-progress, so no status episode is minted: {rows:?}"
+    );
+}
+
+#[test]
+fn failed_advisory_head_signal_does_not_hold_the_terminal_settle() {
+    let store = store();
+    let mut cfg = config();
+    cfg.budget.max_invocations = 1;
+    let (work, execution) = submit_with(&store, &cfg, "sig-head-advisory-settle");
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    // Deliver every non-advisory obligation (publication + status +
+    // append-only lifecycle), leaving only the failed review-authored
+    // head signal pending.
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .remove(0);
+    deliver_review(
+        &store,
+        &work,
+        publication.action_id.as_deref().unwrap(),
+        &publication.change,
+        &publication.head,
+        &publication.body,
+    );
+    let status_row = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver(
+        &store,
+        &work,
+        status_row.action_id.as_deref().unwrap(),
+        &status_row.change,
+        &status_row.marker,
+        &status_row.body,
+    );
+    let settled = signal_for(&signals(&store, &work), "settled").clone();
+    deliver(
+        &store,
+        &work,
+        settled.action_id.as_deref().unwrap(),
+        &settled.change,
+        &settled.marker,
+        &settled.body,
+    );
+    let head = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    fail_signal_delivery(&store, &work, &head, "rate limited");
+    let failed_head = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    assert_eq!(failed_head.state, SignalStatus::Pending);
+    assert!(failed_head.action_id.is_none());
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    set_execution_state(&store, &execution, from, ExecutionState::Paused);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution.clone(),
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-head-advisory-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "a failed advisory head signal never defers the terminal settle: {decision:?}"
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == execution && d.reason == "outbox_reconciliation")
+    );
+    let execution_state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_eq!(execution_state, ExecutionState::Failed);
+    assert_eq!(
+        settled_head_for(&signals(&store, &work), &rev("head-1")).state,
+        SignalStatus::Pending,
+        "the advisory head row stays pending and queryable"
+    );
+}
+
+#[test]
 fn failed_shadow_review_head_vehicle_reissues_with_stored_body() {
     let store = store();
     let (work, _) = submit(&store, "sig-head-retry");

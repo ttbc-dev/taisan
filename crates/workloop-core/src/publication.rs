@@ -1055,8 +1055,8 @@ pub(crate) fn resettle_status_if_in_progress(
     if existing.state == PublicationState::Superseded {
         return Ok(());
     }
-    let in_progress = tx
-        .signals_for_change(&target.change.repository, &change_request)?
+    let signals = tx.signals_for_change(&target.change.repository, &change_request)?;
+    let status_in_progress = signals
         .iter()
         .rev()
         .find(|signal| {
@@ -1065,26 +1065,53 @@ pub(crate) fn resettle_status_if_in_progress(
                 && signal.head == target.head
         })
         .is_some_and(crate::signal::status_signal_shows_in_progress);
-    if !in_progress {
+    let head_in_progress = signals
+        .iter()
+        .rev()
+        .find(|signal| {
+            signal.artifact.starts_with("head:")
+                && signal.state != crate::signal::SignalStatus::Superseded
+                && signal.head == target.head
+        })
+        .is_some_and(crate::signal::head_signal_shows_in_progress);
+    if !status_in_progress && !head_in_progress {
         return Ok(());
     }
     let settle_run_id =
         crate::signal::signal_run_id(tx, work, &target.change, &target.head, &existing.run_id)?;
-    crate::signal::commit_lifecycle(
-        tx,
-        work,
-        &target.change,
-        &target.head,
-        crate::signal::SignalState::Settled,
-        &settle_run_id,
-        existing
-            .round_id
-            .as_deref()
-            .map(|id| format!("round: {id}")),
-        None,
-        now_unix_seconds,
-        Some(&publication_id),
-    )?;
+    let detail = existing
+        .round_id
+        .as_deref()
+        .map(|id| format!("round: {id}"));
+    // Each upserted comment class resettles independently: one may have
+    // left in-progress (for example a head move/revert refreshes only
+    // `status:head`) while the other already renders a newer state.
+    if status_in_progress {
+        crate::signal::commit_settled_status_episode(
+            tx,
+            work,
+            &target.change,
+            &target.head,
+            &publication_id,
+            &settle_run_id,
+            detail.clone(),
+            None,
+            now_unix_seconds,
+        )?;
+    }
+    if head_in_progress {
+        crate::signal::commit_settled_head_episode(
+            tx,
+            work,
+            &target.change,
+            &target.head,
+            &publication_id,
+            &settle_run_id,
+            detail,
+            None,
+            now_unix_seconds,
+        )?;
+    }
     Ok(())
 }
 

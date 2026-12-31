@@ -329,7 +329,14 @@ signal row so retries and reissues reuse identical bytes:
   for the same reason.
 - Delivery uses `UpsertComment` with marker `shadow-review-head` under
   the configured Review actor when one is bound (else the legacy
-  publication actor). The live transport appends its trailing
+  publication actor). Because a Review-role comment is an advisory
+  review-lane effect, a pending or failed head signal never holds
+  terminal settlement (the settlement-blocking signal set excludes
+  `head:*`); the bounded service pass still retries it while a live
+  Execution can carry the vehicle. On a duplicate-verdict resettle,
+  the `status:*` and `head:*` classes are checked and re-settled
+  independently, so a `status:head` refresh leaving one class inert
+  cannot strand the other in `in_progress`. The live transport appends its trailing
   `<!-- shadow-review-head -->` envelope; `find_comment` matches only
   that exact tail, while the body's own marker carries JSON and is
   never mistaken for the envelope. The marker lookup binds the posting
@@ -471,6 +478,9 @@ Contract cases the tests pin:
   return—re-settles an in-progress comment with a fresh
   `status:settled:<publication_id>:<n>` episode and a fresh
   `head:settled:<publication_id>:<n>` head episode;
+- a duplicate same-head verdict re-settles the head comment even when
+  only the head class was left in-progress (status already left it),
+  and a failed advisory head vehicle never defers terminal settlement;
 - the shadow-review-head body renders the hermes shape for
   in_progress/reviewed (0 and N findings)/error, escapes and bounds
   untrusted fields, mints its upsert vehicle under the Review actor
