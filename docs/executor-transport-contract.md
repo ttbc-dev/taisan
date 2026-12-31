@@ -236,15 +236,19 @@ permit cleanup.
 
 ### 4.1 Execution-slot admission decision table (#696)
 
-The endpoint counts slot occupancy from durable request-record state across
-every incarnation; the coordinator probe counts possibly-live peer bindings and
-slot-holding verification runs against the sealed bound. A read that cannot
-prove the state (corrupt/unreadable binding or run detail) fails closed.
+The occupancy column is the coordinator probe's fail-closed reading over
+recorded state; the endpoint's own admission derives occupancy from its
+durable request-record state across every incarnation — a strict
+refinement in the same fail-closed direction (the two readings are named
+per row where they differ). A read that cannot prove the state
+(corrupt/unreadable binding, run detail, or ops) fails closed on both
+sides.
 
 | Durable Invocation / start state | Occupies an execution slot | Next admission decision |
 | --- | --- | --- |
 | `bound` / `prepared` with no recorded start (or a verified `refused:limit_exceeded` scoped to `execution_slots`) | No | Admit when counted holders < `max_concurrent_invocations`; otherwise refuse `refused`/`limit_exceeded`/`limit_scope: "execution_slots"`, keep the request `prepared` with its staged credential and the operation unanswered |
-| `prepared` / `started` with an unreceipted or `unknown` start, or a `live_unknown` durable start intent | Yes | Count as one holder under any incarnation; replay of the same start identity re-runs admission and never spawns a second process |
+| `unknown` start, or a `live_unknown` durable start intent | Yes | Count as one holder under any incarnation; replay of the same start identity returns the recorded state and never spawns a second process |
+| `prepared` with an unreceipted start operation (recorded-but-unanswered) | Coordinator probe: yes (conservative). Endpoint admission: no — start intent commits before spawn, so no process can exist | The coordinator defers the mint; the endpoint re-runs admission on the replay (the transient saturation shape) and answers the slot-scoped `limit_exceeded` while the pool stays full |
 | `refused` naming `limit_scope` other than `execution_slots` | Yes, fail closed (durable verdict that cannot prove the start never ran) | Store and replay the receipt verbatim; never strip, supersede, or re-admit; the coordinator probe counts it possibly-live and a dead-incarnation resend fences it as an ambiguous refusal |
 | `refused` other proof (`known_not_started`, `incarnation_mismatch`, `input_invalid`, `capability_missing`, `configuration_mismatch`) | No (writer proven never started) | Report durable never-started verdict; no slot freed by an unproven refusal |
 | `refused:conflicting_replay` (ledger disagreement) | Yes (fail closed until fenced) | Fence as `conflicting_replay`; never settle or re-admit |
