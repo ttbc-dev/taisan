@@ -2,7 +2,7 @@
 // recorded response is filtered to the field allowlist the real
 // adapter actually reads, the produced commit id becomes a
 // `{produced_head}` token the replay binds to the candidate's own
-// pushed ref, and the captured work/w-N head branch becomes
+// pushed ref, and the captured publish head branch becomes
 // `{work_branch}`/`{work_branch_url}` tokens the replay binds to the
 // work branch the current coordinator actually owns.
 package main
@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -232,9 +233,88 @@ func classify(path, repo string) *class {
 	return nil
 }
 
+// publishRefShape reports whether head is a publish-ref shape the
+// coordinator mints — the namespaced `work/<install-id>/<work-id>`
+// (#470) or the legacy `work/<work-id>` recordings predate it. Both
+// components carry the coordinator's own mint shape (a git-ref-valid
+// install-id component and the store's `w-<digits>` work id), so a
+// `work/*` branch that is not a publish ref (a maintenance ref,
+// another tool's name) is not adopted as the run's own branch.
+func publishRefShape(head string) bool {
+	rest, ok := strings.CutPrefix(head, "work/")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	switch len(parts) {
+	case 1:
+		return workIDShape(parts[0])
+	case 2:
+		return refComponent(parts[0]) && workIDShape(parts[1])
+	}
+	return false
+}
+
+// workIDShape reports whether s is a Work id — the store's
+// alloc_id("w") mint, `w-` followed by a decimal counter. The
+// counter starts at 1 and formats an i64, so a minted id is
+// canonical positive decimal: `w-0`, leading-zero spellings like
+// `w-01`, and digit strings beyond the i64 counter range are never
+// minted and are foreign. A foreign `w-*` name is not a publish ref.
+func workIDShape(s string) bool {
+	rest, ok := strings.CutPrefix(s, "w-")
+	if !ok || rest == "" {
+		return false
+	}
+	if rest[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	if _, err := strconv.ParseInt(rest, 10, 64); err != nil {
+		return false
+	}
+	return true
+}
+
+// refComponent reports whether s is a git-ref-valid component — the
+// install-id slot in a namespaced publish ref. It mirrors the gate
+// scenario.sh applies to the store's install id
+// (^[A-Za-z0-9][A-Za-z0-9._-]*$) plus the git ref-component rules that
+// gate does not spell out: no `..` sequence, no trailing `.`, and no
+// `.lock` suffix.
+func refComponent(s string) bool {
+	if s == "" || strings.Contains(s, "..") ||
+		strings.HasSuffix(s, ".") || strings.HasSuffix(s, ".lock") {
+		return false
+	}
+	if !asciiAlnum(s[0]) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case asciiAlnum(c), c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func asciiAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
 // ownedBranch reads the head branch named by the pull-request create
 // request. The fixture rebinds that volatile name at replay time so a
-// fresh coordinator can run as its own work/w-N without decoy works.
+// fresh coordinator can run as its own publish ref without decoy
+// works. Only coordinator-minted publish-ref shapes are recognized —
+// a `work/*` head that is not a publish ref leaves the recording
+// without an owned branch and the fixture refuses.
 func ownedBranch(rec recording) string {
 	for _, e := range rec.Interactions {
 		path := strings.SplitN(e.Request.Target, "?", 2)[0]
@@ -244,7 +324,7 @@ func ownedBranch(rec recording) string {
 		var b struct {
 			Head string `json:"head"`
 		}
-		if json.Unmarshal(e.Request.Body, &b) == nil && strings.HasPrefix(b.Head, "work/w-") {
+		if json.Unmarshal(e.Request.Body, &b) == nil && publishRefShape(b.Head) {
 			return b.Head
 		}
 	}
@@ -253,11 +333,13 @@ func ownedBranch(rec recording) string {
 
 // ownedPulls collects the change-request identities this run owns:
 // the node_id and number of every pull its create response returned.
-// The smoke repository reuses `work/w-N` head branch names across
-// lanes, so a branch name alone does not prove ownership — a closed
-// PR from another run can carry the same ref. List responses are
-// trimmed to the identities this run actually created: the fixture
-// never publishes another lane's pull metadata.
+// The smoke repository reuses `work/*` head branch names across lanes
+// — legacy `work/w-N` names collide outright, and a namespaced ref
+// still proves nothing about which run created it — so a branch name
+// alone does not prove ownership: a closed PR from another run can
+// carry the same ref. List responses are trimmed to the identities
+// this run actually created: the fixture never publishes another
+// lane's pull metadata.
 func ownedPulls(rec recording) (nodes map[string]bool, numbers map[float64]bool) {
 	nodes, numbers = map[string]bool{}, map[float64]bool{}
 	for _, e := range rec.Interactions {
@@ -363,7 +445,7 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 			}
 			// `/pulls` list responses can carry other lanes'
 			// pulls — including closed ones on the same reused
-			// work/w-N head name; keep only what this run created.
+			// work/* head name; keep only what this run created.
 			// A create's single-object response is never an array.
 			if arr, ok := filtered.([]any); ok && class.name == "pulls" {
 				filtered = keepOwnedPulls(arr, nodes, numbers)
@@ -424,13 +506,22 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 	// The rendered change-request body ends with `work: w-N`; rebind that
 	// work id too so a future capture on another work number still replays
 	// under the coordinator's assigned id.
-	if workID, ok := strings.CutPrefix(branch, "work/"); ok && workID != "" {
-		// Anchor on the JSON-escaped blank line and closing quote so
-		// free-form intent/title text mentioning `work: w-N` is untouched
-		// and a longer work id is never partially rewritten.
-		replacements = append(replacements,
-			[2]string{"\\n\\nwork: " + workID + "\"", "\\n\\nwork: {work_id}\""},
-		)
+	if rest, ok := strings.CutPrefix(branch, "work/"); ok && rest != "" {
+		// A namespaced publish ref (`work/<install-id>/<work-id>`) ends
+		// in the work id, exactly as the legacy `work/<work-id>` form
+		// does; the rendered body names only that trailing id.
+		workID := rest
+		if slash := strings.LastIndex(rest, "/"); slash >= 0 {
+			workID = rest[slash+1:]
+		}
+		if workID != "" {
+			// Anchor on the JSON-escaped blank line and closing quote so
+			// free-form intent/title text mentioning `work: w-N` is untouched
+			// and a longer work id is never partially rewritten.
+			replacements = append(replacements,
+				[2]string{"\\n\\nwork: " + workID + "\"", "\\n\\nwork: {work_id}\""},
+			)
+		}
 	}
 	for i := range out.Interactions {
 		for _, pair := range replacements {

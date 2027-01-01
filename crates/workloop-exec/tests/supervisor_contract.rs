@@ -3204,7 +3204,10 @@ fn writerless_stopping_execution_settles_on_drive_stops_864() {
     let mut effects = vec![Effect::ClaimSlot {
         execution_id: eid.clone(),
     }];
-    for resource in workloop_core::work::work_resources(&work) {
+    let resources = store
+        .transact(|tx| workloop_core::work::work_resources(tx, &work))
+        .unwrap();
+    for resource in resources {
         effects.push(Effect::InsertReservation {
             reservation: ResourceReservation {
                 resource_key: resource.key(),

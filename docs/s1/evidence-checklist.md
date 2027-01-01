@@ -43,7 +43,7 @@ still support contract claims only.
 | # | Criterion (from [v0.1 S1](../v0.1.md#expected-path)) | Required recorded evidence |
 | --- | --- | --- |
 | S-1 | `submit` accepted; `W1`/`E1` `queued` in one commit; no Invocation | CLI envelope `status: accepted` + `command_id`, `work_id`, `execution_id`; store state showing `queued` and no `invocations_for_execution` |
-| S-2 | Dispatch admission: capacity slot + write-resource reservation + first Invocation request atomically; `E1 ready` → `I1 (coding) running` | Slot holder record, reservation keys (`workspace` + `(repo, work/<work_id>)`), `InvocationRequest` + `Invocation` identities sharing one commit |
+| S-2 | Dispatch admission: capacity slot + write-resource reservation + first Invocation request atomically; `E1 ready` → `I1 (coding) running` | Slot holder record, reservation keys (`workspace` + `(repo, work/<install-id>/<work_id>)`), `InvocationRequest` + `Invocation` identities sharing one commit |
 | S-3 | `I1` produces the immutable change artifact; `verification_argv` passes | Invocation result identity, artifact reference + digest, verification argv and exit evidence bound to the artifact |
 | S-3a | Invariant-check Invocation passes on the approved set before publication | Separate Invocation identity for the invariant-check role; conformance evidence bound to the same head |
 | S-4 | Stop proof → `push_ref` intent → verified ref/revision receipt → separate `open_change_request` → receipt + `change_head` Observation `H1` | Writer-stop evidence (descendant snapshot + inspection); `action_id` + applied receipt for the push; distinct `action_id` + receipt for the create; `change_head` Observation binding `H1` |

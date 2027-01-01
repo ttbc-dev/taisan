@@ -898,7 +898,12 @@ fn restore_resource_conflict_defers_and_reacquires_missing_reservation() {
     );
     let scan = fire_due_recovery(&store, &cfg, NOW + 40);
     assert_eq!(scan.requeued, 1);
-    let resources = work_resources(&read_work(&store, &work_id));
+    let resources = store
+        .transact(|tx| {
+            let work = tx.work(&work_id)?.expect("work exists");
+            work_resources(tx, &work)
+        })
+        .unwrap();
     let keys: Vec<String> = resources.iter().map(WriteResource::key).collect();
     apply_effects(
         &store,

@@ -93,6 +93,13 @@ fn store() -> SqliteStore {
     SqliteStore::in_memory(1).unwrap()
 }
 
+/// A publish branch under this store's own installation namespace
+/// (#470): `work/<install-id>/<work-id>`.
+fn own_work_branch(store: &SqliteStore, work_id: &str) -> String {
+    let install = store.transact(|tx| tx.store_id()).unwrap();
+    format!("work/{}/{}", install.as_str(), work_id)
+}
+
 /// A lane Work whose bound Execution starts `queued`.
 fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
     let decision = handle_command(
@@ -900,6 +907,125 @@ fn a_foreign_change_without_base_evidence_is_a_capability_skip() {
     assert_eq!(arm.closed_reason.as_deref(), Some("capability"));
 }
 
+/// #470: another installation's namespaced publish branch shares the
+/// bare `work/` prefix but is not this installation's own lane publish.
+/// It is an externally unowned change and takes the adoption path — it
+/// must never defer as `binding_unresolvable` and drop past revisit.
+#[test]
+fn a_foreign_installation_publish_branch_is_adopted_not_deferred() {
+    let store = store();
+    let mut req = request(Some("work/store-foreign-install/w-1"), "aaa");
+    req.base = Some(rev("base-0"));
+    req.target_revision = Some(rev("main-tip"));
+
+    let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    service(&store, NOW + DEBOUNCE as i64);
+
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(
+        arm.state,
+        ArmState::Armed,
+        "a foreign installation's publish branch is adopted, not deferred: {arm:?}"
+    );
+    let bound = arm
+        .bound_work_id
+        .expect("the adopted binding records a work");
+    let work = store
+        .transact(|tx| tx.work(&bound))
+        .unwrap()
+        .expect("adopted work exists");
+    assert_eq!(work.provenance, WorkProvenance::Adopted);
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
+        .unwrap()
+        .expect("adopted binding exists");
+    assert_eq!(binding.provenance, BindingProvenance::Adopted);
+    assert!(
+        decisions(&store, &arm.arm_id)
+            .iter()
+            .all(|d| d.reason.as_deref() != Some("binding_unresolvable")),
+        "a foreign work/ branch must never record a lane proof-pending deferral"
+    );
+}
+
+/// #470 (shadow review, arm.rs `lane_publish_plausible`): a branch that
+/// copies THIS installation's namespace but names no Work id the store
+/// mints — the suffix is not the `w-<digits>` mint shape — is not a
+/// publish ref. An external head like `work/<install-id>/feature` is
+/// positively unowned and takes the adoption path, never a
+/// `binding_unresolvable` proof-pending deferral.
+#[test]
+fn a_namespaced_branch_with_a_foreign_suffix_adopts_instead_of_proof_pending() {
+    for suffix in ["feature", ".hidden", "foo.lock", "w-feature", "w-"] {
+        let store = store();
+        let mut req = request(Some(&own_work_branch(&store, suffix)), "aaa");
+        req.base = Some(rev("base-0"));
+        req.target_revision = Some(rev("main-tip"));
+
+        let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+        assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+        service(&store, NOW + DEBOUNCE as i64);
+
+        let arm = arms_for_change(&store).into_iter().last().unwrap();
+        assert_eq!(
+            arm.state,
+            ArmState::Armed,
+            "a namespace-copied branch with foreign suffix {suffix:?} is \
+             adopted, not deferred: {arm:?}"
+        );
+        assert!(
+            decisions(&store, &arm.arm_id)
+                .iter()
+                .all(|d| d.reason.as_deref() != Some("binding_unresolvable")),
+            "a foreign suffix {suffix:?} must never record a lane proof-pending \
+             deferral"
+        );
+    }
+}
+
+/// #470 (shadow review round 10, arm.rs `work_id_shape`): the store
+/// mints `w-<n>` from an i64 counter starting at 1 — canonical
+/// positive decimal, no leading zeros, bounded by the counter range.
+/// `w-0`, leading-zero spellings, and digit strings beyond the i64
+/// counter are never minted, so a branch carrying one copies the
+/// namespace without naming a Work: positively unowned, adoption
+/// path — never a `binding_unresolvable` proof-pending deferral.
+#[test]
+fn a_namespaced_branch_with_a_non_minted_work_id_adopts_instead_of_proof_pending() {
+    for suffix in [
+        "w-0",
+        "w-00",
+        "w-01",
+        "w-0000000000000000000001",
+        "w-99999999999999999999",
+    ] {
+        let store = store();
+        let mut req = request(Some(&own_work_branch(&store, suffix)), "aaa");
+        req.base = Some(rev("base-0"));
+        req.target_revision = Some(rev("main-tip"));
+
+        let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+        assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+        service(&store, NOW + DEBOUNCE as i64);
+
+        let arm = arms_for_change(&store).into_iter().last().unwrap();
+        assert_eq!(
+            arm.state,
+            ArmState::Armed,
+            "a namespace-copied branch with non-minted work id {suffix:?} is \
+             adopted, not deferred: {arm:?}"
+        );
+        assert!(
+            decisions(&store, &arm.arm_id)
+                .iter()
+                .all(|d| d.reason.as_deref() != Some("binding_unresolvable")),
+            "a non-minted work id {suffix:?} must never record a lane \
+             proof-pending deferral"
+        );
+    }
+}
+
 // --- #599: adopt re-binds change_bindings to the live Work ----------------
 
 /// A 40-hex object spelling — `adopt` pins exact commit objects, so
@@ -1619,9 +1745,11 @@ fn a_repeated_delivery_is_a_recorded_duplicate() {
 fn a_mid_scan_deadline_stops_the_arm_sweep() {
     let store = store();
     // Two open arms on distinct changes, both past the quiet window.
-    let mut second = request(Some("work/w-b"), "aaa");
+    let branch_a = own_work_branch(&store, "w-1");
+    let branch_b = own_work_branch(&store, "w-2");
+    let mut second = request(Some(&branch_b), "aaa");
     second.change.change_request = ChangeRequestId::trusted("cr-2");
-    for req in [request(Some("work/w-a"), "aaa"), second] {
+    for req in [request(Some(&branch_a), "aaa"), second] {
         arm_review(&store, &config(), &req, NOW).unwrap();
     }
     // The deadline lands between items: the first arm evaluates, the
@@ -1762,13 +1890,8 @@ fn an_unbound_drop_surfaces_in_the_global_attention_scan() {
     let store = store();
     // A lane-plausible branch whose binding never lands — D4 drops it
     // past the revisit bound with no Work to anchor a ledger record.
-    arm_review(
-        &store,
-        &config(),
-        &request(Some("work/w-foreign"), "aaa"),
-        NOW,
-    )
-    .unwrap();
+    let branch = own_work_branch(&store, "w-1");
+    arm_review(&store, &config(), &request(Some(&branch), "aaa"), NOW).unwrap();
     service(&store, NOW + DEBOUNCE as i64);
     let arm = open_arm(&store).unwrap();
     assert_eq!(arm.state, ArmState::Deferred);
@@ -3334,13 +3457,8 @@ fn an_unbound_arm_drop_is_acknowledged_without_a_work_scope() {
     let store = store();
     // The wedge the projection covers: an unbound arm drops past the
     // revisit bound and surfaces in the global scan with `work_id: None`.
-    arm_review(
-        &store,
-        &config(),
-        &request(Some("work/w-foreign"), "aaa"),
-        NOW,
-    )
-    .unwrap();
+    let branch = own_work_branch(&store, "w-1");
+    arm_review(&store, &config(), &request(Some(&branch), "aaa"), NOW).unwrap();
     service(&store, NOW + DEBOUNCE as i64);
     assert_eq!(
         open_arm(&store).unwrap().hold_reason,
@@ -3848,13 +3966,8 @@ fn all_dismiss_judgment_release_settles_a_review_arm_work() {
 #[test]
 fn an_unbound_acknowledgement_replays_the_same_decision() {
     let store = store();
-    arm_review(
-        &store,
-        &config(),
-        &request(Some("work/w-foreign"), "aaa"),
-        NOW,
-    )
-    .unwrap();
+    let branch = own_work_branch(&store, "w-1");
+    arm_review(&store, &config(), &request(Some(&branch), "aaa"), NOW).unwrap();
     service(&store, NOW + DEBOUNCE as i64);
     service(&store, NOW + DEBOUNCE as i64 + REVISIT as i64 + 10);
     let attention_id = global_attention(&store)
