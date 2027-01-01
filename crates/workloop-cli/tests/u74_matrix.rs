@@ -605,16 +605,10 @@ fn as_refs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
 
-/// The status/diagnostic surface of an envelope: what both paths must
-/// agree on. Volatile identities (command id, timestamps, config
-/// paths, minted round ids) are intentionally excluded — the per-row
-/// root directory is normalized so path-valued fields (e.g. `init`'s
-/// `result.path`) compare equal across the two independently rooted
-/// installations, and `round-<uuid>` ids (each store mints its own at
-/// seal time, and the judgment effect names the round it binds) are
-/// masked — but the addressed scope (`work_id`), the diagnostic
-/// message, and the query/mutation `result` are part of the surface:
-/// two paths that query different scopes must not compare equal.
+/// Mask store-minted `round-<uuid>` ids (each store mints its own at
+/// seal time, and the judgment effect names the round it binds) in a
+/// normalized envelope string. A fixed-width UUID probe is boundary
+/// safe: a non-UUID `round-` prefix passes through verbatim.
 fn mask_round_ids(s: &str) -> String {
     const UUID_LEN: usize = 36;
     let mut out = String::with_capacity(s.len());
@@ -650,6 +644,15 @@ fn mask_round_ids_passes_multi_byte_round_prefixes_through() {
     assert_eq!(masked, "<ROUND> and round-ß tail");
 }
 
+/// The status/diagnostic surface of an envelope: what both paths must
+/// agree on. Volatile identities (command id, timestamps, config
+/// paths, minted round ids) are intentionally excluded — the per-row
+/// root directory is normalized so path-valued fields (e.g. `init`'s
+/// `result.path`) compare equal across the two independently rooted
+/// installations, and `round-<uuid>` ids are masked — but the
+/// addressed scope (`work_id`), the diagnostic message, and the
+/// query/mutation `result` are part of the surface: two paths that
+/// query different scopes must not compare equal.
 fn status_surface(
     root: &Path,
     output: &Output,
