@@ -1667,6 +1667,14 @@ impl ExecutorService {
                 "diagnostic": "a new incarnation cannot adopt a bound request",
             });
         }
+        // A durable start verdict that cannot prove the start never
+        // ran — a foreign-scope `limit_exceeded` — is the recorded
+        // answer: a fresh start id returns it verbatim instead of
+        // re-running admission over it (contract §4 one-start slot,
+        // §4.1 never-re-admit rows).
+        if let Some(result) = self.stored_ambiguous_start_verdict(&record.request_id) {
+            return result;
+        }
         // Bounded execution slots (#696): a start admitted while
         // `max_concurrent_invocations` other request records already
         // hold a live state refuses. The check fails closed — an
@@ -1830,26 +1838,103 @@ impl ExecutorService {
     /// slot like a possibly-live writer — the coordinator's probe
     /// counts it and a fresh start id must never re-admit over it.
     /// Saturation answers are stored by no current build (and are
-    /// transient anyway) and never-started proofs release the slot; a
-    /// readable-ops failure answers fail-closed occupied.
+    /// transient anyway) and never-started proofs release the slot. A
+    /// readable-ops failure or a stored receipt that cannot decode is
+    /// corrupt — fail closed to occupied.
     fn ambiguous_start_refusal_holds_slot(&self, request_id: &str) -> bool {
         let Ok(ops) = self.state.operations_for(request_id) else {
             return true;
         };
+        // Every receipt-bearing start operation is inspected — never
+        // just the latest: the ledger sorts by operation id, not issue
+        // order, and a durable verdict is never superseded, so one
+        // ambiguous refusal or one corrupt receipt anywhere fails the
+        // slot closed.
         ops.iter()
             .filter(|o| o.operation_kind == OperationKind::Start.as_str())
-            .filter_map(|o| o.receipt_body_b64.as_ref())
-            .filter_map(|b| {
-                crate::auth::base64_nopad_decode(b)
-                    .ok()
+            .filter(|o| o.receipt_body_b64.is_some())
+            .any(|op| {
+                match op
+                    .receipt_body_b64
+                    .as_deref()
+                    .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
                     .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok())
+                {
+                    None => true,
+                    Some(receipt) => {
+                        !workloop_core::executor::receipt_is_slot_saturation(&receipt)
+                            && !workloop_core::capacity::receipt_proves_never_started(&receipt)
+                    }
+                }
             })
-            .next_back()
-            .map(|receipt| {
-                !workloop_core::executor::receipt_is_slot_saturation(&receipt)
-                    && !workloop_core::capacity::receipt_proves_never_started(&receipt)
-            })
-            .unwrap_or(false)
+    }
+
+    /// The durable start verdict a request's own fresh start id must
+    /// answer over: an ambiguous durable refusal — a foreign-scope
+    /// `limit_exceeded` — is the recorded answer, and a fresh start
+    /// operation id returns it verbatim instead of re-running
+    /// admission over it (contract §4 one-start slot, §4.1 never-
+    /// re-admit rows). `None` admits: no stored start receipt, a
+    /// transient saturation answer, or a never-started proof. A stored
+    /// receipt that cannot decode fails closed to an `unknown` answer —
+    /// the executor cannot prove the start outcome, so no fresh start
+    /// ever dispatches over it.
+    fn stored_ambiguous_start_verdict(&self, request_id: &str) -> Option<serde_json::Value> {
+        // An unreadable operation ledger cannot prove the prior
+        // start's outcome — fail closed to `unknown` rather than
+        // re-running admission over a possibly-live writer (contract
+        // §4.1: unreadable ops refuse).
+        let ops = match self.state.operations_for(request_id) {
+            Ok(ops) => ops,
+            Err(e) => {
+                return Some(json!({
+                    "status": "unknown",
+                    "reason": "unavailable",
+                    "diagnostic": format!("operation ledger unreadable: {e}"),
+                }));
+            }
+        };
+        // Every receipt-bearing start operation is inspected — never
+        // just the latest: the ledger sorts by operation id, not issue
+        // order, and a durable verdict is never superseded. One corrupt
+        // receipt anywhere fails closed to `unknown` before any verdict
+        // is answered; otherwise the first ambiguous refusal answers
+        // the fresh start id verbatim.
+        let starts = ops
+            .iter()
+            .filter(|o| o.operation_kind == OperationKind::Start.as_str())
+            .filter(|o| o.receipt_body_b64.is_some());
+        let mut decoded_receipts = Vec::new();
+        for op in starts {
+            let decoded = op
+                .receipt_body_b64
+                .as_deref()
+                .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
+                .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok());
+            let Some(receipt) = decoded else {
+                return Some(json!({
+                    "status": "unknown",
+                    "reason": "unavailable",
+                    "diagnostic": "the stored start receipt is unreadable; the executor cannot prove the start outcome",
+                }));
+            };
+            decoded_receipts.push(receipt);
+        }
+        for receipt in decoded_receipts {
+            if receipt.result.get("status").and_then(|s| s.as_str()) != Some("refused")
+                || workloop_core::executor::receipt_is_slot_saturation(&receipt)
+                || workloop_core::capacity::receipt_proves_never_started(&receipt)
+            {
+                // A transient saturation answer, a never-started
+                // proof, or an `unknown` outcome: the prepared record
+                // re-runs admission on the fresh start id (an unknown
+                // outcome with a `prepared` record never committed its
+                // start intent).
+                continue;
+            }
+            return Some(receipt.result);
+        }
+        None
     }
 
     // -----------------------------------------------------------------

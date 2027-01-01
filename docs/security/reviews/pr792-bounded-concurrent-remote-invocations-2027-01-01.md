@@ -113,6 +113,42 @@ classification, verification pending-start replay, and normative docs).
   an ambiguous durable refusal (fail closed on unreadable ops). Covered by
   `an_ambiguous_stored_start_refusal_holds_the_endpoint_slot`.
 
+- **Finding (shadow review on `4924ca98`, security, blocker):**
+  `stored_ambiguous_start_verdict` answered the first ambiguous receipt
+  without inspecting lexicographically later corrupt receipts, and both
+  regression tests seeded only one receipt-bearing start operation.
+  **Disposition: fixed** — the verdict scan fails closed to `unknown` when
+  any stored start receipt is corrupt before answering any verdict, and
+  the tests now seed multiple receipt-bearing start operations (an
+  ambiguous refusal plus a later saturation receipt, and a corrupt receipt
+  after a transient one) covering the scan-all behavior (follow-up PR
+  #933).
+- **Finding (shadow review on `d7b2c52d`, security, blocker):** the
+  helpers inspected only the lexicographically-last receipt-bearing start
+  operation while `operations_for` sorts by operation id, so an older
+  ambiguous or corrupt receipt could be missed. **Disposition: fixed** —
+  both helpers now scan every receipt-bearing start operation: one
+  ambiguous refusal answers verbatim and one corrupt receipt fails closed
+  (follow-up PR #933).
+- **Finding (shadow review on `459b088d`, security, blocker):**
+  `stored_ambiguous_start_verdict` converted an unreadable operation
+  ledger into "no prior start" and let `op_start` re-run admission over a
+  possibly-live writer. **Disposition: fixed** — an unreadable ledger now
+  answers `unknown`/`unavailable` fail-closed, matching the occupancy
+  helper's rule (follow-up PR #933).
+- **Finding (shadow review on `7c7e2cda`, security, blocker ×2):** (a) a
+  fresh start operation id for a prepared request whose prior start carries
+  an ambiguous durable refusal re-ran admission and could spawn, contradicting
+  the one-start-slot and never-re-admit rules; (b)
+  `ambiguous_start_refusal_holds_slot` silently treated an undecodable stored
+  start receipt as not occupying. **Disposition: both fixed in the same
+  change.** A fresh start id now returns the recorded refused verdict
+  verbatim (an `unknown` outcome with a `prepared` record still re-runs
+  admission — its start intent never committed), and an unreadable/corrupt
+  stored receipt fails closed to occupied (an unreadable own receipt answers
+  `unknown`). Covered by `a_fresh_start_id_replays_an_ambiguous_durable_refusal`
+  and `a_corrupt_stored_start_receipt_holds_the_endpoint_slot_fail_closed`.
+
 ## Verdict
 
 The change widens endpoint concurrency only through an
