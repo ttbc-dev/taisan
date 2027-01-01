@@ -3680,30 +3680,6 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         )
     }
 
-    /// Read one change's review state — the review stream plus the
-    /// findings surface — and ingest each review bound to the exact
-    /// revision it examined. Every review fact for one head carries
-    /// that head's full occurrence set (all findings examined there,
-    /// plus one occurrence per change-requesting review), so sealing is
-    /// order-independent: a later clean review never masks an earlier
-    /// reviewer's findings. A findings read that fails records the
-    /// review `unavailable` — the empty clean round is never claimed
-    /// without the findings source answering. An empty stream is an
-    /// answer too: one fact for the stream itself, bound to `poll_head`
-    /// (or a fresh pull read when the caller has none), so a published
-    /// change with zero submitted reviews still seals the
-    /// complete-empty round the enabled review lane needs instead of
-    /// showing the review source unavailable with no round at all.
-    ///
-    /// Taisan's own posted verdict-publication reviews are never
-    /// ingested as review evidence (#903): a review authored by the
-    /// Work's bound review actor whose exact body and bound commit
-    /// match a recorded `review_publications` obligation is the
-    /// artifact the obligation itself posted, not an independent review.
-    /// Letting it through would seal a clean empty round from the
-    /// artifact body (which carries no inline findings) and could
-    /// supersede an inconclusive obligation or mask findings.
-    #[allow(clippy::too_many_arguments)]
     /// Record the bounded prior→current head diff evidence (#936)
     /// for every delivered prior publication of this change whose
     /// head differs from the current head. A missing or unavailable
@@ -3802,6 +3778,30 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         Ok(())
     }
 
+    /// Read one change's review state — the review stream plus the
+    /// findings surface — and ingest each review bound to the exact
+    /// revision it examined. Every review fact for one head carries
+    /// that head's full occurrence set (all findings examined there,
+    /// plus one occurrence per change-requesting review), so sealing is
+    /// order-independent: a later clean review never masks an earlier
+    /// reviewer's findings. A findings read that fails records the
+    /// review `unavailable` — the empty clean round is never claimed
+    /// without the findings source answering. An empty stream is an
+    /// answer too: one fact for the stream itself, bound to `poll_head`
+    /// (or a fresh pull read when the caller has none), so a published
+    /// change with zero submitted reviews still seals the
+    /// complete-empty round the enabled review lane needs instead of
+    /// showing the review source unavailable with no round at all.
+    ///
+    /// Taisan's own posted verdict-publication reviews are never
+    /// ingested as review evidence (#903): a review authored by the
+    /// Work's bound review actor whose exact body and bound commit
+    /// match a recorded `review_publications` obligation is the
+    /// artifact the obligation itself posted, not an independent review.
+    /// Letting it through would seal a clean empty round from the
+    /// artifact body (which carries no inline findings) and could
+    /// supersede an inconclusive obligation or mask findings.
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn ingest_review_state(
         &mut self,
