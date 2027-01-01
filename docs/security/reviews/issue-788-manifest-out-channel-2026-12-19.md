@@ -203,7 +203,22 @@
   (producing path only), and `./artifact.json` spellings were
   refused despite naming the same path.** **Resolved** — the
   fixture's refusal moved into the producing branch and both workers
-  compare normalized paths, in the commit carrying this record.
+  validate the normalized declared path before any workspace write
+  (a `./` spelling names the same slot), in the commit carrying this
+  record.
+- **Shadow verdict `9dd585d104e4` — the pre-run slot classification
+  compared git's normalized tree path against the raw `--file`
+  spelling, and an uncontained local launch could classify a tracked
+  manifest-shaped blob as superseded debris; the round-5 notes also
+  overstated fixture `--file` normalization and pre-write refusal.**
+  **Resolved** — both workers normalize `.` components before the
+  tree-path comparison, gate the debris class on
+  `TAISAN_REMOTE_INVOCATION`, and refuse a non-default producing
+  `--file` under remote custody before writing `produced.txt`; the
+  fixture's local manifest write honors the pre-run content gate so
+  both bound Workers keep identical local signatures. Pinned by the
+  contract-worker regression, fixture unit tests, and the shared
+  role-table interchange suite, in the commit carrying this record.
 - **Pi review round 5 — no shim-side regression pin for the
   manifest-target symlink scenario.** **Resolved** —
   `a_manifest_target_symlinked_slot_is_never_debris` seeds the

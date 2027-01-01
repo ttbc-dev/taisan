@@ -936,6 +936,9 @@ fn write_bound_manifest(
         eprintln!("--file escapes the workspace");
         std::process::exit(2);
     };
+    // `slot_before` is the pre-run classification of this declared
+    // target — the reserved `artifact.json` slot under remote custody,
+    // and the declared `--file` path under a local launch.
     if matches!(slot_before, SlotCustody::Content) {
         eprintln!("{file}: tracked in the workspace repository; manifest write skipped");
         return;
