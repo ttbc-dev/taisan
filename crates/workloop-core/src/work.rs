@@ -146,6 +146,7 @@ fn action_capability(action: &HostAction) -> HostCapability {
         HostAction::PublishReviewFeedback { .. } => HostCapability::ReviewFeedback,
         HostAction::ReplyToThread { .. } => HostCapability::ThreadReply,
         HostAction::ResolveThread { .. } => HostCapability::ThreadResolve,
+        HostAction::OutdateReviewFinding { .. } => HostCapability::ThreadResolve,
         HostAction::MarkReady { .. } => HostCapability::MarkReady,
     }
 }
@@ -2516,6 +2517,7 @@ pub(crate) fn attributed_changes_for_work(
             | HostAction::PublishReviewFeedback { change, .. }
             | HostAction::ReplyToThread { change, .. }
             | HostAction::ResolveThread { change, .. }
+            | HostAction::OutdateReviewFinding { change, .. }
             | HostAction::MarkReady { change, .. } => note(change),
             _ => {}
         }
@@ -11407,6 +11409,48 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
             },
         ) => replied == change && replied_thread == thread_id && reply_marker == marker,
         (
+            HostAction::OutdateReviewFinding {
+                change,
+                reply_marker,
+                resolved_body,
+                unresolved_body,
+                ..
+            },
+            NormalizedEffectFact::ReplyPosted {
+                change: replied,
+                marker,
+                body_digest,
+                ..
+            },
+        ) => {
+            let resolved_digest = sha256_hex(
+                "reply-v1",
+                &canonical_json(&serde_json::json!({ "body": resolved_body })),
+            );
+            let unresolved_digest = sha256_hex(
+                "reply-v1",
+                &canonical_json(&serde_json::json!({ "body": unresolved_body })),
+            );
+            replied == change
+                && marker == reply_marker
+                && (*body_digest == resolved_digest || *body_digest == unresolved_digest)
+        }
+        (
+            HostAction::OutdateReviewFinding { change, head, .. },
+            NormalizedEffectFact::ThreadResolved {
+                change: resolved,
+                target,
+                observed,
+                relation,
+                ..
+            },
+        ) => {
+            resolved == change
+                && &target.head == head
+                && observed.repository == head.repository
+                && matches!(relation, RefRelation::Equal | RefRelation::Ancestor)
+        }
+        (
             HostAction::ResolveThread {
                 change,
                 thread_id,
@@ -11546,6 +11590,7 @@ pub(crate) fn is_advisory_review_effect(intent: &HostActionIntent) -> bool {
                 HostAction::PostComment { .. }
                     | HostAction::UpsertComment { .. }
                     | HostAction::ResolveThread { .. }
+                    | HostAction::OutdateReviewFinding { .. }
             ))
 }
 

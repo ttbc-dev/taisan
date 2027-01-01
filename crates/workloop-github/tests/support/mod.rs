@@ -112,6 +112,8 @@ pub struct InMemoryGitHub {
     issues: BTreeMap<(String, String), RemoteIssue>,
     /// Posted review findings in submission order: `(repository, change id)`.
     findings: Vec<(String, String, RemoteReviewFinding)>,
+    /// `repository|from|to` → bounded compare files the transport reports.
+    compare_files: BTreeMap<String, Vec<workloop_core::publication::ReviewDiffFile>>,
     /// Every mutation, in order — the write history assertions use.
     writes: Vec<String>,
     /// `operation` → refusal consumed before the next matching call
@@ -499,6 +501,37 @@ impl InMemoryGitHub {
                 comments_complete: true,
             },
         );
+    }
+
+    /// Test control: append one comment to a review thread — the
+    /// original finding or a marker-bearing reply.
+    pub fn add_thread_comment(
+        &mut self,
+        thread_id: &str,
+        reply_id: &str,
+        author: &str,
+        body: &str,
+    ) {
+        if let Some(thread) = self.threads.get_mut(thread_id) {
+            thread.comments.push(RemoteThreadComment {
+                reply_id: reply_id.to_string(),
+                body: body.to_string(),
+                author: author.to_string(),
+            });
+        }
+    }
+
+    /// Test control: the bounded compare files reported for one head
+    /// pair.
+    pub fn set_compare_files(
+        &mut self,
+        repository: &RepositoryRef,
+        from_head: &str,
+        to_head: &str,
+        files: Vec<workloop_core::publication::ReviewDiffFile>,
+    ) {
+        self.compare_files
+            .insert(format!("{repository}|{from_head}|{to_head}"), files);
     }
 
     /// Test control: model a thread whose comment page the host
@@ -1421,6 +1454,44 @@ impl GitHubApi for InMemoryGitHub {
             ..stored
         };
         Ok(response)
+    }
+
+    fn review_threads(
+        &mut self,
+        _repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<Vec<RemoteReviewThread>, ApiError> {
+        if let Some(err) = self.take_refusal("review_threads") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_lost("review_threads") {
+            return Err(err);
+        }
+        Ok(self
+            .threads
+            .values()
+            .filter(|thread| thread.change_id == change_id.as_str())
+            .cloned()
+            .collect())
+    }
+
+    fn compare_files(
+        &mut self,
+        repository: &RepositoryRef,
+        from_head: &str,
+        to_head: &str,
+    ) -> Result<Vec<workloop_core::publication::ReviewDiffFile>, ApiError> {
+        if let Some(err) = self.take_refusal("compare_files") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_lost("compare_files") {
+            return Err(err);
+        }
+        Ok(self
+            .compare_files
+            .get(&format!("{repository}|{from_head}|{to_head}"))
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn read_thread(

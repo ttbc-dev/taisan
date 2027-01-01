@@ -634,6 +634,31 @@ pub enum HostAction {
         thread_id: String,
         head: CommitRevision,
     },
+    /// Outdate one verified-fixed prior own inline finding thread
+    /// (#936): the adapter proves the target thread carries our actor's
+    /// active finding marker for `finding_key`/`prior_head`, resolves
+    /// it when possible, and posts the hermes-compatible resolved or
+    /// degraded unresolved reply. A definite resolution refusal
+    /// degrades to the unresolved reply; a lost response reconciles
+    /// against the thread's reply marker and resolution state.
+    #[serde(rename = "outdate_review_finding")]
+    OutdateReviewFinding {
+        change: ChangeRequestRef,
+        publication_id: String,
+        /// The current head whose verdict verified the finding fixed;
+        /// the immediate pre-write head guard binds this revision.
+        head: CommitRevision,
+        prior_head: String,
+        finding_key: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        line: Option<u64>,
+        evidence: crate::publication::FixEvidence,
+        reply_marker: String,
+        resolved_body: String,
+        unresolved_body: String,
+    },
     /// Mark the change request ready (non-draft), bound to an exact
     /// head.
     MarkReady {
@@ -656,6 +681,7 @@ impl HostAction {
             Self::PublishReviewFeedback { .. } => "publish_review_feedback",
             Self::ReplyToThread { .. } => "thread_reply",
             Self::ResolveThread { .. } => "resolve_thread",
+            Self::OutdateReviewFinding { .. } => "outdate_review_finding",
             Self::MarkReady { .. } => "mark_ready",
         }
     }

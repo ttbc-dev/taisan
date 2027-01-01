@@ -1214,6 +1214,9 @@ impl SparseHost {
             HostAction::ResolveThread { .. } => {
                 unsupported(self, "resolve_thread")?;
             }
+            HostAction::OutdateReviewFinding { .. } => {
+                unsupported(self, "outdate_review_finding")?;
+            }
             HostAction::MarkReady { .. } => {
                 unsupported(self, "mark_ready")?;
             }

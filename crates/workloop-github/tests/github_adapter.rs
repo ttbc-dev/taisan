@@ -8337,3 +8337,202 @@ fn a_shadow_status_upsert_keeps_one_marked_comment_across_states() {
         adapter.client().writes()
     );
 }
+
+fn verified_fixed_marker_body(finding_key: &str, head_sha: &str) -> String {
+    let marker = serde_json::json!({
+        "category": "bug",
+        "claim": "the finding",
+        "content_sha256": "c".repeat(64),
+        "finding_key": finding_key,
+        "head_sha": head_sha,
+        "line": 10,
+        "path": "src/lib.rs",
+    });
+    format!(
+        "🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).\n\n\
+         🔴 **bug** — the finding\n\nevidence: src/lib.rs:10\n\n\
+         <!-- shadow-review {} -->",
+        serde_json::to_string(&marker).unwrap()
+    )
+}
+
+fn outdate_action(
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    finding_key: &str,
+    marker: &str,
+) -> (HostAction, String, String) {
+    let (resolved, unresolved) = workloop_core::publication::verified_fixed_reply_bodies(
+        finding_key,
+        &head.object,
+        workloop_core::publication::FixEvidence::CodeChange,
+    );
+    (
+        HostAction::OutdateReviewFinding {
+            change: change.clone(),
+            publication_id: "pub-1".into(),
+            head: head.clone(),
+            prior_head: "head-0".into(),
+            finding_key: finding_key.into(),
+            path: Some("src/lib.rs".into()),
+            line: Some(10),
+            evidence: workloop_core::publication::FixEvidence::CodeChange,
+            reply_marker: marker.into(),
+            resolved_body: resolved.clone(),
+            unresolved_body: unresolved.clone(),
+        },
+        resolved,
+        unresolved,
+    )
+}
+
+/// #936 — a definite resolution refusal degrades boundedly to the
+/// hermes unresolved reply (never claiming a resolution), on the proven
+/// own-authored finding thread only.
+#[test]
+fn verified_fixed_resolution_refusal_degrades_to_the_unresolved_reply() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "vf-degrade");
+    let key = workloop_core::publication::finding_key_for_source_key("src/lib.rs:10:bug");
+    let marker = "wl-review-verified-fixed-degrade";
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter.client_mut().add_thread_comment(
+        "th-1",
+        "root-1",
+        "pub-agent",
+        &verified_fixed_marker_body(&key, "head-0"),
+    );
+    adapter
+        .client_mut()
+        .refuse_next("resolve_thread", "thread resolution refused");
+    let (action, _resolved, unresolved) = outdate_action(&change, &head, &key, marker);
+    let action_id = insert_intent(&store, &work_id, action);
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+
+    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Applied);
+    assert!(
+        intent_status_effects(&store, &action_id)
+            .iter()
+            .any(|effect| {
+                matches!(effect, NormalizedEffectFact::ReplyPosted { marker: m, .. } if m == marker)
+            })
+    );
+    let thread = adapter.client_mut().thread("th-1").expect("thread");
+    assert!(!thread.resolved, "refused resolution never claims resolved");
+    assert_eq!(thread.comments.len(), 2);
+    let reply = &thread.comments[1];
+    assert!(reply.body.ends_with(&format!("\n\n<!-- {marker} -->")));
+    assert_eq!(
+        reply
+            .body
+            .strip_suffix(&format!("\n\n<!-- {marker} -->"))
+            .unwrap(),
+        unresolved
+    );
+    assert!(reply.body.contains("\"thread_resolved\":false"));
+    assert!(
+        !adapter
+            .client()
+            .writes()
+            .iter()
+            .any(|write| write.starts_with("resolve_thread:"))
+    );
+    assert!(
+        adapter
+            .client()
+            .writes()
+            .iter()
+            .any(|write| write.starts_with("thread_reply:"))
+    );
+}
+
+/// #936 — a lost reply response reconciles against the observed own
+/// reply marker without blind-retrying the reply or resolving twice.
+#[test]
+fn verified_fixed_lost_reply_response_reconciles_without_a_duplicate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "vf-lost");
+    let key = workloop_core::publication::finding_key_for_source_key("src/lib.rs:10:bug");
+    let marker = "wl-review-verified-fixed-lost";
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter.client_mut().add_thread_comment(
+        "th-1",
+        "root-1",
+        "pub-agent",
+        &verified_fixed_marker_body(&key, "head-0"),
+    );
+    adapter.client_mut().lose_response("reply_on_thread");
+    let (action, resolved, _unresolved) = outdate_action(&change, &head, &key, marker);
+    let action_id = insert_intent(&store, &work_id, action);
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+
+    assert!(matches!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown { .. }
+    ));
+    let reconciled = adapter.reconcile_outstanding(&store, &config, NOW).unwrap();
+    assert_eq!(reconciled, vec![action_id.clone()]);
+    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Applied);
+    let thread = adapter.client_mut().thread("th-1").expect("thread");
+    assert!(thread.resolved);
+    assert_eq!(
+        thread.comments.len(),
+        2,
+        "one original comment plus exactly one reply: {:?}",
+        thread.comments
+    );
+    let reply = &thread.comments[1];
+    assert_eq!(
+        reply
+            .body
+            .strip_suffix(&format!("\n\n<!-- {marker} -->"))
+            .unwrap(),
+        resolved.as_str()
+    );
+}
+
+/// #936 — a human-authored comment carrying a forged own marker (or an
+/// own comment whose marker names another finding/head) is never
+/// replied to or resolved.
+#[test]
+fn verified_fixed_never_touches_foreign_or_forged_marker_threads() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "vf-forged-gh");
+    let key = workloop_core::publication::finding_key_for_source_key("src/lib.rs:10:bug");
+    let marker = "wl-review-verified-fixed-forged-gh";
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-human");
+    adapter.client_mut().add_thread_comment(
+        "th-human",
+        "root-1",
+        "human-reviewer",
+        &verified_fixed_marker_body(&key, "head-0"),
+    );
+    let (action, _, _) = outdate_action(&change, &head, &key, marker);
+    let action_id = insert_intent(&store, &work_id, action);
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Failed {
+            reason: "no proven own-authored finding thread".into()
+        }
+    );
+    let thread = adapter.client_mut().thread("th-human").expect("thread");
+    assert!(!thread.resolved);
+    assert_eq!(thread.comments.len(), 1);
+    assert!(!adapter.client().writes().iter().any(|write| {
+        write.starts_with("thread_reply:") || write.starts_with("resolve_thread:")
+    }));
+}

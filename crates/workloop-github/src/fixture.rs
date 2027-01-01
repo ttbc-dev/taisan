@@ -413,6 +413,12 @@ pub struct PostedComment {
 pub struct RemoteThread {
     /// The change the thread hangs on.
     pub change_id: String,
+    /// The author of the thread's original finding comment, when a
+    /// test seeded one — the own-authored proof the verified-fixed
+    /// lifecycle requires (#936).
+    pub author: Option<HostActorRef>,
+    /// The original finding comment body, marker included.
+    pub body: Option<String>,
     pub resolved: bool,
     /// The actor the remote credits with the resolution — `None` while
     /// the thread is open.
@@ -1245,6 +1251,27 @@ impl FixtureGithub {
             thread_id.to_string(),
             RemoteThread {
                 change_id: change.change_request.as_str().to_string(),
+                ..RemoteThread::default()
+            },
+        );
+    }
+
+    /// Test control: register an open thread carrying the original
+    /// finding comment authored by `actor` — the own-authored marker
+    /// proof the verified-fixed lifecycle needs (#936).
+    pub fn seed_finding_thread(
+        &mut self,
+        change: &ChangeRequestRef,
+        thread_id: &str,
+        actor: &HostActorRef,
+        body: &str,
+    ) {
+        self.threads.insert(
+            thread_id.to_string(),
+            RemoteThread {
+                change_id: change.change_request.as_str().to_string(),
+                author: Some(actor.clone()),
+                body: Some(body.to_string()),
                 ..RemoteThread::default()
             },
         );
@@ -2475,6 +2502,73 @@ impl FixtureGithub {
                     },
                 }
             }
+            HostAction::OutdateReviewFinding {
+                change,
+                head: _,
+                prior_head,
+                finding_key,
+                path,
+                line,
+                reply_marker,
+                resolved_body,
+                unresolved_body,
+                ..
+            } => {
+                let found = self.threads.iter().find(|(_, thread)| {
+                    thread.change_id == change.change_request.as_str()
+                        && thread.author.as_ref() == Some(&intent.actor)
+                        && thread.body.as_deref().is_some_and(|body| {
+                            workloop_core::publication::body_carries_own_finding_marker(
+                                body,
+                                finding_key,
+                                prior_head,
+                                path.as_deref(),
+                                *line,
+                            )
+                        })
+                });
+                let Some((thread_id, thread)) = found else {
+                    return ObservedEffect::Absent;
+                };
+                let replies: Vec<_> = thread
+                    .replies
+                    .iter()
+                    .filter(|(_, actor, marker, body)| {
+                        marker == reply_marker
+                            && actor == &intent.actor
+                            && (body == resolved_body || body == unresolved_body)
+                    })
+                    .collect();
+                match replies.as_slice() {
+                    [(reply_id, actor, _, stored_body)] => {
+                        let body_digest = workloop_core::domain::sha256_hex(
+                            "reply-v1",
+                            &workloop_core::domain::canonical_json(&serde_json::json!({
+                                "body": stored_body,
+                            })),
+                        );
+                        if stored_body == resolved_body && !thread.resolved {
+                            return ObservedEffect::Indeterminate {
+                                reason: "the resolved reply claims a resolution the thread does not show".into(),
+                            };
+                        }
+                        ObservedEffect::Present {
+                            actor: (*actor).clone(),
+                            fact: Box::new(NormalizedEffectFact::ReplyPosted {
+                                change: change.clone(),
+                                thread_id: thread_id.clone(),
+                                marker: reply_marker.clone(),
+                                reply_id: reply_id.clone(),
+                                body_digest,
+                            }),
+                        }
+                    }
+                    [] => ObservedEffect::Absent,
+                    _ => ObservedEffect::Indeterminate {
+                        reason: "multiple verified-fixed replies carry the tracking marker".into(),
+                    },
+                }
+            }
             HostAction::MarkReady {
                 change,
                 expected_head,
@@ -2714,6 +2808,7 @@ impl FixtureGithub {
                 | HostAction::PublishReviewFeedback { change, .. }
                 | HostAction::ReplyToThread { change, .. }
                 | HostAction::ResolveThread { change, .. }
+                | HostAction::OutdateReviewFinding { change, .. }
                 | HostAction::MarkReady { change, .. } => note(change),
                 _ => {}
             }
@@ -4854,6 +4949,133 @@ impl FixtureGithub {
                         now,
                     )?;
                 }
+            }
+            HostAction::OutdateReviewFinding {
+                change,
+                head,
+                prior_head,
+                finding_key,
+                path,
+                line,
+                reply_marker,
+                resolved_body,
+                unresolved_body,
+                ..
+            } => {
+                let thread_id = self
+                    .threads
+                    .iter()
+                    .find(|(_, thread)| {
+                        thread.change_id == change.change_request.as_str()
+                            && thread.author.as_ref() == Some(&intent.actor)
+                            && thread.body.as_deref().is_some_and(|body| {
+                                workloop_core::publication::body_carries_own_finding_marker(
+                                    body,
+                                    finding_key,
+                                    prior_head,
+                                    path.as_deref(),
+                                    *line,
+                                )
+                            })
+                    })
+                    .map(|(id, _)| id.clone());
+                let Some(thread_id) = thread_id else {
+                    self.emit(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id.clone(),
+                            HostActionStatus::Failed {
+                                reason: "no proven own-authored finding thread".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                };
+                let actual = self.changes.get(change.change_request.as_str()).cloned();
+                if actual.as_deref() != Some(head.object.as_str()) {
+                    self.emit(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id.clone(),
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                let thread = self.threads.get_mut(&thread_id).expect("located thread");
+                if !thread.resolved {
+                    thread.resolved = true;
+                    thread.resolved_by = Some(authenticated.clone());
+                }
+                let resolved_by_own = thread.resolved_by.as_ref() == Some(&authenticated);
+                let chosen_body = if resolved_by_own {
+                    resolved_body.clone()
+                } else {
+                    unresolved_body.clone()
+                };
+                let reply_id = format!("rp-{}", intent.action_id);
+                thread.replies.push((
+                    reply_id.clone(),
+                    authenticated.clone(),
+                    reply_marker.clone(),
+                    chosen_body.clone(),
+                ));
+                self.bump(&ReadSubject::Pr {
+                    change: change.clone(),
+                });
+                self.applied.push(format!(
+                    "outdate_review_finding:{}:{}",
+                    intent.repository, thread_id
+                ));
+                if std::mem::take(&mut self.crash_next_apply) {
+                    return Ok(AttemptOutcome::Crashed);
+                }
+                self.apply_queued_mutations();
+                let body_digest = workloop_core::domain::sha256_hex(
+                    "reply-v1",
+                    &workloop_core::domain::canonical_json(&serde_json::json!({
+                        "body": chosen_body,
+                    })),
+                );
+                let mut effects = vec![NormalizedEffectFact::ReplyPosted {
+                    change: change.clone(),
+                    thread_id: thread_id.clone(),
+                    marker: reply_marker.clone(),
+                    reply_id,
+                    body_digest,
+                }];
+                if resolved_by_own {
+                    effects.push(NormalizedEffectFact::ThreadResolved {
+                        change: change.clone(),
+                        thread_id: thread_id.clone(),
+                        target: DiffTarget {
+                            change: change.clone(),
+                            head: head.clone(),
+                            base: None,
+                            target_revision: None,
+                        },
+                        observed: head.clone(),
+                        relation: RefRelation::Equal,
+                    });
+                }
+                self.emit(
+                    store,
+                    config,
+                    obs(result(
+                        intent.action_id.clone(),
+                        HostActionStatus::Applied,
+                        effects,
+                    )),
+                    now,
+                )?;
             }
             HostAction::MarkReady {
                 change,

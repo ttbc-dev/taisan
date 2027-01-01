@@ -1,6 +1,6 @@
--- workloop v47 store: current-state tables enforcing structural
+-- workloop v48 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 47` marks the format; a stamped older file with
+-- `PRAGMA user_version = 48` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -106,7 +106,8 @@
 -- sequence that recorded that intent — the durable `work_terminal`
 -- Attention boundary (#910); v47 adds review_publications.inline_comments,
 -- the JSON-rendered inline PR review comments for anchored verdict
--- findings (#904).
+-- findings (#904); v48 adds review_publications.lifecycle, the durable
+-- cross-round verified-fixed finding/thread lifecycle plan (#936).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -1112,7 +1113,11 @@ CREATE TABLE IF NOT EXISTS review_publications (
     -- Anchored finding inline review comments (JSON) posted with the
     -- review vehicle (#904); the summary body carries only unanchored
     -- findings.
-    inline_comments TEXT NOT NULL DEFAULT '[]'
+    inline_comments TEXT NOT NULL DEFAULT '[]',
+    -- Cross-round verified-fixed lifecycle plan (JSON, #936): the prior
+    -- own findings positively verified fixed by this verdict, with
+    -- deterministic reply bodies and markers.
+    lifecycle TEXT NOT NULL DEFAULT '{}'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_publication_per_verdict
     ON review_publications (repository, change_request, head, verdict, findings_count);

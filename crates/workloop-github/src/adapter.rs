@@ -69,7 +69,8 @@ use workloop_core::work::{
 
 use crate::api::{
     ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteMergeability,
-    RemotePull, RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+    RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread, RemoteThreadComment,
+    RepositoryPermissions,
 };
 use crate::credential::{
     AccessLevel, CredentialError, CredentialProviders, ResolvedCredential, resolve_credential,
@@ -312,6 +313,88 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         })
     }
 
+    /// Locate the prior own-authored finding thread a verified-fixed
+    /// lifecycle action may reply to/resolve (#936): the thread's
+    /// original comment must be authored by the intent's bound actor
+    /// and carry the active shadow-review finding marker matching the
+    /// finding key, prior head, and anchor. Marker text authored by a
+    /// human or any other actor is never matched. An incomplete comment
+    /// listing cannot prove absence and stays indeterminate.
+    fn locate_own_finding_thread(
+        &mut self,
+        intent: &HostActionIntent,
+        change: &ChangeRequestRef,
+        finding_key: &str,
+        prior_head: &str,
+        path: Option<&str>,
+        line: Option<u64>,
+    ) -> Result<Option<RemoteReviewThread>, ApiError> {
+        let threads = self
+            .client
+            .review_threads(&intent.repository, &change.change_request)?;
+        let mut truncated = false;
+        for thread in threads {
+            if thread.change_id != change.change_request.as_str() {
+                continue;
+            }
+            let Some(original) = thread.comments.first() else {
+                if !thread.comments_complete {
+                    truncated = true;
+                }
+                continue;
+            };
+            let own_author = self.observed_actor(&original.author) == Some(intent.actor.clone());
+            if own_author
+                && workloop_core::publication::body_carries_own_finding_marker(
+                    &original.body,
+                    finding_key,
+                    prior_head,
+                    path,
+                    line,
+                )
+            {
+                return Ok(Some(thread));
+            }
+            if !thread.comments_complete {
+                truncated = true;
+            }
+        }
+        if truncated {
+            return Err(ApiError::Unknown {
+                reason: "review thread listing is truncated".into(),
+                deadline_cut: None,
+            });
+        }
+        Ok(None)
+    }
+
+    /// The tracking reply comment carrying `marker` on a thread, if one
+    /// exists and is authored by the intent's actor.
+    fn own_tracking_reply<'a>(
+        &self,
+        thread: &'a RemoteReviewThread,
+        intent: &HostActionIntent,
+        marker: &str,
+    ) -> Option<&'a RemoteThreadComment> {
+        let envelope = format!("\n\n<!-- {marker} -->");
+        thread.comments.iter().find(|comment| {
+            comment.body.ends_with(&envelope)
+                && self.observed_actor(&comment.author) == Some(intent.actor.clone())
+        })
+    }
+
+    /// Whether a tracking reply carries one of the action's two bodies.
+    fn tracking_reply_body<'a>(
+        &self,
+        reply: &'a RemoteThreadComment,
+        marker: &str,
+        resolved_body: &str,
+        unresolved_body: &str,
+    ) -> Option<&'a str> {
+        let logical = Self::logical_comment_body(&reply.body, marker);
+        (logical == resolved_body || logical == unresolved_body).then_some(logical)
+    }
+
     /// Whether the intent already records exactly this foreign-attributed
     /// effect as its `<lane mismatch>` verdict. Reconcile receipts carry no
     /// delivery identity, so re-ingesting the identical attribution on every
@@ -461,6 +544,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             HostAction::PublishReviewFeedback { .. } => "review_feedback",
             HostAction::ReplyToThread { .. } => "thread_reply",
             HostAction::ResolveThread { .. } => "thread_resolve",
+            HostAction::OutdateReviewFinding { .. } => "thread_resolve",
             HostAction::MarkReady { .. } => "mark_ready",
         }
     }
@@ -3620,6 +3704,105 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// artifact body (which carries no inline findings) and could
     /// supersede an inconclusive obligation or mask findings.
     #[allow(clippy::too_many_arguments)]
+    /// Record the bounded prior→current head diff evidence (#936)
+    /// for every delivered prior publication of this change whose
+    /// head differs from the current head. A missing or unavailable
+    /// compare read records nothing — the lifecycle never closes a
+    /// finding without positive evidence.
+    #[allow(clippy::too_many_arguments)]
+    fn record_review_diff_evidence(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        change: &ChangeRequestRef,
+        work_id: &WorkId,
+        execution_id: &Option<ExecutionId>,
+        current_head: &CommitRevision,
+        now_unix_seconds: i64,
+    ) -> Result<(), StoreError> {
+        let prior_heads: Vec<CommitRevision> = store.transact(|tx| {
+            let mut heads = Vec::new();
+            for publication in
+                tx.publications_for_change(&change.repository, change.change_request.as_str())?
+            {
+                if publication.state == workloop_core::publication::PublicationState::Delivered
+                    && publication.findings_count > 0
+                    && &publication.head != current_head
+                    && !heads.contains(&publication.head)
+                {
+                    heads.push(publication.head.clone());
+                }
+            }
+            Ok(heads)
+        })?;
+        for prior in prior_heads {
+            let already = store.transact(|tx| {
+                Ok(tx
+                    .observations_for_change(change)?
+                    .iter()
+                    .any(|observation| {
+                        matches!(
+                            &observation.fact,
+                            ObservationFact::ReviewDiff {
+                                change: recorded,
+                                from_head,
+                                to_head,
+                                ..
+                            } if recorded == change
+                                && from_head == &prior
+                                && to_head == current_head
+                        )
+                    }))
+            })?;
+            if already {
+                continue;
+            }
+            let Ok(files) = self.client.compare_files(
+                &change.repository,
+                prior.object.as_str(),
+                current_head.object.as_str(),
+            ) else {
+                continue;
+            };
+            // Defensive bound even if a transport ignores its own
+            // limits: no oversized diff evidence is persisted.
+            if files.len() > 300
+                || files.iter().map(|file| file.patch.len()).sum::<usize>() > 512 * 1024
+                || files.iter().any(|file| file.patch.len() > 128 * 1024)
+            {
+                continue;
+            }
+            let exec_label = execution_id
+                .as_ref()
+                .map(|id| id.0.clone())
+                .unwrap_or_else(|| "none".into());
+            let observation = Observation {
+                delivery: Some(DeliveryId {
+                    scope: DeliveryScope::Host {
+                        host: change.repository.host.clone(),
+                    },
+                    source: "github.poll".into(),
+                    event_id: format!(
+                        "review-diff:{}:{exec_label}:{change}@{}..{}",
+                        work_id.0, prior.object, current_head.object
+                    ),
+                }),
+                subject_work_id: Some(work_id.clone()),
+                subject_execution_id: execution_id.clone(),
+                fact: ObservationFact::ReviewDiff {
+                    change: change.clone(),
+                    from_head: prior,
+                    to_head: current_head.clone(),
+                    files,
+                },
+                observed_unix_seconds: now_unix_seconds,
+            };
+            self.ingest(store, config, observation, now_unix_seconds)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ingest_review_state(
         &mut self,
         store: &impl Store,
@@ -3633,6 +3816,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         epoch: &str,
         dedup_by_content: bool,
     ) -> Result<(), StoreError> {
+        if let Some(current_head) = poll_head {
+            self.record_review_diff_evidence(
+                store,
+                config,
+                change,
+                work_id,
+                execution_id,
+                current_head,
+                now_unix_seconds,
+            )?;
+        }
         let reviews = match self
             .client
             .reviews(&change.repository, &change.change_request)
@@ -4408,6 +4602,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 HostAction::PublishReviewFeedback { .. }
                 | HostAction::ReplyToThread { .. }
                 | HostAction::ResolveThread { .. }
+                | HostAction::OutdateReviewFinding { .. }
                 | HostAction::MarkReady { .. } => match self.observe_effect(store, &intent)? {
                     RemoteEffect::Present { actor, fact } => {
                         // The host-reported attribution authenticates
@@ -5161,6 +5356,131 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     reason: "reconciled: the thread is not resolved".into(),
                 }),
             },
+            HostAction::OutdateReviewFinding {
+                change,
+                head,
+                prior_head,
+                finding_key,
+                path,
+                line,
+                reply_marker,
+                resolved_body,
+                unresolved_body,
+                ..
+            } => {
+                let thread = match self.locate_own_finding_thread(
+                    intent,
+                    change,
+                    finding_key,
+                    prior_head,
+                    path.as_deref(),
+                    *line,
+                ) {
+                    Ok(Some(thread)) => thread,
+                    Ok(None) => {
+                        return Ok(RemoteEffect::Refused {
+                            reason: "no proven own-authored finding thread".into(),
+                        });
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        return Ok(RemoteEffect::Refused { reason });
+                    }
+                    Err(ApiError::Unknown { .. }) => {
+                        return Ok(RemoteEffect::Indeterminate {
+                            reason: "review thread listing failed".into(),
+                        });
+                    }
+                };
+                if let Some(reply) = self.own_tracking_reply(&thread, intent, reply_marker) {
+                    let Some(logical) = self.tracking_reply_body(
+                        reply,
+                        reply_marker,
+                        resolved_body,
+                        unresolved_body,
+                    ) else {
+                        return Ok(RemoteEffect::Indeterminate {
+                            reason: "the verified-fixed reply carries a different stored body"
+                                .into(),
+                        });
+                    };
+                    if logical == resolved_body.as_str() && !thread.resolved {
+                        return Ok(RemoteEffect::Indeterminate {
+                            reason:
+                                "the resolved reply claims a resolution the thread does not show"
+                                    .into(),
+                        });
+                    }
+                    let body_digest = sha256_hex(
+                        "reply-v1",
+                        &canonical_json(&serde_json::json!({ "body": logical })),
+                    );
+                    return Ok(RemoteEffect::Present {
+                        actor: Some(intent.actor.clone()),
+                        fact: Box::new(NormalizedEffectFact::ReplyPosted {
+                            change: change.clone(),
+                            thread_id: thread.thread_id.clone(),
+                            marker: reply_marker.clone(),
+                            reply_id: reply.reply_id.clone(),
+                            body_digest,
+                        }),
+                    });
+                }
+                // The resolution landed, the reply write did not: an
+                // unknown intent settles from the observed resolution
+                // rather than blind-retrying the posted thread mutation.
+                let resolved_by_own = thread.resolved
+                    && thread
+                        .resolved_by
+                        .as_deref()
+                        .and_then(|login| self.observed_actor(login))
+                        .is_some_and(|actor| actor == intent.actor);
+                if resolved_by_own && !pending {
+                    return match self.observed_head_relation(
+                        intent,
+                        change,
+                        head,
+                        "thread resolved but the bound head is not on the observed ancestry",
+                    )? {
+                        HeadRelation::Equal(observed) => Ok(RemoteEffect::Present {
+                            actor: Some(intent.actor.clone()),
+                            fact: Box::new(NormalizedEffectFact::ThreadResolved {
+                                change: change.clone(),
+                                thread_id: thread.thread_id.clone(),
+                                target: DiffTarget {
+                                    change: change.clone(),
+                                    head: head.clone(),
+                                    base: None,
+                                    target_revision: None,
+                                },
+                                observed,
+                                relation: RefRelation::Equal,
+                            }),
+                        }),
+                        HeadRelation::Ancestor(observed) => Ok(RemoteEffect::Present {
+                            actor: Some(intent.actor.clone()),
+                            fact: Box::new(NormalizedEffectFact::ThreadResolved {
+                                change: change.clone(),
+                                thread_id: thread.thread_id.clone(),
+                                target: DiffTarget {
+                                    change: change.clone(),
+                                    head: head.clone(),
+                                    base: None,
+                                    target_revision: None,
+                                },
+                                observed,
+                                relation: RefRelation::Ancestor,
+                            }),
+                        }),
+                        HeadRelation::Indeterminate { reason } => {
+                            Ok(RemoteEffect::Indeterminate { reason })
+                        }
+                    };
+                }
+                Ok(RemoteEffect::Absent {
+                    reason: "reconciled: no verified-fixed reply carries the tracking marker"
+                        .into(),
+                })
+            }
             HostAction::MarkReady {
                 change,
                 expected_head,
@@ -6971,6 +7291,293 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }
                 }
             }
+            HostAction::OutdateReviewFinding {
+                change,
+                publication_id: _,
+                head,
+                prior_head,
+                finding_key,
+                path,
+                line,
+                evidence: _,
+                reply_marker,
+                resolved_body,
+                unresolved_body,
+            } => {
+                // The immediate pre-write head guard: a moved head
+                // aborts the lifecycle write before any reply or
+                // resolution lands, exactly like the review post.
+                let fresh = match self
+                    .client
+                    .read_pull(&intent.repository, &change.change_request)
+                {
+                    Ok(pull) => pull,
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                };
+                if fresh.head_sha != head.object {
+                    self.ingest(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id.clone(),
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    let observed =
+                        CommitRevision::new(intent.repository.clone(), fresh.head_sha.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.ingest(
+                        store,
+                        config,
+                        obs(ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head: observed,
+                        }),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                let thread = match self.locate_own_finding_thread(
+                    &intent,
+                    change,
+                    finding_key,
+                    prior_head,
+                    path.as_deref(),
+                    *line,
+                ) {
+                    Ok(Some(thread)) => thread,
+                    Ok(None) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed {
+                                    reason: "no proven own-authored finding thread".into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                };
+                let thread_id = thread.thread_id.clone();
+                let resolver_is_own = |this: &Self, resolved_by: Option<&str>| {
+                    resolved_by
+                        .and_then(|login| this.observed_actor(login))
+                        .is_some_and(|actor| actor == intent.actor)
+                };
+                let mut resolved_by_own =
+                    thread.resolved && resolver_is_own(self, thread.resolved_by.as_deref());
+                if !thread.resolved {
+                    match self.client.resolve_thread(&intent.repository, &thread_id) {
+                        Ok(()) => {
+                            // Read-back confirms the resolution before
+                            // choosing the resolved reply text; an
+                            // unconfirmed outcome always uses the
+                            // unresolved body, never overstating.
+                            match self.client.read_thread(&intent.repository, &thread_id) {
+                                Ok(Some(updated))
+                                    if updated.resolved
+                                        && resolver_is_own(
+                                            self,
+                                            updated.resolved_by.as_deref(),
+                                        ) =>
+                                {
+                                    resolved_by_own = true;
+                                }
+                                Ok(_) => {}
+                                Err(ApiError::Unknown { .. }) => {
+                                    return Ok(AttemptOutcome::Attempted);
+                                }
+                                Err(ApiError::Refused { .. }) => {}
+                            }
+                        }
+                        // A definite resolution refusal degrades
+                        // boundedly to the unresolved reply: the
+                        // finding closure is still recorded, and the
+                        // reply never claims a resolution that did not
+                        // happen.
+                        Err(ApiError::Refused { .. }) => {}
+                        Err(ApiError::Unknown { .. }) => {
+                            // A lost resolution response: read the
+                            // thread back rather than blind-retrying
+                            // the resolution mutation.
+                            match self.client.read_thread(&intent.repository, &thread_id) {
+                                Ok(Some(updated))
+                                    if updated.resolved
+                                        && resolver_is_own(
+                                            self,
+                                            updated.resolved_by.as_deref(),
+                                        ) =>
+                                {
+                                    resolved_by_own = true;
+                                }
+                                Ok(Some(_)) | Ok(None) => {}
+                                Err(ApiError::Unknown { .. }) => {
+                                    return Ok(AttemptOutcome::Attempted);
+                                }
+                                Err(ApiError::Refused { .. }) => {}
+                            }
+                        }
+                    }
+                }
+                let chosen_body = if resolved_by_own {
+                    resolved_body
+                } else {
+                    unresolved_body
+                };
+                match self.client.reply_on_thread(
+                    &intent.repository,
+                    &thread_id,
+                    reply_marker,
+                    chosen_body,
+                ) {
+                    Ok(reply)
+                        if !reply
+                            .body
+                            .ends_with(&format!("\n\n<!-- {reply_marker} -->"))
+                            || Self::logical_comment_body(&reply.body, reply_marker)
+                                != chosen_body.as_str() =>
+                    {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown {
+                                    reason: "the verified-fixed reply body does not match the recorded payload"
+                                        .into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Ok(reply) => {
+                        let Some(actor) = self.observed_actor(&reply.author) else {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(result(
+                                    intent.action_id,
+                                    HostActionStatus::Unknown {
+                                        reason:
+                                            "the verified-fixed reply author is not attributable"
+                                                .into(),
+                                    },
+                                    vec![],
+                                )),
+                                now,
+                            )?;
+                            return Ok(AttemptOutcome::Attempted);
+                        };
+                        self.applied.push(format!(
+                            "outdate_review_finding:{}:{}",
+                            intent.repository, thread_id
+                        ));
+                        let body_digest = sha256_hex(
+                            "reply-v1",
+                            &canonical_json(&serde_json::json!({
+                                "body": Self::logical_comment_body(&reply.body, reply_marker),
+                            })),
+                        );
+                        let mut effects = vec![NormalizedEffectFact::ReplyPosted {
+                            change: change.clone(),
+                            thread_id: thread_id.clone(),
+                            marker: reply_marker.clone(),
+                            reply_id: reply.reply_id.clone(),
+                            body_digest,
+                        }];
+                        if resolved_by_own && fresh.head_sha == head.object {
+                            effects.push(NormalizedEffectFact::ThreadResolved {
+                                change: change.clone(),
+                                thread_id: thread_id.clone(),
+                                target: DiffTarget {
+                                    change: change.clone(),
+                                    head: head.clone(),
+                                    base: None,
+                                    target_revision: None,
+                                },
+                                observed: head.clone(),
+                                relation: RefRelation::Equal,
+                            });
+                        }
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result_as(
+                                Some(actor),
+                                intent.action_id,
+                                HostActionStatus::Applied,
+                                effects,
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason, .. }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
             HostAction::MarkReady {
                 change,
                 expected_head,
@@ -7432,6 +8039,7 @@ fn attribute_change(
                     | HostAction::PublishReviewFeedback { change: c, .. }
                     | HostAction::ReplyToThread { change: c, .. }
                     | HostAction::ResolveThread { change: c, .. }
+                    | HostAction::OutdateReviewFinding { change: c, .. }
                     | HostAction::MarkReady { change: c, .. }
                     if c == change
             );
@@ -7901,6 +8509,7 @@ pub(crate) fn attributed_change_pairs(
             | HostAction::PublishReviewFeedback { change, .. }
             | HostAction::ReplyToThread { change, .. }
             | HostAction::ResolveThread { change, .. }
+            | HostAction::OutdateReviewFinding { change, .. }
             | HostAction::MarkReady { change, .. } => note(&intent.work_id, change),
             _ => {}
         }

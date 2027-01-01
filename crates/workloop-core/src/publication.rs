@@ -85,6 +85,68 @@ pub struct InlineReviewComment {
     pub body: String,
 }
 
+/// The positive fix evidence a cross-round `verified_fixed` closure
+/// rests on (#936): `code_change` means the anchored line itself was
+/// deleted or rewritten between the prior and current heads;
+/// `region_change` means the anchored line survives as context inside
+/// an edited hunk. Omission alone is never fix evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixEvidence {
+    CodeChange,
+    RegionChange,
+}
+
+impl FixEvidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CodeChange => "code_change",
+            Self::RegionChange => "region_change",
+        }
+    }
+}
+
+/// One bounded unified-diff patch between two heads that the adapter
+/// observed and recorded as positive-evidence input (#936). Bounded at
+/// the adapter before ingest; the parser in this module also bounds
+/// defensively.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewDiffFile {
+    pub path: String,
+    pub patch: String,
+}
+
+/// One prior own finding positively verified fixed against the current
+/// head (#936): the durable lifecycle record carried on the publication
+/// obligation so replies/resolutions and body-only closure markers are
+/// deterministic across replay/restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedFixedTarget {
+    pub finding_key: String,
+    pub prior_publication_id: String,
+    pub prior_head: String,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    /// `true` when the prior finding was posted as an inline review
+    /// thread; `false` when it was body-only (summary-folded), which is
+    /// closed with an `outdated: true` marker in the new summary body.
+    pub inline: bool,
+    pub evidence: FixEvidence,
+    /// Unique durable reply tracking marker for the lifecycle action.
+    pub reply_marker: String,
+    pub resolved_body: String,
+    pub unresolved_body: String,
+}
+
+/// The reconciliation lifecycle plan recorded on a publication
+/// obligation (#936). Empty for a verdict with no verified-fixed prior
+/// finding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FindingLifecycle {
+    pub verified_fixed: Vec<VerifiedFixedTarget>,
+}
+
 /// Canonical order-independent view of inline comments: the host's
 /// findings listing order is not part of the payload identity, so
 /// comparison and digest normalize by `(path, line, body)`.
@@ -221,6 +283,12 @@ pub struct ReviewPublication {
     /// time.
     #[serde(default)]
     pub inline_comments: Vec<InlineReviewComment>,
+    /// Cross-round verified-fixed lifecycle plan (#936): the prior own
+    /// findings positively verified fixed by this verdict, with the
+    /// deterministic reply bodies/markers. Empty for rows written before
+    /// the lifecycle existed.
+    #[serde(default)]
+    pub lifecycle: FindingLifecycle,
     /// The current delivery vehicle's action id; `None` between
     /// vehicles.
     pub action_id: Option<String>,
@@ -310,6 +378,35 @@ pub(crate) const SHADOW_REVIEW_HEADER: &str =
 /// The documented summary-body section for findings that cannot carry
 /// a resolvable inline anchor (#904), matching the hermes shape.
 const SHADOW_UNANCHORED_HEADING: &str = "Findings without a resolvable inline anchor:";
+
+/// The documented summary-body section for prior own body-only findings
+/// positively verified fixed by the current head's diff (#936).
+const SHADOW_BODY_ONLY_OUTDATED_HEADING: &str =
+    "Body-only findings superseded by the current diff (verified-fixed via body-only marker):";
+
+/// The hermes-compatible hidden closure marker for a body-only prior
+/// finding verified fixed by the current head (#936).
+fn body_only_outdated_marker(
+    publication: &ReviewPublication,
+    target: &VerifiedFixedTarget,
+) -> String {
+    let field = |value: &str| {
+        serde_json::Value::String(truncate_marker_field_to(value, MAX_MARKER_FIELD_BYTES))
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("finding_key".into(), field(&target.finding_key));
+    payload.insert("outdated".into(), serde_json::Value::Bool(true));
+    payload.insert(
+        "status".into(),
+        serde_json::Value::String("verified_fixed_body_only".into()),
+    );
+    payload.insert("head_sha".into(), field(&publication.head.object));
+    payload.insert(
+        "evidence".into(),
+        serde_json::Value::String(target.evidence.as_str().to_string()),
+    );
+    shadow_review_marker(&serde_json::Value::Object(payload))
+}
 
 /// Bounds on the findings block the artifact carries (#845): at most
 /// 20 findings listed, each rendered field truncated to 200 chars, and
@@ -505,6 +602,58 @@ fn shadow_review_marker(payload: &serde_json::Value) -> String {
     format!("<!-- shadow-review {escaped} -->")
 }
 
+/// Parse every `<!-- shadow-review {...} -->` marker carried in `body`.
+/// Only syntactically valid JSON object markers are returned; malformed
+/// or forged fragments are ignored. Used to read prior own publication
+/// markers (local durable rows) and to verify remote comment markers on
+/// proven own-authored threads.
+pub fn shadow_marker_payloads(body: &str) -> Vec<serde_json::Value> {
+    let mut payloads = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<!-- shadow-review ") {
+        let after = &rest[start + "<!-- shadow-review ".len()..];
+        let Some(end) = after.find(" -->") else {
+            break;
+        };
+        let json = &after[..end];
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(json)
+            && value.is_object()
+        {
+            payloads.push(value);
+        }
+        rest = &after[end + 4..];
+    }
+    payloads
+}
+
+/// Stable finding identity over an occurrence's source key under the
+/// documented `wl-shadow-finding-v1` domain.
+pub fn finding_key_for_source_key(source_key: &str) -> String {
+    sha256_hex("wl-shadow-finding-v1", source_key.as_bytes())
+}
+
+/// Whether `body` carries an active (not outdated/withheld/suppressed)
+/// own finding marker matching `finding_key`, `head_sha`, and optional
+/// `path`/`line` anchor. Adapter thread discovery uses this alongside a
+/// proven own-author check; marker text alone is forgeable.
+pub fn body_carries_own_finding_marker(
+    body: &str,
+    finding_key: &str,
+    head_sha: &str,
+    path: Option<&str>,
+    line: Option<u64>,
+) -> bool {
+    shadow_marker_payloads(body).into_iter().any(|marker| {
+        marker.get("finding_key").and_then(|v| v.as_str()) == Some(finding_key)
+            && marker.get("head_sha").and_then(|v| v.as_str()) == Some(head_sha)
+            && marker.get("outdated").and_then(|v| v.as_bool()) != Some(true)
+            && marker.get("withheld").and_then(|v| v.as_bool()) != Some(true)
+            && marker.get("suppressed").and_then(|v| v.as_bool()) != Some(true)
+            && path.is_none_or(|p| marker.get("path").and_then(|v| v.as_str()) == Some(p))
+            && line.is_none_or(|l| marker.get("line").and_then(|v| v.as_u64()) == Some(l))
+    })
+}
+
 /// The comment-level marker for a verdict (#901, hermes verdict marker
 /// payload): `verdict_sha256` and `snapshot_sha256`, plus the degraded
 /// body identity (`head_sha`, `verdict_result`) when the published body
@@ -649,10 +798,7 @@ fn render_finding_entry(
     let mut payload = serde_json::Map::new();
     payload.insert(
         "finding_key".into(),
-        serde_json::Value::String(sha256_hex(
-            "wl-shadow-finding-v1",
-            finding.source_key.as_bytes(),
-        )),
+        serde_json::Value::String(finding_key_for_source_key(&finding.source_key)),
     );
     payload.insert("category".into(), field(&category));
     payload.insert("head_sha".into(), field(&publication.head.object));
@@ -991,9 +1137,8 @@ fn category_counts_for(findings: &[FindingOccurrence], findings_count: u32) -> V
         .collect()
 }
 
-/// Taisan's real reconciliation recap for a fresh verdict: no
-/// cross-round reconciliation state exists here, so only the
-/// producer-withheld count is derived, never fabricated.
+/// The producer-withheld count only — the pre-lifecycle recap shape
+/// kept for hand-constructed publication tests and legacy rows.
 fn reconciled_counts_for(findings: &[FindingOccurrence]) -> ReconciledCounts {
     ReconciledCounts {
         inconclusive_withheld: findings
@@ -1002,6 +1147,462 @@ fn reconciled_counts_for(findings: &[FindingOccurrence]) -> ReconciledCounts {
             .count() as u32,
         ..ReconciledCounts::default()
     }
+}
+
+/// One parsed hunk from a unified-diff file patch (the hermes shape).
+#[derive(Debug, Clone)]
+struct Hunk {
+    old_start: u64,
+    old_count: u64,
+    new_start: u64,
+    new_count: u64,
+    body: Vec<String>,
+}
+
+/// Parse `@@ -a[,b] +c[,d] @@` hunk headers and their body lines out of
+/// one file patch. Bounded to the adapter-supplied patch size; malformed
+/// headers are ignored rather than guessed.
+fn parse_hunks(patch: &str) -> Vec<Hunk> {
+    const MAX_PATCH_BYTES: usize = 256 * 1024;
+    if patch.len() > MAX_PATCH_BYTES {
+        return Vec::new();
+    }
+    let parse_range = |text: &str| -> Option<(u64, u64)> {
+        let (start, count) = match text.split_once(',') {
+            Some((s, c)) => (s, c),
+            None => (text, "1"),
+        };
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    let mut hunks = Vec::new();
+    let mut current: Option<Hunk> = None;
+    for line in patch.split('\n') {
+        if let Some(rest) = line.strip_prefix("@@ -") {
+            let mut parts = rest.split_whitespace();
+            let old = parts.next().and_then(parse_range);
+            let new = parts
+                .next()
+                .and_then(|p| p.strip_prefix('+'))
+                .and_then(parse_range);
+            if let (Some((old_start, old_count)), Some((new_start, new_count))) = (old, new) {
+                if let Some(hunk) = current.take() {
+                    hunks.push(hunk);
+                }
+                current = Some(Hunk {
+                    old_start,
+                    old_count,
+                    new_start,
+                    new_count,
+                    body: Vec::new(),
+                });
+                continue;
+            }
+        }
+        if let Some(hunk) = current.as_mut() {
+            hunk.body.push(line.to_string());
+        }
+    }
+    if let Some(hunk) = current {
+        hunks.push(hunk);
+    }
+    hunks
+}
+
+/// Map an old-head line number through a head-to-head diff: `None` when
+/// the anchored line was deleted or rewritten inside a hunk, the
+/// shifted line when it lies unchanged outside every hunk (hermes
+/// `mapLineThroughHunks`).
+fn map_line_through_hunks(hunks: &[Hunk], old_line: u64) -> Option<u64> {
+    let mut delta: i64 = 0;
+    for h in hunks {
+        if old_line < h.old_start {
+            return Some((old_line as i64 + delta).max(0) as u64);
+        }
+        if old_line >= h.old_start + h.old_count {
+            delta += h.new_count as i64 - h.old_count as i64;
+            continue;
+        }
+        let mut old = h.old_start;
+        let mut new = h.new_start;
+        for line in &h.body {
+            if line.is_empty() {
+                continue;
+            }
+            let kind = line.chars().next().unwrap_or(' ');
+            match kind {
+                '+' => {
+                    new += 1;
+                    continue;
+                }
+                '-' => {
+                    old += 1;
+                    continue;
+                }
+                '\\' => continue,
+                _ => {}
+            }
+            if old == old_line {
+                return Some(new);
+            }
+            old += 1;
+            new += 1;
+        }
+        return None;
+    }
+    Some((old_line as i64 + delta).max(0) as u64)
+}
+
+/// True when `old_line` survives inside an edited hunk as context (the
+/// additive-fix `region_change` evidence, hermes
+/// `lineSurvivesInsideHunk`).
+fn line_survives_inside_hunk(hunks: &[Hunk], old_line: u64) -> bool {
+    for h in hunks {
+        if old_line < h.old_start || old_line >= h.old_start + h.old_count {
+            continue;
+        }
+        let mut old = h.old_start;
+        for raw in &h.body {
+            if raw.is_empty() {
+                continue;
+            }
+            let kind = raw.chars().next().unwrap_or(' ');
+            if kind == '+' || kind == '\\' {
+                continue;
+            }
+            if old == old_line {
+                return kind != '-';
+            }
+            old += 1;
+        }
+        return false;
+    }
+    false
+}
+
+/// Positive fix evidence for an anchored prior finding against the
+/// bounded prior→current head diff files. Missing files, unchanged
+/// files, or an anchor outside every hunk are never fix evidence.
+fn fix_evidence_from_files(
+    path: Option<&str>,
+    line: Option<u64>,
+    files: &[ReviewDiffFile],
+) -> Option<FixEvidence> {
+    let (path, line) = (path?, line?);
+    let file = files.iter().find(|file| file.path == path)?;
+    let hunks = parse_hunks(&file.patch);
+    if hunks.is_empty() {
+        return None;
+    }
+    if map_line_through_hunks(&hunks, line).is_none() {
+        return Some(FixEvidence::CodeChange);
+    }
+    if line_survives_inside_hunk(&hunks, line) {
+        return Some(FixEvidence::RegionChange);
+    }
+    None
+}
+
+/// The hermes evidence wording for a verified-fixed reply.
+fn evidence_change_text(evidence: FixEvidence) -> &'static str {
+    match evidence {
+        FixEvidence::RegionChange => "the code around the flagged line changed between heads",
+        FixEvidence::CodeChange => "the flagged code changed between heads",
+    }
+}
+
+/// The deterministic duplicate-prevention tracking marker carried in
+/// the reply envelope of one verified-fixed lifecycle action.
+fn verified_fixed_reply_marker(
+    publication_id: &str,
+    target: &VerifiedFixedTargetCandidate,
+) -> String {
+    let digest = sha256_hex(
+        "review-verified-fixed-marker-v1",
+        &canonical_json(&serde_json::json!({
+            "publication_id": publication_id,
+            "prior_publication_id": target.prior_publication_id,
+            "finding_key": target.finding_key,
+            "prior_head": target.prior_head,
+            "head": target.head,
+        })),
+    );
+    format!("wl-review-verified-fixed-{}", &digest[..32])
+}
+
+/// Internal candidate shape before its reply bodies/marker are filled.
+struct VerifiedFixedTargetCandidate {
+    finding_key: String,
+    prior_publication_id: String,
+    prior_head: String,
+    head: String,
+    path: Option<String>,
+    line: Option<u64>,
+    inline: bool,
+    evidence: FixEvidence,
+}
+
+/// The hermes-compatible resolved/unresolved reply bodies for one
+/// verified-fixed closure (`verifiedFixedBody` /
+/// `verifiedFixedUnresolvedBody`). All variable fields are escaped and
+/// bounded like the summary artifact; the marker records the exact
+/// head and evidence class so an audit can tell a region-change closure
+/// from a deleted anchor and a confirmed resolution from a degraded one.
+pub fn verified_fixed_reply_bodies(
+    finding_key: &str,
+    current_head: &str,
+    evidence: FixEvidence,
+) -> (String, String) {
+    let field = |value: &str| {
+        serde_json::Value::String(truncate_marker_field_to(value, MAX_MARKER_FIELD_BYTES))
+    };
+    let resolved_marker = {
+        let mut payload = serde_json::Map::new();
+        payload.insert("finding_key".into(), field(finding_key));
+        payload.insert("outdated".into(), serde_json::Value::Bool(true));
+        payload.insert(
+            "status".into(),
+            serde_json::Value::String("verified_fixed".into()),
+        );
+        payload.insert("head_sha".into(), field(current_head));
+        payload.insert(
+            "evidence".into(),
+            serde_json::Value::String(evidence.as_str().to_string()),
+        );
+        shadow_review_marker(&serde_json::Value::Object(payload))
+    };
+    let unresolved_marker = {
+        let mut payload = serde_json::Map::new();
+        payload.insert("finding_key".into(), field(finding_key));
+        payload.insert("outdated".into(), serde_json::Value::Bool(true));
+        payload.insert(
+            "status".into(),
+            serde_json::Value::String("verified_fixed".into()),
+        );
+        payload.insert("head_sha".into(), field(current_head));
+        payload.insert("thread_resolved".into(), serde_json::Value::Bool(false));
+        payload.insert(
+            "evidence".into(),
+            serde_json::Value::String(evidence.as_str().to_string()),
+        );
+        shadow_review_marker(&serde_json::Value::Object(payload))
+    };
+    let short_head = code_span_token(current_head, 12);
+    let change = evidence_change_text(evidence);
+    let resolved = format!(
+        "{SHADOW_REVIEW_HEADER}\n\nVerified fixed on `{short_head}` — {change} and this issue is \
+         no longer reported. Resolving this thread. If the issue persists, reply here to reopen.\
+         \n\n{resolved_marker}"
+    );
+    let unresolved = format!(
+        "{SHADOW_REVIEW_HEADER}\n\nVerified fixed on `{short_head}` — {change} and this issue is \
+         no longer reported. Automatic thread resolution could not be confirmed; the thread is \
+         left open so a maintainer can review and resolve it manually. If the issue persists, \
+         reply here to reopen.\n\n{unresolved_marker}"
+    );
+    (resolved, unresolved)
+}
+
+/// One prior own finding reconstructed from the delivered publication
+/// ledger's hidden markers.
+struct PriorOpenFinding {
+    finding_key: String,
+    path: Option<String>,
+    line: Option<u64>,
+    head_sha: Option<String>,
+    inline: bool,
+    publication_id: String,
+}
+
+/// Extract the open/closed lifecycle state of every prior own finding
+/// marker from the change's delivered publication rows, oldest first.
+/// Returns `(open findings, historical/closed keys)`.
+fn prior_finding_state(
+    tx: &dyn ReadView,
+    target: &DiffTarget,
+) -> Result<(Vec<PriorOpenFinding>, std::collections::BTreeSet<String>), StoreError> {
+    let mut open: std::collections::BTreeMap<String, PriorOpenFinding> =
+        std::collections::BTreeMap::new();
+    let mut closed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for publication in tx.publications_for_change(
+        &target.change.repository,
+        target.change.change_request.as_str(),
+    )? {
+        if publication.state != PublicationState::Delivered || publication.head == target.head {
+            continue;
+        }
+        let mut marker_bodies: Vec<(String, bool)> = publication
+            .inline_comments
+            .iter()
+            .map(|comment| (comment.body.clone(), true))
+            .collect();
+        marker_bodies.push((publication.body.clone(), false));
+        // A delivered publication's lifecycle closures are durable
+        // events too: an inline closure is posted as a thread reply
+        // (not embedded in the new summary body), so the ledger's
+        // verified-fixed targets are the only local record that the
+        // finding's latest event is a closure.
+        for target in &publication.lifecycle.verified_fixed {
+            open.remove(&target.finding_key);
+            closed.insert(target.finding_key.clone());
+        }
+        for (body, inline) in marker_bodies {
+            for marker in shadow_marker_payloads(&body) {
+                let Some(key) = marker.get("finding_key").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if marker.get("withheld").and_then(|v| v.as_bool()) == Some(true)
+                    || marker.get("suppressed").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    continue;
+                }
+                if marker.get("outdated").and_then(|v| v.as_bool()) == Some(true) {
+                    open.remove(key);
+                    closed.insert(key.to_string());
+                    continue;
+                }
+                closed.remove(key);
+                open.insert(
+                    key.to_string(),
+                    PriorOpenFinding {
+                        finding_key: key.to_string(),
+                        path: marker
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        line: marker.get("line").and_then(|v| v.as_u64()),
+                        head_sha: marker
+                            .get("head_sha")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| Some(publication.head.object.clone())),
+                        inline,
+                        publication_id: publication.publication_id.clone(),
+                    },
+                );
+            }
+        }
+    }
+    Ok((open.into_values().collect(), closed))
+}
+
+/// The bounded prior→current head diff files recorded by the adapter
+/// for this exact head pair, if any. Absence is never positive
+/// evidence — the prior finding stays kept-open.
+fn recorded_review_diff_files(
+    tx: &dyn ReadView,
+    target: &DiffTarget,
+    prior_head: &str,
+) -> Result<Option<Vec<ReviewDiffFile>>, StoreError> {
+    Ok(tx
+        .observations_for_change(&target.change)?
+        .into_iter()
+        .rev()
+        .find_map(|observation| match &observation.fact {
+            ObservationFact::ReviewDiff {
+                change,
+                from_head,
+                to_head,
+                files,
+            } if change == &target.change
+                && from_head.object.as_str() == prior_head
+                && to_head == &target.head =>
+            {
+                Some(files.clone())
+            }
+            _ => None,
+        }))
+}
+
+/// Compute the hermes-compatible reconciliation recap and the durable
+/// verified-fixed lifecycle plan for a complete verdict (#936):
+///
+/// - current findings matching an open prior own finding carry
+///   `still_open`;
+/// - a prior own finding omitted by a complete later verdict is
+///   `verified_fixed` only on positive prior→current diff evidence
+///   (anchored line deleted/rewritten = `code_change`, or surviving as
+///   context in an edited hunk = `region_change`); omission alone stays
+///   `kept_open`;
+/// - a current finding matching a prior closed finding counts
+///   `regressed`;
+/// - `already_reported` stays 0 (taisan runs no external-comment
+///   suppression), and `inconclusive_withheld` stays the producer's
+///   recorded inconclusive count.
+fn reconcile_findings_for(
+    tx: &dyn ReadView,
+    publication_id: &str,
+    target: &DiffTarget,
+    verdict: PublicationVerdict,
+    findings: &[FindingOccurrence],
+) -> Result<(ReconciledCounts, FindingLifecycle), StoreError> {
+    let mut counts = reconciled_counts_for(findings);
+    if verdict == PublicationVerdict::Inconclusive {
+        return Ok((counts, FindingLifecycle::default()));
+    }
+    let current_keys: std::collections::BTreeSet<String> = findings
+        .iter()
+        .map(|finding| finding_key_for_source_key(&finding.source_key))
+        .collect();
+    let (open, closed) = prior_finding_state(tx, target)?;
+    let open_keys: std::collections::BTreeSet<String> =
+        open.iter().map(|prior| prior.finding_key.clone()).collect();
+    let mut lifecycle = FindingLifecycle::default();
+    for prior in open {
+        if current_keys.contains(&prior.finding_key) {
+            counts.still_open += 1;
+            continue;
+        }
+        let evidence = if prior.head_sha.as_deref() == Some(target.head.object.as_str()) {
+            None
+        } else {
+            let prior_head = prior.head_sha.as_deref().unwrap_or("");
+            recorded_review_diff_files(tx, target, prior_head)?
+                .as_deref()
+                .and_then(|files| fix_evidence_from_files(prior.path.as_deref(), prior.line, files))
+        };
+        let Some(evidence) = evidence else {
+            counts.kept_open += 1;
+            continue;
+        };
+        counts.verified_fixed += 1;
+        let candidate = VerifiedFixedTargetCandidate {
+            finding_key: prior.finding_key.clone(),
+            prior_publication_id: prior.publication_id.clone(),
+            prior_head: prior.head_sha.clone().unwrap_or_default(),
+            head: target.head.object.clone(),
+            path: prior.path.clone(),
+            line: prior.line,
+            inline: prior.inline,
+            evidence,
+        };
+        let reply_marker = verified_fixed_reply_marker(publication_id, &candidate);
+        let (resolved_body, unresolved_body) = verified_fixed_reply_bodies(
+            &candidate.finding_key,
+            &candidate.head,
+            candidate.evidence,
+        );
+        lifecycle.verified_fixed.push(VerifiedFixedTarget {
+            finding_key: candidate.finding_key,
+            prior_publication_id: candidate.prior_publication_id,
+            prior_head: candidate.prior_head,
+            path: candidate.path,
+            line: candidate.line,
+            inline: candidate.inline,
+            evidence: candidate.evidence,
+            reply_marker,
+            resolved_body,
+            unresolved_body,
+        });
+    }
+    for key in &current_keys {
+        // A re-detected finding whose latest prior marker is a
+        // verified-fixed closure is a regression, not a new one; an
+        // open marker superseded the closure, so it stays still-open.
+        if closed.contains(key) && !open_keys.contains(key) {
+            counts.regressed += 1;
+        }
+    }
+    Ok((counts, lifecycle))
 }
 
 /// The hermes summary state line for the verdict class (#927). A
@@ -1137,6 +1738,19 @@ fn artifact_render(
     if let Some(block) = rendered.summary_block {
         body.push_str(&block);
     }
+    let body_only: Vec<&VerifiedFixedTarget> = publication
+        .lifecycle
+        .verified_fixed
+        .iter()
+        .filter(|target| !target.inline)
+        .collect();
+    if !body_only.is_empty() {
+        body.push_str(&format!("\n\n{SHADOW_BODY_ONLY_OUTDATED_HEADING}"));
+        for target in body_only {
+            body.push_str("\n\n");
+            body.push_str(&body_only_outdated_marker(publication, target));
+        }
+    }
     body.push_str(&format!(
         "\n\n{snapshot_line}\n\n{}",
         verdict_marker(publication)
@@ -1262,6 +1876,64 @@ fn mint_vehicle(
         },
         execution,
     )
+}
+
+/// Mint the durable verified-fixed lifecycle intents for one
+/// publication obligation (#936) under the Work's review role. The
+/// deterministic `(publication_id, finding_key, prior_head)` identity
+/// makes this idempotent across commit, receipt, and service re-issue:
+/// an already recorded lifecycle intent is never minted twice, so a
+/// replay/restart never duplicates a reply or resolution. Only inline
+/// prior findings mint an action; body-only closures ride the summary
+/// body's `outdated: true` marker.
+fn ensure_lifecycle_actions(
+    tx: &mut dyn TxView,
+    work: &Work,
+    publication: &ReviewPublication,
+    execution: &Execution,
+) -> Result<(), StoreError> {
+    for target in &publication.lifecycle.verified_fixed {
+        let prior_head_object = target.prior_head.clone();
+        let already = tx.action_intents()?.iter().any(|intent| {
+            matches!(
+                &intent.action,
+                HostAction::OutdateReviewFinding {
+                    publication_id,
+                    finding_key,
+                    prior_head,
+                    ..
+                } if publication_id == &publication.publication_id
+                    && finding_key == &target.finding_key
+                    && prior_head == &prior_head_object
+            )
+        });
+        if already {
+            continue;
+        }
+        if !target.inline {
+            continue;
+        }
+        crate::work::record_intent(
+            tx,
+            work,
+            ActorRole::Review,
+            HostAction::OutdateReviewFinding {
+                change: publication.change.clone(),
+                publication_id: publication.publication_id.clone(),
+                head: publication.head.clone(),
+                prior_head: target.prior_head.clone(),
+                finding_key: target.finding_key.clone(),
+                path: target.path.clone(),
+                line: target.line,
+                evidence: target.evidence,
+                reply_marker: target.reply_marker.clone(),
+                resolved_body: target.resolved_body.clone(),
+                unresolved_body: target.unresolved_body.clone(),
+            },
+            execution,
+        )?;
+    }
+    Ok(())
 }
 
 /// The newest Execution this Work carries when it can still own a
@@ -1489,7 +2161,8 @@ pub(crate) fn commit_publication(
     } else {
         Vec::new()
     };
-    let reconciled_counts = reconciled_counts_for(findings);
+    let (reconciled_counts, lifecycle) =
+        reconcile_findings_for(tx, &publication_id, &resolved_target, verdict, findings)?;
     let mut publication = ReviewPublication {
         publication_id: publication_id.clone(),
         work_id: work.id.clone(),
@@ -1509,6 +2182,7 @@ pub(crate) fn commit_publication(
         marker: marker_for(&publication_id),
         body: String::new(),
         inline_comments: Vec::new(),
+        lifecycle,
         action_id: None,
         state: PublicationState::Pending,
         attempts: 0,
@@ -1551,9 +2225,9 @@ pub(crate) fn commit_publication(
         // vehicle.
         return supersede(tx, &publication, "head_moved");
     }
-    let minted = match execution {
+    let minted = match &execution {
         Some(execution) if execution.state.is_live() && execution.allowed_effects.host_write => {
-            mint_vehicle(tx, work, &publication, &execution)?
+            mint_vehicle(tx, work, &publication, execution)?
         }
         _ => None,
     };
@@ -1573,6 +2247,12 @@ pub(crate) fn commit_publication(
                 Some("no live execution, review actor, or review_feedback grant".into()),
             )?;
         }
+    }
+    if let Some(execution) = execution
+        && execution.state.is_live()
+        && execution.allowed_effects.host_write
+    {
+        ensure_lifecycle_actions(tx, work, &publication, &execution)?;
     }
     Ok(publication)
 }
@@ -1650,7 +2330,17 @@ pub(crate) fn note_publication_receipt(
             next.state = PublicationState::Delivered;
             next.delivered_seq = Some(tx.alloc_seq()?);
             upsert_publication(tx, &mut next, publication.recorded_seq)?;
-            record_decision(tx, &publication.publication_id, "delivered", None)
+            record_decision(tx, &publication.publication_id, "delivered", None)?;
+            // The delivered verdict's verified-fixed lifecycle actions
+            // are ensured under a live write-granted Execution; the
+            // durable identity check keeps a duplicate receipt
+            // idempotent.
+            if let Some(work) = tx.work(&publication.work_id)?
+                && let Some(execution) = latest_live_execution(tx, &work)?
+            {
+                ensure_lifecycle_actions(tx, &work, &next, &execution)?;
+            }
+            Ok(())
         }
         (PublicationState::Pending, Some(reason)) => {
             next.last_failure = Some(reason.clone());
@@ -1960,6 +2650,7 @@ fn service_one(
                 "reissued",
                 next.action_id.clone(),
             )?;
+            ensure_lifecycle_actions(tx, &work, &next, &execution)?;
             Ok(ServiceOutcome::Reissued)
         }
         None => {
@@ -2061,6 +2752,7 @@ mod tests {
             marker: "wl-review-verdict-pub-test".into(),
             body: String::new(),
             inline_comments: Vec::new(),
+            lifecycle: FindingLifecycle::default(),
             action_id: None,
             state: PublicationState::Pending,
             attempts: 0,
@@ -3680,5 +4372,66 @@ mod tests {
         assert_eq!(body.matches("<!-- shadow-review ").count(), 1);
         assert_eq!(inline[0].body.matches("<!-- shadow-review ").count(), 1);
         assert_eq!(rendered_markers(&p, &findings).len(), 1);
+    }
+
+    #[test]
+    fn verified_fixed_replies_and_body_only_marker_have_hermes_shapes() {
+        let key = finding_key_for_source_key("f-1");
+        let (resolved, unresolved) =
+            verified_fixed_reply_bodies(&key, "head-2-full", FixEvidence::CodeChange);
+        for body in [&resolved, &unresolved] {
+            assert!(body.starts_with(SHADOW_REVIEW_HEADER));
+            assert!(body.contains("Verified fixed on `head-2-full`"));
+            assert!(body.contains("the flagged code changed between heads"));
+        }
+        assert!(resolved.contains("Resolving this thread."));
+        assert!(unresolved.contains("Automatic thread resolution could not be confirmed"));
+        let resolved_markers = shadow_marker_payloads(&resolved);
+        assert_eq!(resolved_markers.len(), 1);
+        assert_eq!(resolved_markers[0]["finding_key"], key);
+        assert_eq!(resolved_markers[0]["outdated"], true);
+        assert_eq!(resolved_markers[0]["status"], "verified_fixed");
+        assert_eq!(resolved_markers[0]["head_sha"], "head-2-full");
+        assert_eq!(resolved_markers[0]["evidence"], "code_change");
+        assert!(resolved_markers[0].get("thread_resolved").is_none());
+        let unresolved_markers = shadow_marker_payloads(&unresolved);
+        assert_eq!(unresolved_markers[0]["thread_resolved"], false);
+        assert!(unresolved.contains("<!-- shadow-review "));
+        assert!(!unresolved.contains("-->") || unresolved.matches("-->").count() == 1);
+
+        let region = verified_fixed_reply_bodies(&key, "head-2-full", FixEvidence::RegionChange).0;
+        assert!(region.contains("the code around the flagged line changed between heads"));
+
+        let mut p = recorded(publication(PublicationVerdict::Pass, 0), &[]);
+        p.reconciled_counts.verified_fixed = 1;
+        p.lifecycle.verified_fixed.push(VerifiedFixedTarget {
+            finding_key: key.clone(),
+            prior_publication_id: "pub-prior".into(),
+            prior_head: "head-1".into(),
+            path: Some("src/lib.rs".into()),
+            line: Some(10),
+            inline: false,
+            evidence: FixEvidence::RegionChange,
+            reply_marker: "wl-review-verified-fixed-test".into(),
+            resolved_body: String::new(),
+            unresolved_body: String::new(),
+        });
+        let (body, inline) = artifact_render(&p, &[]);
+        assert!(inline.is_empty());
+        assert!(body.contains(SHADOW_BODY_ONLY_OUTDATED_HEADING));
+        let markers = shadow_marker_payloads(&body);
+        let closure = markers
+            .iter()
+            .find(|marker| {
+                marker.get("status").and_then(|v| v.as_str()) == Some("verified_fixed_body_only")
+            })
+            .expect("body-only closure marker");
+        assert_eq!(closure["finding_key"], key);
+        assert_eq!(closure["outdated"], true);
+        assert_eq!(closure["head_sha"], "head-1");
+        assert_eq!(closure["evidence"], "region_change");
+        let section = body.find(SHADOW_BODY_ONLY_OUTDATED_HEADING).unwrap();
+        let snapshot = body.find("\n\nsnapshot `").unwrap();
+        assert!(section < snapshot);
     }
 }

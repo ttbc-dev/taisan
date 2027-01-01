@@ -152,6 +152,7 @@ pub(crate) fn intent_changes(intent: &HostActionIntent) -> Vec<ChangeRequestRef>
         | HostAction::PublishReviewFeedback { change: c, .. }
         | HostAction::ReplyToThread { change: c, .. }
         | HostAction::ResolveThread { change: c, .. }
+        | HostAction::OutdateReviewFinding { change: c, .. }
         | HostAction::MarkReady { change: c, .. } => push(c),
         HostAction::PushRef { .. } | HostAction::OpenChangeRequest { .. } => {}
     }
