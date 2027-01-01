@@ -19,6 +19,7 @@ pub mod projection;
 pub mod provenance;
 pub mod publication;
 pub mod review;
+pub(crate) mod shadow_review_head;
 pub(crate) mod shadow_status;
 pub mod signal;
 pub mod stage;

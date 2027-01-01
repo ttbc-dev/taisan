@@ -41,9 +41,11 @@ identity aligned to hermes for #927 on 2026-12-31)
   `ActorRole::Review` — the Work binding's configured review App
   identity (for example `coding-worker-shadow-review[bot]`), never the
   publication role's issue-comment actor. The review POST may carry an
-  inline `comments` array of anchored finding comments (#904).
-  `PostComment` remains the delivery vehicle for review head-signal
-  comments (`docs/review-signals.md`), not for verdict publication.
+  inline `comments` array of anchored finding comments (#904). Verdict
+  publication never uses `PostComment` or `UpsertComment`; the review
+  head-signal surfaces in `docs/review-signals.md` use `UpsertComment`
+  for the `status:*` and `head:*` comments and `PostComment` only for
+  append-only lifecycle and resolution artifacts.
 - **Receipt** — the `HostActionResult` the adapter records for a
   vehicle, folded into the ledger by `reconcile_intent`'s
   `note_publication_receipt` hook.

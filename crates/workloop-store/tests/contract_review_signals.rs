@@ -498,6 +498,38 @@ fn deliver(
     );
 }
 
+/// The adapter's applied receipt for a review-role head-signal upsert.
+fn deliver_head(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    action_id: &str,
+    change: &ChangeRequestRef,
+    marker: &str,
+    body: &str,
+) {
+    let body_digest = sha256_hex(
+        "comment-v1",
+        &canonical_json(&serde_json::json!({ "body": body })),
+    );
+    emit(
+        store,
+        work_id,
+        ObservationFact::HostActionResult {
+            action_id: action_id.into(),
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::CommentPosted {
+                change: change.clone(),
+                comment_id: "c-1".into(),
+                actor: reviewer(),
+                marker: marker.into(),
+                body_digest,
+                target: None,
+            }],
+        },
+    );
+}
+
 /// The adapter's applied receipt for a publication vehicle — the
 /// `ReviewPublished` effect echoes the intent's change and bound head.
 fn deliver_review(
@@ -534,6 +566,16 @@ fn deliver_review(
 /// The adapter's failed receipt for an obligation's vehicle.
 fn fail_delivery(store: &SqliteStore, work_id: &WorkId, action_id: &str, reason: &str) {
     let actor = intent(store, action_id).actor;
+    fail_delivery_as(store, work_id, action_id, actor, reason);
+}
+
+fn fail_delivery_as(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    action_id: &str,
+    actor: HostActorRef,
+    reason: &str,
+) {
     emit(
         store,
         work_id,
@@ -546,6 +588,18 @@ fn fail_delivery(store: &SqliteStore, work_id: &WorkId, action_id: &str, reason:
             effects: vec![],
         },
     );
+}
+
+/// Fail a signal row's vehicle under the actor the recorded intent binds.
+fn fail_signal_delivery(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    row: &workloop_core::signal::ReviewSignal,
+    reason: &str,
+) {
+    let action_id = row.action_id.as_deref().unwrap();
+    let actor = intent(store, action_id).actor;
+    fail_delivery_as(store, work_id, action_id, actor, reason);
 }
 
 fn signals(store: &SqliteStore, work_id: &WorkId) -> Vec<workloop_core::signal::ReviewSignal> {
@@ -577,6 +631,84 @@ fn settled_status_for<'a>(
         .rev()
         .find(|s| s.head == *head && s.artifact.starts_with("status:settled:"))
         .unwrap_or_else(|| panic!("a settled status obligation exists: {rows:?}"))
+}
+
+/// The settled head artifact for a verdict (#928).
+fn settled_head_for<'a>(
+    rows: &'a [workloop_core::signal::ReviewSignal],
+    head: &CommitRevision,
+) -> &'a workloop_core::signal::ReviewSignal {
+    rows.iter()
+        .rev()
+        .find(|s| s.head == *head && s.artifact.starts_with("head:settled:"))
+        .unwrap_or_else(|| panic!("a settled head obligation exists: {rows:?}"))
+}
+
+/// Assert the hermes shadow-review-head body shape (#928): advisory
+/// header, visible line for the state, and one hidden marker carrying
+/// sha/state/(findings|reason)/at.
+fn assert_head_signal_body(
+    row: &workloop_core::signal::ReviewSignal,
+    state: &str,
+    findings: Option<u32>,
+    reason_substr: Option<&str>,
+) {
+    assert_eq!(row.marker, "shadow-review-head", "{row:?}");
+    assert!(
+        row.body.starts_with(
+            "🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate)."
+        ),
+        "{}",
+        row.body
+    );
+    let short: String = row.head.object.chars().take(12).collect();
+    let line = row
+        .body
+        .lines()
+        .find(|line| line.starts_with(&format!("`{short}`")))
+        .unwrap_or_else(|| panic!("visible head line: {}", row.body));
+    match state {
+        "in_progress" => assert!(
+            line.contains("**in progress**: a shadow review is running on this head."),
+            "{line}"
+        ),
+        "reviewed" => assert!(
+            line.contains(&format!(
+                "**reviewed**, {} finding(s) discovered reported.",
+                findings.unwrap_or(0)
+            )),
+            "{line}"
+        ),
+        "error" => assert!(line.contains("**error**:"), "{line}"),
+        other => panic!("unexpected state {other}"),
+    }
+    if let Some(reason) = reason_substr {
+        assert!(line.contains(reason), "{line}");
+    }
+    let marker_line = row.body.lines().next_back().expect("marker line");
+    let payload = marker_line
+        .strip_prefix("<!-- shadow-review-head ")
+        .and_then(|rest| rest.strip_suffix(" -->"))
+        .unwrap_or_else(|| panic!("head marker shape: {marker_line}"));
+    let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(parsed["sha"], row.head.object.as_str());
+    assert_eq!(parsed["state"], state);
+    match findings {
+        Some(count) if state == "reviewed" => assert_eq!(parsed["findings"], count),
+        _ if state == "reviewed" => assert_eq!(parsed["findings"], 0),
+        _ => assert!(parsed.get("findings").is_none(), "{parsed}"),
+    }
+    if let Some(reason) = reason_substr {
+        assert!(
+            parsed["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains(reason)),
+            "{parsed}"
+        );
+    } else if state == "error" {
+        assert!(parsed["reason"].as_str().is_some(), "{parsed}");
+    }
+    assert!(parsed["at"].as_str().is_some(), "{parsed}");
 }
 
 fn decisions(store: &SqliteStore, signal_id: &str) -> Vec<String> {
@@ -723,7 +855,7 @@ fn an_armed_review_commits_the_armed_and_status_obligations() {
     let arm = arm(&store, &work, "head-1");
 
     let rows = signals(&store, &work);
-    assert_eq!(rows.len(), 2, "armed + status:armed: {rows:?}");
+    assert_eq!(rows.len(), 3, "armed + status:armed + head:armed: {rows:?}");
     let armed = signal_for(&rows, "armed");
     assert_eq!(armed.head, rev("head-1"));
     assert_eq!(armed.state, SignalStatus::Pending);
@@ -763,6 +895,29 @@ fn an_armed_review_commits_the_armed_and_status_obligations() {
     assert_eq!(*marker, status.marker);
     assert_eq!(marker, "shadow-status");
     assert_eq!(*expected_head, rev("head-1"));
+
+    let head_row = signal_for(&rows, "head:armed");
+    assert_eq!(head_row.artifact, format!("head:armed:{}", arm.arm_id));
+    assert_eq!(head_row.state, SignalStatus::Pending);
+    assert_eq!(head_row.marker, "shadow-review-head");
+    assert_head_signal_body(head_row, "in_progress", Some(0), None);
+    let head_intent = intent(&store, head_row.action_id.as_deref().unwrap());
+    let HostAction::UpsertComment {
+        marker: head_marker,
+        expected_head: head_expected,
+        ..
+    } = &head_intent.action
+    else {
+        panic!("the head vehicle is an UpsertComment: {head_intent:?}")
+    };
+    assert_eq!(head_marker, "shadow-review-head");
+    assert_eq!(*head_expected, rev("head-1"));
+    assert_eq!(
+        head_intent.role,
+        ActorRole::Review,
+        "posts as the review bot identity"
+    );
+    assert_eq!(head_intent.actor, reviewer());
 }
 
 #[test]
@@ -924,7 +1079,11 @@ fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
     seal_review(&store, &work, "head-1", &[]);
 
     let rows = signals(&store, &work);
-    assert_eq!(rows.len(), 2, "settled + status:settled: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        3,
+        "settled + status:settled + head:settled: {rows:?}"
+    );
     let settled = signal_for(&rows, "settled");
     assert_eq!(settled.head, rev("head-1"));
     assert_eq!(settled.state, SignalStatus::Pending);
@@ -953,6 +1112,9 @@ fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
         panic!("the status vehicle is an UpsertComment: {status_intent:?}");
     };
     assert_eq!(marker, "shadow-status");
+    let head_row = settled_head_for(&rows, &rev("head-1"));
+    assert_eq!(head_row.marker, "shadow-review-head");
+    assert_head_signal_body(head_row, "reviewed", Some(0), None);
 }
 
 #[test]
@@ -1043,13 +1205,24 @@ fn a_status_vehicle_without_a_review_actor_is_not_minted_or_reissued() {
         decisions(&store, &status.signal_id),
         vec!["committed", "vehicle_unavailable"]
     );
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
     assert!(
-        !store
-            .transact(|tx| tx.action_intents())
-            .unwrap()
-            .iter()
-            .any(|i| matches!(i.action, HostAction::UpsertComment { .. })),
-        "no UpsertComment intent is recorded without a review actor"
+        !intents.iter().any(|i| matches!(
+            &i.action,
+            HostAction::UpsertComment { marker, .. } if marker == "shadow-status"
+        )),
+        "no shadow-status UpsertComment intent is recorded without a review actor"
+    );
+    assert!(
+        intents.iter().any(|i| {
+            i.role == ActorRole::Publication
+                && matches!(
+                    &i.action,
+                    HostAction::UpsertComment { marker, .. }
+                        if marker == "shadow-review-head"
+                )
+        }),
+        "the legacy Publication fallback still delivers the head signal"
     );
 
     let report = service(&store, Some(&work));
@@ -1418,7 +1591,7 @@ fn a_recommitted_transition_mints_nothing() {
     seal_review(&store, &work, "head-1", &[]);
 
     let rows = signals(&store, &work);
-    assert_eq!(rows.len(), 2, "(change, head, artifact) dedups");
+    assert_eq!(rows.len(), 3, "(change, head, artifact) dedups");
     for row in &rows {
         assert_eq!(row.attempts, 1, "the recommit mints no new vehicle");
     }
@@ -1508,7 +1681,7 @@ fn a_newer_head_artifact_supersedes_the_stale_pending_obligations() {
     seal_review(&store, &work, "head-2", &[]);
 
     let rows = signals(&store, &work);
-    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert_eq!(rows.len(), 7, "{rows:?}");
     for row in rows.iter().filter(|r| r.head == rev("head-1")) {
         assert_eq!(row.state, SignalStatus::Superseded, "{row:?}");
     }
@@ -1524,10 +1697,10 @@ fn a_newer_head_artifact_supersedes_the_stale_pending_obligations() {
             assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
         }
     }
-    for row in rows
-        .iter()
-        .filter(|r| r.head == rev("head-2") && r.artifact == "settled")
-    {
+    for row in rows.iter().filter(|r| {
+        r.head == rev("head-2")
+            && (r.artifact == "settled" || r.artifact.starts_with("head:settled:"))
+    }) {
         assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
     }
     let stale_intent = intent(&store, &vehicle);
@@ -1607,8 +1780,8 @@ fn a_re_reported_running_dedupes_on_the_same_obligation() {
     let rows = signals(&store, &work);
     assert_eq!(
         rows.len(),
-        4,
-        "armed + status:armed + running + status:running: {rows:?}"
+        6,
+        "armed + status:armed + head:armed + running + status:running + head:running: {rows:?}"
     );
     let running = signal_for(&rows, "running");
     assert_eq!(running.attempts, 1, "the re-report mints no new vehicle");
@@ -1843,6 +2016,15 @@ fn a_retryable_pending_signal_holds_the_terminal_settle() {
         &status_row.marker,
         &status_row.body,
     );
+    let head_row = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver_head(
+        &store,
+        &work,
+        head_row.action_id.as_deref().unwrap(),
+        &head_row.change,
+        &head_row.marker,
+        &head_row.body,
+    );
     let settled = signal_for(&signals(&store, &work), "settled").clone();
     fail_delivery(&store, &work, settled.action_id.as_deref().unwrap(), "boom");
 
@@ -1927,6 +2109,119 @@ fn a_retryable_pending_signal_holds_the_terminal_settle() {
     assert!(
         matches!(decision, CommandDecision::Accepted { .. }),
         "a delivered signal obligation releases the settle: {decision:?}"
+    );
+    let execution_state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_eq!(execution_state, ExecutionState::Failed);
+}
+
+#[test]
+fn unbound_role_pending_signal_does_not_hold_the_terminal_settle() {
+    let store = store();
+    let mut cfg = config();
+    cfg.budget.max_invocations = 1;
+    // Review actor bound, Publication actor absent: the head and status
+    // signals have a deliverable Review role, the publication-role
+    // lifecycle artifacts do not.
+    cfg.host.actors = vec![RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    }];
+    let (work, execution) = submit_with(&store, &cfg, "sig-unbound-role");
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    // Deliver the publication review and the review-authored head signal;
+    // the publication-role lifecycle/status rows stay pending and
+    // vehicle-less because no Publication actor is bound.
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .remove(0);
+    deliver_review(
+        &store,
+        &work,
+        publication.action_id.as_deref().unwrap(),
+        &publication.change,
+        &publication.head,
+        &publication.body,
+    );
+    let head = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver_head(
+        &store,
+        &work,
+        head.action_id.as_deref().expect("head vehicle"),
+        &head.change,
+        &head.marker,
+        &head.body,
+    );
+    let status = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver(
+        &store,
+        &work,
+        status
+            .action_id
+            .as_deref()
+            .expect("review actor binds the status vehicle after #926"),
+        &status.change,
+        &status.marker,
+        &status.body,
+    );
+    let rows = signals(&store, &work);
+    assert_eq!(signal_for(&rows, "settled").state, SignalStatus::Pending);
+    assert!(signal_for(&rows, "settled").action_id.is_none());
+    assert_eq!(
+        settled_status_for(&rows, &rev("head-1")).state,
+        SignalStatus::Delivered
+    );
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    set_execution_state(&store, &execution, from, ExecutionState::Paused);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution.clone(),
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-unbound-role-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "unbound-role pending rows never block the terminal settle: {decision:?}"
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == execution && d.reason == "outbox_reconciliation"),
+        "no outbox reconciliation deferral for undeliverable rows"
     );
     let execution_state = store
         .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
@@ -2075,7 +2370,7 @@ fn an_artifact_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() 
     seal_review(&store, &work, "head-2", &[]);
 
     let rows = signals(&store, &work);
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 6);
     for row in &rows {
         assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
         assert!(
@@ -2088,12 +2383,7 @@ fn an_artifact_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() 
     // like; once the pull read lands the head-2 `ChangeHead` the
     // evidence proves head-1 moved-past and the pass closes the rows.
     for row in rows.iter().filter(|r| r.head == rev("head-1")) {
-        fail_delivery(
-            &store,
-            &work,
-            row.action_id.as_deref().unwrap(),
-            "head moved",
-        );
+        fail_signal_delivery(&store, &work, row, "head moved");
     }
     observe_head(&store, &work, "head-2");
     // A status artifact already tracks head-2 (the ahead settled
@@ -2112,9 +2402,10 @@ fn an_artifact_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() 
     {
         assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
     }
-    // The service pass still retires the pending head-1 rows.
+    // The service pass still retires the pending head-1 rows
+    // (settled + status + head).
     let report = service(&store, Some(&work));
-    assert_eq!(report.superseded, 2, "{report:?}");
+    assert_eq!(report.superseded, 3, "{report:?}");
 
     let rows = signals(&store, &work);
     for row in rows.iter().filter(|r| r.head == rev("head-1")) {
@@ -4085,5 +4376,727 @@ fn pending_successor_covering_moved_head_keeps_judgment_status_in_progress() {
             .contains("**⏳ Review in progress on this head**"),
         "pending successor coverage keeps the judgment status InProgress: {}",
         judgment_status.body
+    );
+}
+
+// --- hermes shadow-review-head signal (#928) -----------------------------
+
+#[test]
+fn shadow_review_head_findings_verdict_carries_the_recorded_count() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-head-findings");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &["f1", "f2"]);
+
+    let rows = signals(&store, &work);
+    let head = settled_head_for(&rows, &rev("head-1"));
+    assert_head_signal_body(head, "reviewed", Some(2), None);
+    assert!(
+        head.body
+            .contains("**reviewed**, 2 finding(s) discovered reported."),
+        "{}",
+        head.body
+    );
+    let marker_line = head.body.lines().next_back().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(
+        marker_line
+            .strip_prefix("<!-- shadow-review-head ")
+            .and_then(|rest| rest.strip_suffix(" -->"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed["sha"], rev("head-1").object.as_str());
+    assert_eq!(parsed["findings"], 2);
+    assert_eq!(parsed["state"], "reviewed");
+    assert_eq!(parsed["at"], "2023-11-14T22:13:20Z");
+}
+
+#[test]
+fn shadow_review_head_vehicle_mints_under_the_review_actor() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-head-identity");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+
+    let rows = signals(&store, &work);
+    let head = signal_for(&rows, &format!("head:armed:{}", arm.arm_id));
+    let head_intent = intent(&store, head.action_id.as_deref().unwrap());
+    assert_eq!(head_intent.role, ActorRole::Review);
+    assert_eq!(head_intent.actor, reviewer());
+    assert!(matches!(
+        head_intent.action,
+        HostAction::UpsertComment { .. }
+    ));
+
+    // Legacy binding with no Review actor falls back to the Publication
+    // actor so the obligation still delivers instead of stranding.
+    let mut legacy = config();
+    legacy.host.actors = vec![RoleBinding {
+        role: ActorRole::Publication,
+        actor: publisher(),
+        credential_ref: CredentialRef::trusted("cred-publication"),
+    }];
+    let legacy_store = SqliteStore::in_memory(1).unwrap();
+    let (legacy_work, _) = submit_with(&legacy_store, &legacy, "sig-head-legacy");
+    grant_comment_write(&legacy_store);
+    seal_review(&legacy_store, &legacy_work, "head-1", &[]);
+    let legacy_rows = signals(&legacy_store, &legacy_work);
+    let legacy_head = settled_head_for(&legacy_rows, &rev("head-1"));
+    let legacy_intent = intent(&legacy_store, legacy_head.action_id.as_deref().unwrap());
+    assert_eq!(legacy_intent.role, ActorRole::Publication);
+    assert_eq!(legacy_intent.actor, publisher());
+}
+
+#[test]
+fn duplicate_same_head_verdict_resettles_shadow_review_head() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-head-resettle");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &["f1"]);
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("first publication");
+
+    let request =
+        start_same_head_review_attempt(&store, &work, &execution, "arm-head-resettle", "2");
+    let running = signal_for(&signals(&store, &work), &format!("head:running:{request}")).clone();
+    assert_eq!(running.state, SignalStatus::Pending);
+    assert_head_signal_body(&running, "in_progress", None, None);
+
+    // The same verdict re-seals through seal_round's idempotent early
+    // return; the resettle path commits a fresh head:settled episode so
+    // the comment leaves in_progress and reports the verdict again.
+    seal_review(&store, &work, "head-1", &["f1"]);
+    let rows = signals(&store, &work);
+    let resettled = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.artifact
+                .starts_with(&format!("head:settled:{}:", publication.publication_id))
+        })
+        .expect("duplicate verdict re-settles the head comment");
+    assert_eq!(
+        resettled.artifact,
+        format!("head:settled:{}:2", publication.publication_id)
+    );
+    assert_eq!(resettled.state, SignalStatus::Pending);
+    assert_head_signal_body(resettled, "reviewed", Some(1), None);
+    assert_eq!(
+        signal_for(&rows, &format!("head:running:{request}")).state,
+        SignalStatus::Superseded
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.head == rev("head-1"))
+            .filter(|row| row.artifact.starts_with("head:"))
+            .filter(|row| row.state == SignalStatus::Pending)
+            .count(),
+        1,
+        "only the settled head episode remains pending: {rows:?}"
+    );
+}
+
+#[test]
+fn moved_past_head_review_head_artifact_is_superseded_without_vehicle() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-head-moved");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    observe_head(&store, &work, "head-2");
+
+    // A verdict against the moved-past head commits its signal rows
+    // superseded directly — no doomed head vehicle is minted.
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let head = settled_head_for(&rows, &rev("head-1"));
+    assert_eq!(head.state, SignalStatus::Superseded);
+    assert!(head.action_id.is_none());
+    let head_decisions = decisions(&store, &head.signal_id);
+    assert!(
+        head_decisions.contains(&"superseded".to_string()),
+        "{head_decisions:?}"
+    );
+    assert!(
+        !head_decisions.contains(&"vehicle_minted".to_string()),
+        "{head_decisions:?}"
+    );
+}
+
+#[test]
+fn resettle_head_signal_when_status_already_left_in_progress() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-head-resettle-independent");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("pass publication");
+
+    let request = start_same_head_review_attempt(&store, &work, &execution, "arm-head-stuck", "2");
+    let rows = signals(&store, &work);
+    let head_running = signal_for(&rows, &format!("head:running:{request}")).clone();
+    let status_running = signal_for(&rows, &format!("status:running:{request}")).clone();
+    deliver_head(
+        &store,
+        &work,
+        head_running.action_id.as_deref().unwrap(),
+        &head_running.change,
+        &head_running.marker,
+        &head_running.body,
+    );
+    deliver(
+        &store,
+        &work,
+        status_running.action_id.as_deref().unwrap(),
+        &status_running.change,
+        &status_running.marker,
+        &status_running.body,
+    );
+
+    // A head move/revert refreshes only the shadow-status class, so the
+    // status comment leaves InProgress while the delivered head signal
+    // still renders in-progress.
+    observe_head(&store, &work, "head-2");
+    observe_head(&store, &work, "head-1");
+    let rows = signals(&store, &work);
+    let latest_status = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.head == rev("head-1")
+                && row.artifact.starts_with("status:")
+                && row.state != SignalStatus::Superseded
+        })
+        .expect("latest status row");
+    assert!(
+        !latest_status
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "{}",
+        latest_status.body
+    );
+
+    // The identical verdict re-seal takes seal_round's early return; the
+    // head class must still re-settle independently.
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let resettled = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.artifact
+                .starts_with(&format!("head:settled:{}:", publication.publication_id))
+        })
+        .expect("head signal re-settles even when status already left in-progress");
+    assert_eq!(resettled.state, SignalStatus::Pending);
+    assert_head_signal_body(resettled, "reviewed", Some(0), None);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row
+                .artifact
+                .starts_with(&format!("status:settled:{}:", publication.publication_id)))
+            .count(),
+        0,
+        "status class was not in-progress, so no status episode is minted: {rows:?}"
+    );
+}
+
+#[test]
+fn duplicate_verdict_resettles_head_comment_left_in_progress_by_another_head() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-head-resettle-cross-head");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("head-1 publication");
+    let settled = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver_head(
+        &store,
+        &work,
+        settled.action_id.as_deref().unwrap(),
+        &settled.change,
+        &settled.marker,
+        &settled.body,
+    );
+
+    // A different head's review attempt delivers its in-progress head
+    // signal to the one shared shadow-review-head comment.
+    observe_head(&store, &work, "head-2");
+    let arm_two = arm(&store, &work, "head-2");
+    let rows = signals(&store, &work);
+    let head_armed = signal_for(&rows, &format!("head:armed:{}", arm_two.arm_id)).clone();
+    assert_head_signal_body(&head_armed, "in_progress", None, None);
+    deliver_head(
+        &store,
+        &work,
+        head_armed.action_id.as_deref().unwrap(),
+        &head_armed.change,
+        &head_armed.marker,
+        &head_armed.body,
+    );
+
+    // Reverting to head-1 refreshes the status class only; the shared head
+    // comment still renders head-2 in-progress from its delivered row.
+    observe_head(&store, &work, "head-1");
+    let rows = signals(&store, &work);
+    let latest_head = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact.starts_with("head:") && row.state != SignalStatus::Superseded)
+        .expect("latest head-class row");
+    assert_eq!(latest_head.head, rev("head-2"));
+    assert_head_signal_body(latest_head, "in_progress", None, None);
+
+    // The duplicate head-1 verdict re-seal must resettle the shared head
+    // comment even though head-1's own head rows are not in-progress.
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let resettled = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.artifact
+                .starts_with(&format!("head:settled:{}:", publication.publication_id))
+        })
+        .expect("cross-head in-progress head comment re-settles for head-1");
+    assert_eq!(
+        resettled.artifact,
+        format!("head:settled:{}:2", publication.publication_id)
+    );
+    assert_eq!(resettled.head, rev("head-1"));
+    assert_eq!(resettled.state, SignalStatus::Pending);
+    assert_head_signal_body(resettled, "reviewed", Some(0), None);
+}
+
+#[test]
+fn advisory_head_intents_are_not_settlement_blocking_actions() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-head-advisory-blocking");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+
+    let rows = signals(&store, &work);
+    let head = signal_for(&rows, &format!("head:armed:{}", arm.arm_id));
+    let head_action = head.action_id.clone().expect("head vehicle minted");
+    let lifecycle_action = signal_for(&rows, "armed")
+        .action_id
+        .clone()
+        .expect("required lifecycle vehicle minted");
+
+    // While the head intent is Pending under a live writable Execution,
+    // it must not enter the settlement-blocking action set; the
+    // publication-role lifecycle action still does.
+    let blocking = store
+        .transact(|tx| workloop_core::projection::settlement_blocking_actions(tx, &work))
+        .unwrap();
+    assert!(
+        !blocking.contains(&head_action),
+        "pending advisory head intent must not block settlement: {blocking:?}"
+    );
+    assert!(
+        blocking.contains(&lifecycle_action),
+        "required publication-role intent still blocks settlement: {blocking:?}"
+    );
+
+    // An unknown advisory head write may have landed at the host and
+    // stays reconcilable, but it never defers the terminal settle.
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: head_action.clone(),
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Unknown {
+                reason: "transport lost".into(),
+            },
+            effects: vec![],
+        },
+    );
+    let blocking = store
+        .transact(|tx| workloop_core::projection::settlement_blocking_actions(tx, &work))
+        .unwrap();
+    assert!(
+        !blocking.contains(&head_action),
+        "unknown advisory head intent must not block settlement: {blocking:?}"
+    );
+    assert!(
+        blocking.contains(&lifecycle_action),
+        "required publication-role intent still blocks settlement: {blocking:?}"
+    );
+}
+
+#[test]
+fn legacy_publication_head_intent_is_not_settlement_blocking() {
+    let store = store();
+    let mut legacy = config();
+    legacy.host.actors = vec![RoleBinding {
+        role: ActorRole::Publication,
+        actor: publisher(),
+        credential_ref: CredentialRef::trusted("cred-publication"),
+    }];
+    let (work, _execution) = submit_with(&store, &legacy, "sig-head-legacy-blocking");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+
+    let rows = signals(&store, &work);
+    let head = signal_for(&rows, &format!("head:armed:{}", arm.arm_id));
+    let head_intent = intent(&store, head.action_id.as_deref().unwrap());
+    assert_eq!(
+        head_intent.role,
+        ActorRole::Publication,
+        "legacy binding mints the head signal under Publication fallback"
+    );
+    let head_action = head.action_id.clone().expect("head vehicle minted");
+    let lifecycle_action = signal_for(&rows, "armed")
+        .action_id
+        .clone()
+        .expect("required lifecycle vehicle minted");
+
+    let blocking = store
+        .transact(|tx| workloop_core::projection::settlement_blocking_actions(tx, &work))
+        .unwrap();
+    assert!(
+        !blocking.contains(&head_action),
+        "legacy pending head intent must not block settlement: {blocking:?}"
+    );
+    assert!(blocking.contains(&lifecycle_action), "{blocking:?}");
+
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: head_action.clone(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Unknown {
+                reason: "transport lost".into(),
+            },
+            effects: vec![],
+        },
+    );
+    let blocking = store
+        .transact(|tx| workloop_core::projection::settlement_blocking_actions(tx, &work))
+        .unwrap();
+    assert!(
+        !blocking.contains(&head_action),
+        "legacy unknown head intent must not block settlement: {blocking:?}"
+    );
+    assert!(blocking.contains(&lifecycle_action), "{blocking:?}");
+}
+
+#[test]
+fn legacy_failed_head_signal_records_advisory_warning_without_pause() {
+    let store = store();
+    let mut legacy = config();
+    legacy.host.actors = vec![RoleBinding {
+        role: ActorRole::Publication,
+        actor: publisher(),
+        credential_ref: CredentialRef::trusted("cred-publication"),
+    }];
+    let (work, execution) = submit_with(&store, &legacy, "sig-head-legacy-warning");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+    let rows = signals(&store, &work);
+    let head = signal_for(&rows, &format!("head:armed:{}", arm.arm_id));
+    let head_action = head.action_id.clone().expect("head vehicle minted");
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    if from != ExecutionState::Waiting {
+        set_execution_state(&store, &execution, from, ExecutionState::Waiting);
+    }
+    fail_delivery_as(
+        &store,
+        &work,
+        &head_action,
+        publisher(),
+        "the stage effect was denied or the actor was ineligible",
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "review_side_effect_warning"),
+        "legacy head failure takes the advisory warning path: {decisions:?}"
+    );
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification.contains("denied")),
+        "legacy head failure never pauses with an authorization verdict: {decisions:?}"
+    );
+    let state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_ne!(
+        state,
+        ExecutionState::Paused,
+        "advisory failure never pauses the lane"
+    );
+}
+
+#[test]
+fn legacy_failed_head_signal_stale_refusal_does_not_pause() {
+    let store = store();
+    let mut legacy = config();
+    legacy.host.actors = vec![RoleBinding {
+        role: ActorRole::Publication,
+        actor: publisher(),
+        credential_ref: CredentialRef::trusted("cred-publication"),
+    }];
+    let (work, execution) = submit_with(&store, &legacy, "sig-head-legacy-stale");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+    let rows = signals(&store, &work);
+    let head = signal_for(&rows, &format!("head:armed:{}", arm.arm_id));
+    let head_action = head.action_id.clone().expect("head vehicle minted");
+    assert_eq!(
+        intent(&store, &head_action).role,
+        ActorRole::Publication,
+        "legacy binding mints the head signal under Publication fallback"
+    );
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    if from != ExecutionState::Waiting {
+        set_execution_state(&store, &execution, from, ExecutionState::Waiting);
+    }
+    fail_delivery_as(
+        &store,
+        &work,
+        &head_action,
+        publisher(),
+        "expected head moved",
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "review_side_effect_warning"),
+        "legacy head refusal takes the advisory warning path: {decisions:?}"
+    );
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification.contains("refused")),
+        "legacy head refusal never pauses as a required lane effect: {decisions:?}"
+    );
+    let state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_ne!(
+        state,
+        ExecutionState::Paused,
+        "advisory head refusal never pauses the lane"
+    );
+}
+
+#[test]
+fn failed_advisory_head_signal_does_not_hold_the_terminal_settle() {
+    let store = store();
+    let mut cfg = config();
+    cfg.budget.max_invocations = 1;
+    let (work, execution) = submit_with(&store, &cfg, "sig-head-advisory-settle");
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    // Deliver every non-advisory obligation (publication + status +
+    // append-only lifecycle), leaving only the failed review-authored
+    // head signal pending.
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .remove(0);
+    deliver_review(
+        &store,
+        &work,
+        publication.action_id.as_deref().unwrap(),
+        &publication.change,
+        &publication.head,
+        &publication.body,
+    );
+    let status_row = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver(
+        &store,
+        &work,
+        status_row.action_id.as_deref().unwrap(),
+        &status_row.change,
+        &status_row.marker,
+        &status_row.body,
+    );
+    let settled = signal_for(&signals(&store, &work), "settled").clone();
+    deliver(
+        &store,
+        &work,
+        settled.action_id.as_deref().unwrap(),
+        &settled.change,
+        &settled.marker,
+        &settled.body,
+    );
+    let head = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    fail_signal_delivery(&store, &work, &head, "rate limited");
+    let failed_head = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    assert_eq!(failed_head.state, SignalStatus::Pending);
+    assert!(failed_head.action_id.is_none());
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    set_execution_state(&store, &execution, from, ExecutionState::Paused);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution.clone(),
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &cfg,
+        &command(
+            "sig-head-advisory-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                execution_id: execution.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "a failed advisory head signal never defers the terminal settle: {decision:?}"
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == execution && d.reason == "outbox_reconciliation")
+    );
+    let execution_state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_eq!(execution_state, ExecutionState::Failed);
+    assert_eq!(
+        settled_head_for(&signals(&store, &work), &rev("head-1")).state,
+        SignalStatus::Pending,
+        "the advisory head row stays pending and queryable"
+    );
+}
+
+#[test]
+fn failed_shadow_review_head_vehicle_reissues_with_stored_body() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-head-retry");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let original = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    let original_vehicle = original.action_id.clone().expect("initial head vehicle");
+    fail_signal_delivery(&store, &work, &original, "rate limited");
+
+    let failed = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    assert_eq!(failed.state, SignalStatus::Pending);
+    assert_eq!(failed.body, original.body);
+    assert!(failed.action_id.is_none());
+
+    let report = service(&store, Some(&work));
+    assert_eq!(report.reissued, 1, "{report:?}");
+    let reissued = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    assert_eq!(reissued.body, original.body, "retry reuses stored bytes");
+    assert_eq!(reissued.attempts, 2);
+    let new_vehicle = reissued.action_id.clone().expect("reissued head vehicle");
+    assert_ne!(new_vehicle, original_vehicle);
+    let reissued_intent = intent(&store, &new_vehicle);
+    assert_eq!(reissued_intent.role, ActorRole::Review);
+    assert_eq!(reissued_intent.actor, reviewer());
+}
+
+#[test]
+fn status_and_head_upsert_classes_supersede_only_within_class() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-head-classes");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+    let request_id = arm.armed_request_id.clone().unwrap();
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-classes",
+        &request_id,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-classes".into()),
+            process_identity: "pid:7".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+
+    let rows = signals(&store, &work);
+    // The armed status/head rows supersede within their own class; the
+    // append-only armed lifecycle row stays pending.
+    assert_eq!(signal_for(&rows, "armed").state, SignalStatus::Pending);
+    assert_eq!(signal_for(&rows, "running").state, SignalStatus::Pending);
+    assert_eq!(
+        signal_for(&rows, "status:armed").state,
+        SignalStatus::Superseded
+    );
+    assert_eq!(
+        signal_for(&rows, "head:armed").state,
+        SignalStatus::Superseded
+    );
+    assert_eq!(
+        signal_for(&rows, "status:running").state,
+        SignalStatus::Pending
+    );
+    assert_eq!(
+        signal_for(&rows, "head:running").state,
+        SignalStatus::Pending
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.artifact.starts_with("status:") && row.state == SignalStatus::Pending)
+            .count(),
+        1,
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.artifact.starts_with("head:") && row.state == SignalStatus::Pending)
+            .count(),
+        1,
+        "{rows:?}"
     );
 }

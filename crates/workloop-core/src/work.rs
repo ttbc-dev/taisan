@@ -9259,6 +9259,10 @@ fn assess(
                 .action_intents()?
                 .into_iter()
                 .find(|i| i.action_id == *action_id);
+            // `is_advisory_review_effect` is marker-aware: a
+            // `shadow-review-head` upsert stays advisory even on the
+            // legacy Publication-role fallback (#928), so a failed head
+            // signal warns here instead of pausing the lane.
             let advisory = intent.as_ref().is_some_and(is_advisory_review_effect);
             let verdict_post = intent
                 .as_ref()
@@ -10648,11 +10652,13 @@ fn review_delivery_vehicle_recorded(
 /// degrades to a warning rather than a lane block: a failed resolve
 /// or comment cannot change the recorded verdict, so it never pauses
 /// the lane and never holds settlement. The downgrade binds the
-/// review lanes only (`review`/`discussion` role bindings): the same
-/// action kinds recorded under the publication role are required
-/// writes — `comment_create` covers ordinary comments the accepted
-/// profile requires — and keep the authorization pause and refusal
-/// pause of every other required effect. Verdict posting
+/// review lanes (`review`/`discussion` role bindings), plus any
+/// `shadow-review-head`-marked upsert even on the legacy publication
+/// role fallback (#928). The same action kinds recorded under the
+/// publication role without that marker are required writes —
+/// `comment_create` covers ordinary comments the accepted profile
+/// requires — and keep the authorization pause and refusal pause of
+/// every other required effect. Verdict posting
 /// (`publish_review_feedback`) and the delivery effects keep the
 /// required mandatory-receipt semantics.
 ///
@@ -10668,13 +10674,21 @@ fn review_delivery_vehicle_recorded(
 /// review-delivery obligation keep the publication-gating
 /// `transport_retries_used` account (#911).
 pub(crate) fn is_advisory_review_effect(intent: &HostActionIntent) -> bool {
-    matches!(intent.role, ActorRole::Review | ActorRole::Discussion)
-        && matches!(
-            intent.action,
-            HostAction::PostComment { .. }
-                | HostAction::UpsertComment { .. }
-                | HostAction::ResolveThread { .. }
-        )
+    // The hermes shadow-review-head upsert is an advisory signal comment
+    // even when a legacy binding mints it under the Publication role.
+    let shadow_review_head = matches!(
+        &intent.action,
+        HostAction::UpsertComment { marker, .. }
+            if marker == crate::shadow_review_head::SHADOW_REVIEW_HEAD_MARKER
+    );
+    shadow_review_head
+        || (matches!(intent.role, ActorRole::Review | ActorRole::Discussion)
+            && matches!(
+                intent.action,
+                HostAction::PostComment { .. }
+                    | HostAction::UpsertComment { .. }
+                    | HostAction::ResolveThread { .. }
+            ))
 }
 
 /// Whether the intent is the review lane's verdict posting — the
@@ -21169,6 +21183,12 @@ mod lifecycle_tests {
             thread_id: "t".into(),
             head: head.clone(),
         };
+        let head_signal = || HostAction::UpsertComment {
+            change: change.clone(),
+            expected_head: head.clone(),
+            marker: crate::shadow_review_head::SHADOW_REVIEW_HEAD_MARKER.into(),
+            body: "head".into(),
+        };
         for (role, action, want) in [
             (ActorRole::Review, comment(), true),
             (ActorRole::Review, resolve(), true),
@@ -21176,6 +21196,8 @@ mod lifecycle_tests {
             (ActorRole::Discussion, resolve(), true),
             (ActorRole::Publication, comment(), false),
             (ActorRole::Publication, resolve(), false),
+            (ActorRole::Review, head_signal(), true),
+            (ActorRole::Publication, head_signal(), true),
             (
                 ActorRole::Review,
                 HostAction::PublishReviewFeedback {

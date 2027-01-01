@@ -304,7 +304,7 @@ fn publication_id(
 }
 
 /// The advisory heading shared with the hermes shadow-review format.
-const SHADOW_REVIEW_HEADER: &str =
+pub(crate) const SHADOW_REVIEW_HEADER: &str =
     "🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).";
 
 /// The documented summary-body section for findings that cannot carry
@@ -1276,12 +1276,13 @@ fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execut
         .max_by_key(|e| e.ordinal))
 }
 
-/// Re-settle the shadow-status comment for an already-committed
-/// verdict publication when a later same-head review attempt moved the
-/// comment to a per-attempt in-progress status (`status:armed:*` /
-/// `status:running:*`). Mints no publication row decision or vehicle;
-/// only a fresh settled status episode (`status:settled:<pub>:<n>`)
-/// restores the verdict readout.
+/// Re-settle the shadow-status and shadow-review-head comments for an
+/// already-committed verdict publication when a later same-head review
+/// attempt moved them to a per-attempt in-progress state
+/// (`status:armed:*` / `status:running:*`, `head:armed:*` /
+/// `head:running:*`). Mints no publication row decision or vehicle;
+/// only fresh settled episodes (`status:settled:<pub>:<n>` and
+/// `head:settled:<pub>:<n>`) restore the verdict readout.
 pub(crate) fn resettle_status_if_in_progress(
     tx: &mut dyn TxView,
     work: &Work,
@@ -1308,8 +1309,8 @@ pub(crate) fn resettle_status_if_in_progress(
     if existing.state == PublicationState::Superseded {
         return Ok(());
     }
-    let in_progress = tx
-        .signals_for_change(&target.change.repository, &change_request)?
+    let signals = tx.signals_for_change(&target.change.repository, &change_request)?;
+    let status_in_progress = signals
         .iter()
         .rev()
         .find(|signal| {
@@ -1318,26 +1319,63 @@ pub(crate) fn resettle_status_if_in_progress(
                 && signal.head == target.head
         })
         .is_some_and(crate::signal::status_signal_shows_in_progress);
-    if !in_progress {
+    // The shadow-review-head comment is one upserted comment per change,
+    // shared across heads: inspect the newest non-superseded head-class row
+    // for the whole change rather than only the target head's rows. A
+    // comment left in-progress by another head's delivered signal (for
+    // example after a revert whose ChangeHead refresh only emits
+    // `status:head`) or rendering another head must still be restored to
+    // this verdict. A target head the recorded evidence already moved past
+    // can never deliver a resettle vehicle.
+    let head_needs_resettle = !head_moved_past(tx, &target.change, &target.head)?
+        && signals
+            .iter()
+            .rev()
+            .find(|signal| {
+                signal.artifact.starts_with("head:")
+                    && signal.state != crate::signal::SignalStatus::Superseded
+            })
+            .is_some_and(|signal| {
+                crate::signal::head_signal_shows_in_progress(signal) || signal.head != target.head
+            });
+    if !status_in_progress && !head_needs_resettle {
         return Ok(());
     }
     let settle_run_id =
         crate::signal::signal_run_id(tx, work, &target.change, &target.head, &existing.run_id)?;
-    crate::signal::commit_lifecycle(
-        tx,
-        work,
-        &target.change,
-        &target.head,
-        crate::signal::SignalState::Settled,
-        &settle_run_id,
-        existing
-            .round_id
-            .as_deref()
-            .map(|id| format!("round: {id}")),
-        None,
-        now_unix_seconds,
-        Some(&publication_id),
-    )?;
+    let detail = existing
+        .round_id
+        .as_deref()
+        .map(|id| format!("round: {id}"));
+    // Each upserted comment class resettles independently: one may have
+    // left in-progress (for example a head move/revert refreshes only
+    // `status:head`) while the other already renders a newer state.
+    if status_in_progress {
+        crate::signal::commit_settled_status_episode(
+            tx,
+            work,
+            &target.change,
+            &target.head,
+            &publication_id,
+            &settle_run_id,
+            detail.clone(),
+            None,
+            now_unix_seconds,
+        )?;
+    }
+    if head_needs_resettle {
+        crate::signal::commit_settled_head_episode(
+            tx,
+            work,
+            &target.change,
+            &target.head,
+            &publication_id,
+            &settle_run_id,
+            detail,
+            None,
+            now_unix_seconds,
+        )?;
+    }
     Ok(())
 }
 

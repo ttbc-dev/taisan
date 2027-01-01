@@ -85,6 +85,15 @@ marker string embedded inside another comment's body (such as a
 resolution reason quoting `<!-- shadow-status -->`) is never adopted;
 see [review-signals](review-signals.md) §3.1.
 
+The upserted hermes per-head signal (`HostAction::UpsertComment`, #928)
+uses the transport marker `shadow-review-head`, mints under the Review
+role actor when one is bound (#926 owns the status comment's identity),
+and carries `<!-- shadow-review-head {...} -->` as an advisory marker
+inside the body; the appended trailing `<!-- shadow-review-head -->`
+envelope is the upsert key, so the JSON marker never collides with it
+and the one comment per PR is patched in place. Its body shape and
+state mapping are in [review-signals](review-signals.md) §3.2.
+
 ## Change-request payload derivation (#702)
 
 The stage-2 `open_change_request` mint derives `title` and `body`
