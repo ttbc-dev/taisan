@@ -3802,7 +3802,6 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// artifact body (which carries no inline findings) and could
     /// supersede an inconclusive obligation or mask findings.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn ingest_review_state(
         &mut self,
         store: &impl Store,
