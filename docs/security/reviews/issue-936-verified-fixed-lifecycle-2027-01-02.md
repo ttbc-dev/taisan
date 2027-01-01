@@ -48,6 +48,9 @@ A complete later verdict now reconciles its findings against the change's prior 
 - **FIND-936-013 (shadow review, bug) — the webhook-triggered review-state read passed no poll head, so it recorded no prior→current diff evidence before sealing and a later identical-set poll could not recompute the publication.** Resolved: `ingest_review_state` resolves the current PR head with a fresh pull read when `poll_head` is absent and records bounded `ReviewDiff` evidence before any review facts ingest. Regression test: `review_webhook_diff_evidence_is_recorded_against_the_fresh_pull_head`.
 - **Shadow-review duplicate (security, combined ThreadReply capability) — fixed by FIND-936-009 on the newer head.** Verified by `verified_fixed_action_is_not_minted_without_the_thread_reply_capability`.
 
+- **FIND-936-014 (shadow review, bug) — GitHub REST compare files use `filename`, so the transport skipped every real file and recorded empty diff evidence.** Resolved: `compare_files` now reads `filename` (with `path` fallback for doubles), and the `gh_cli_transport` stub uses the real REST field name. Regression test: `gh_cli_transport::review_threads_and_compare_files_parse_bounded_evidence`.
+- **Shadow-review duplicate (degraded prior inline classification) — fixed by FIND-936-012 on the newer head.** Verified by `a_degraded_body_only_delivery_closes_as_body_only_not_as_a_thread_action`.
+
 ## Residual notes
 
 - Live GitHub execution of the new GraphQL `reviewThreads` listing and `compare` files read was not performed in this environment; `gh_cli_transport` stub tests cover parsing, bounds, truncation, and invalid-revision classification, and adapter/fixture contract tests cover the write/reconcile/degrade semantics.

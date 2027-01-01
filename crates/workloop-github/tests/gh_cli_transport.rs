@@ -2977,9 +2977,9 @@ case "$2" in
   repos/owner/repo/pulls/7|repos/owner/repo/pulls/8|repos/owner/repo/pulls/9)
     printf '%s\n' '{"node_id":"PR_node_1","number":7,"state":"open","merged":false,"title":"t","body":"b","head":{"sha":"h9","ref":"feature/x"},"base":{"ref":"main"}}' ;;
   repos/owner/repo/compare/a...b)
-    printf '%s\n' '{"files":[{"path":"src/lib.rs","patch":"@@ -1,1 +1,1 @@\n-old\n+new"},{"path":"docs/a.md"}]}' ;;
+    printf '%s\n' '{"files":[{"filename":"src/lib.rs","patch":"@@ -1,1 +1,1 @@\n-old\n+new"},{"filename":"docs/a.md"}]}' ;;
   repos/owner/repo/compare/a...huge)
-    printf '%s\n' '{"files":[{"path":"src/lib.rs","patch":"@@ -1 +1 @@\n-x\n+y"}]}' ;;
+    printf '%s\n' '{"files":[{"filename":"src/lib.rs","patch":"@@ -1 +1 @@\n-x\n+y"}]}' ;;
   repos/owner/repo/compare/a...rate)
     echo 'gh: Too Many Requests (HTTP 429)' >&2; exit 1 ;;
   repos/owner/repo/compare/a...timeout)

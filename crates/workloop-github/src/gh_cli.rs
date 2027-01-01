@@ -2465,7 +2465,13 @@ impl GitHubApi for GhCliApi {
         let mut out = Vec::new();
         let mut total = 0usize;
         for file in files {
-            let Some(path) = file.get("path").and_then(|v| v.as_str()) else {
+            // GitHub's REST compare response names each file entry
+            // `filename`; accept `path` too for transport doubles.
+            let Some(path) = file
+                .get("filename")
+                .or_else(|| file.get("path"))
+                .and_then(|v| v.as_str())
+            else {
                 continue;
             };
             let Some(patch) = file.get("patch").and_then(|v| v.as_str()) else {
