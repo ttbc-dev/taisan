@@ -2313,6 +2313,184 @@ impl GitHubApi for GhCliApi {
             .collect()
     }
 
+    fn review_threads(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<Vec<RemoteReviewThread>, ApiError> {
+        let (owner, name) = {
+            let slug = Self::slug(repository)?;
+            let (o, n) = slug.split_once('/').ok_or_else(|| ApiError::Refused {
+                reason: "repository id is not an owner/name slug".into(),
+            })?;
+            (o.to_string(), n.to_string())
+        };
+        let number = self.pull_number(repository, change_id)?;
+        let query = format!(
+            "query($owner: String!, $name: String!) {{ \
+            repository(owner: $owner, name: $name) {{ \
+              pullRequest(number: {number}) {{ id reviewThreads(first: 100) {{ \
+                pageInfo {{ hasNextPage }} \
+                nodes {{ id isResolved resolvedBy {{ login }} \
+                  comments(first: 100) {{ pageInfo {{ hasNextPage }} \
+                    nodes {{ id body author {{ login }} }} }} }} \
+              }} }} }} }}"
+        );
+        let value = self.graphql(
+            "review_threads",
+            &query,
+            &[("owner", owner), ("name", name)],
+        )?;
+        let pull = value
+            .pointer("/data/repository/pullRequest")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| ApiError::Unknown {
+                reason: "review threads response missing pullRequest".into(),
+                deadline_cut: None,
+            })?;
+        if pull
+            .pointer("/reviewThreads/pageInfo/hasNextPage")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+        {
+            return Err(ApiError::Unknown {
+                reason: "review thread listing is truncated".into(),
+                deadline_cut: None,
+            });
+        }
+        let change_id_observed = pull
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let Some(nodes) = pull
+            .pointer("/reviewThreads/nodes")
+            .and_then(|v| v.as_array())
+        else {
+            return Err(ApiError::Unknown {
+                reason: "review threads response missing nodes".into(),
+                deadline_cut: None,
+            });
+        };
+        let mut threads = Vec::new();
+        for node in nodes {
+            let Some(resolved) = node.get("isResolved").and_then(|v| v.as_bool()) else {
+                return Err(ApiError::Unknown {
+                    reason: "review thread missing isResolved".into(),
+                    deadline_cut: None,
+                });
+            };
+            let comments_complete = node
+                .pointer("/comments/pageInfo/hasNextPage")
+                .and_then(|v| v.as_bool())
+                .is_some_and(|more| !more);
+            let comments = node
+                .pointer("/comments/nodes")
+                .and_then(|v| v.as_array())
+                .map(|nodes| {
+                    nodes
+                        .iter()
+                        .map(|comment| RemoteThreadComment {
+                            reply_id: comment
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            body: comment
+                                .get("body")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            author: comment
+                                .pointer("/author/login")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            threads.push(RemoteReviewThread {
+                thread_id: node
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                change_id: change_id_observed.clone(),
+                resolved,
+                resolved_by: node
+                    .pointer("/resolvedBy/login")
+                    .and_then(|v| v.as_str())
+                    .filter(|login| !login.is_empty())
+                    .map(str::to_string),
+                comments,
+                comments_complete,
+            });
+        }
+        Ok(threads)
+    }
+
+    fn compare_files(
+        &mut self,
+        repository: &RepositoryRef,
+        from_head: &str,
+        to_head: &str,
+    ) -> Result<Vec<workloop_core::publication::ReviewDiffFile>, ApiError> {
+        let slug = Self::slug(repository)?;
+        if !valid_revision(from_head) || !valid_revision(to_head) {
+            return Err(ApiError::Refused {
+                reason: "invalid revision for diff comparison".into(),
+            });
+        }
+        let endpoint = format!("repos/{slug}/compare/{from_head}...{to_head}");
+        // The transport's shared HTTP classification: 404/4xx definite
+        // refusals, but transient statuses (408/429, rate-limited 403,
+        // 5xx) stay `Unknown` and are never treated as a proven
+        // absence of diff evidence.
+        let value = self.api("GET", &endpoint, None)?;
+        let Some(files) = value.get("files").and_then(|v| v.as_array()) else {
+            return Err(ApiError::Unknown {
+                reason: format!("gh api {endpoint}: response missing files"),
+                deadline_cut: None,
+            });
+        };
+        const MAX_DIFF_FILES: usize = 300;
+        const MAX_PATCH_BYTES: usize = 128 * 1024;
+        const MAX_TOTAL_PATCH_BYTES: usize = 512 * 1024;
+        if files.len() > MAX_DIFF_FILES {
+            return Err(ApiError::Refused {
+                reason: "diff comparison exceeds the file bound".into(),
+            });
+        }
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        for file in files {
+            // GitHub's REST compare response names each file entry
+            // `filename`; accept `path` too for transport doubles.
+            let Some(path) = file
+                .get("filename")
+                .or_else(|| file.get("path"))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let Some(patch) = file.get("patch").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if patch.len() > MAX_PATCH_BYTES || total + patch.len() > MAX_TOTAL_PATCH_BYTES {
+                return Err(ApiError::Refused {
+                    reason: "diff comparison exceeds the patch byte bound".into(),
+                });
+            }
+            total += patch.len();
+            out.push(workloop_core::publication::ReviewDiffFile {
+                path: path.to_string(),
+                patch: patch.to_string(),
+            });
+        }
+        Ok(out)
+    }
+
     fn publish_review(
         &mut self,
         repository: &RepositoryRef,

@@ -1565,6 +1565,7 @@ mod tests {
             marker: format!("wl-review-verdict-{id}"),
             body: format!("body-{id}"),
             inline_comments: Vec::new(),
+            lifecycle: crate::publication::FindingLifecycle::default(),
             action_id: None,
             state,
             attempts: 1,

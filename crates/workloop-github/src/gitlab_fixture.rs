@@ -683,6 +683,7 @@ impl GitlabFixture {
             HostAction::PublishReviewFeedback { .. }
             | HostAction::ReplyToThread { .. }
             | HostAction::ResolveThread { .. }
+            | HostAction::OutdateReviewFinding { .. }
             | HostAction::MarkReady { .. } => {
                 self.emit(
                     store,

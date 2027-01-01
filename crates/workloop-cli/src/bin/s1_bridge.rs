@@ -762,6 +762,7 @@ fn reconcile_one(ctx: &Ctx, intent: &HostActionIntent, bound: usize) -> Result<(
         | HostAction::PublishReviewFeedback { .. }
         | HostAction::ReplyToThread { .. }
         | HostAction::ResolveThread { .. }
+        | HostAction::OutdateReviewFinding { .. }
         | HostAction::MarkReady { .. } => reattempt(ctx, intent, &key),
     }
 }
@@ -1607,6 +1608,7 @@ fn attempt(ctx: &Ctx, intent: &HostActionIntent, key: &str) -> Result<(), String
         | HostAction::PublishReviewFeedback { .. }
         | HostAction::ReplyToThread { .. }
         | HostAction::ResolveThread { .. }
+        | HostAction::OutdateReviewFinding { .. }
         | HostAction::MarkReady { .. } => emit_result_keyed(
             ctx,
             intent,

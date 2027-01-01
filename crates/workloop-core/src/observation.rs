@@ -390,6 +390,17 @@ pub enum ObservationFact {
         producer: HostActorRef,
         conclusion: CheckConclusion,
     },
+    /// The bounded head-to-head diff files the adapter observed
+    /// between a prior reviewed head and the current head (#936): the
+    /// positive-evidence input for cross-round verified-fixed matching.
+    /// Missing or unmapped evidence never closes a finding — omission
+    /// alone stays kept-open.
+    ReviewDiff {
+        change: ChangeRequestRef,
+        from_head: CommitRevision,
+        to_head: CommitRevision,
+        files: Vec<crate::publication::ReviewDiffFile>,
+    },
     /// One review collection. On ingest, a `complete` review seals an
     /// immutable round for its exact diff target; an identical set on a
     /// re-delivery is idempotent, a different set installs a new round.
@@ -492,6 +503,7 @@ impl ObservationFact {
             Self::ChangePoll { .. } => "change_poll",
             Self::Mergeability { .. } => "mergeability",
             Self::Check { .. } => "check",
+            Self::ReviewDiff { .. } => "review_diff",
             Self::Review { .. } => "review",
             Self::Assessment { .. } => "assessment",
             Self::StageEvidence { .. } => "stage_evidence",
@@ -518,7 +530,8 @@ impl ObservationFact {
             | Self::MergeCheck { change, .. }
             | Self::ChangePoll { change }
             | Self::ChangeMerged { change, .. }
-            | Self::ChangeClosed { change } => Some(change),
+            | Self::ChangeClosed { change }
+            | Self::ReviewDiff { change, .. } => Some(change),
             Self::Mergeability { target, .. }
             | Self::Review { target, .. }
             | Self::Assessment { target, .. } => Some(&target.change),

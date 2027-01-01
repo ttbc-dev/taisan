@@ -39,7 +39,7 @@ A `findings` verdict publication now splits its findings at commit time by safe 
 ## Residual notes
 
 - GitHub still validates inline anchor `path`/`line` against the reviewed diff (no local diff-snapshot membership check); a definite refusal now degrades once to a body-only review with the inline findings folded into the degraded body, and a second refusal follows the bounded reissue/exhaustion path. Documented in `docs/review-publication.md` §3/§6.
-- Cross-round `verified_fixed` thread lifecycle is documented only (taisan runs no cross-round finding reconciliation); see `docs/review-publication.md` §3.
+- Cross-round `verified_fixed` thread lifecycle was documented only at the time of #904; implemented in #936 (see `docs/review-publication.md` §3 and `docs/security/reviews/issue-936-verified-fixed-lifecycle-2027-01-02.md`).
 - Live GitHub posting of inline comments under the review App credential was not executed in this environment; the `gh_cli_transport` request-shape test, adapter/fixture contract tests, and store contract tests cover payload shape, head guard, digest binding, own-poll exclusion, persistence/reissue, and sanitization/bounds.
 
 - **FIND-006 (pi shadow-verdict-fix review, medium) — missing regression test for the degraded retry itself being refused.** Resolved: added `a_refused_degraded_retry_fails_with_combined_reason_and_never_settles` (two definite refusals settle `Failed` with the combined reason, never `Unknown`, no writes).

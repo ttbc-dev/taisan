@@ -161,8 +161,12 @@ snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
   `still-open · regressed · verified-fixed · kept-open ·
   already-reported` and ends with a period: `reconciled: 0 still-open ·
   0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported.`
-  Taisan does not run the hermes cross-round finding reconciliation, so
-  these counts stay `0` for a fresh verdict. The separate `inconclusive
+  The counts are recorded facts from the cross-round reconciliation
+  (#936): `still_open`/`verified_fixed`/`regressed`/`kept_open` reflect
+  matching against the change's prior delivered findings (with positive
+  diff evidence required for `verified_fixed`), and `already_reported`
+  stays `0` because taisan collects no external-comment suppression.
+  The separate `inconclusive
   withheld` count is never appended to the reconciled line: it counts
   the occurrences the reviewer expressly marked
   `FindingDecidability::Inconclusive` and renders only as the separate
@@ -239,19 +243,55 @@ snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
   expose the marker body as visible Markdown; the escapes also keep
   marker data from forging markup or mention-notifying on any surface
   that reads it.
-- **Follow-up head re-check / verified-fixed lifecycle.** Taisan does
-  not perform hermes' cross-round finding matching, so it does not
-  post the hermes `verifiedFixedBody` / `verifiedFixedUnresolvedBody`
-  replies, resolve prior inline threads, or mark markers
-  `outdated: true` / `status: "verified_fixed"` itself. Each verdict's
-  inline comments bind their own `head_sha` in the finding marker; a
-  later head's verdict posts a fresh head-bound review with its own
-  inline comments, and GitHub marks prior-head inline comments outdated
-  when their lines change, leaving the prior threads as review
-  history. The `reconciled_counts.verified_fixed` count therefore stays
-  `0` for a fresh verdict (it is recorded, never fabricated); explicit
-  thread resolution remains an operator/discussion action through the
-  ordinary `resolve_thread` capability.
+- **Follow-up head re-check / verified-fixed lifecycle (#936).** A
+  complete later verdict reconciles against the prior delivered `ReviewPublication`
+  rows of the same change, matching findings by their existing
+  `finding_key` marker identity (never claim text). Prior own markers
+  are the delivered ledger's rendered markers; remote threads are acted
+  on only after the adapter proves the thread's original comment is
+  authored by the bound review actor and carries the active finding
+  marker for that exact `finding_key`/prior head/anchor. Human-authored
+  or forged-marker threads are never replied to or resolved.
+  - **Positive evidence only.** A prior open finding omitted by a
+    complete later verdict is classified `verified_fixed` only when the
+    adapter recorded bounded prior→current head diff files
+    (`ObservationFact::ReviewDiff`, fetched through the compare surface)
+    that prove the anchored line was deleted/rewritten (`code_change`)
+    or survives as context inside an edited hunk (`region_change`).
+    Omission alone, an unmapped head, an unchanged file, or an anchor
+    outside every hunk stays `kept_open` — the advisory thread stays
+    open. A current finding matching an open prior is `still_open`; one
+    matching a prior closure (`outdated: true` marker or lifecycle
+    closure) is `regressed`; `already_reported` remains `0` because
+    taisan runs no external-comment suppression.
+  - **Hermes-compatible closure.** Positive evidence records the
+    truthful `reconciled_counts` on the obligation (the summary and
+    shadow-status lines carry the nonzero `verified-fixed` count) and
+    records the deterministic lifecycle plan. Prior inline findings mint
+    one durable `outdate_review_finding` action under the review role:
+    the adapter re-reads the PR head (a moved head aborts with `failed`
+    and records the fresh `ChangeHead`), resolves the own-authored
+    thread when possible, and posts `verifiedFixedBody` (confirmed
+    resolution) or `verifiedFixedUnresolvedBody` (a definite resolution
+    refusal degrades to the unresolved text/marker with
+    `thread_resolved: false`, never claiming a resolution). Both replies
+    carry `outdated: true`, `status: "verified_fixed"`, the examined
+    `head_sha`, and the `evidence` class in a bounded escaped
+    `<!-- shadow-review {...} -->` marker. Prior body-only findings emit
+    the hermes `outdated: true` / `status: "verified_fixed_body_only"`
+    marker under `Body-only findings superseded by the current diff
+    (verified-fixed via body-only marker):` in the new summary body.
+  - **Idempotency and bounds.** The deterministic
+    `(publication_id, finding_key, prior_head)` identity mints no
+    duplicate action on re-commit/receipt/service re-issue; the reply
+    tracking marker makes a lost/unknown response reconcile against the
+    observed own reply and resolution state rather than blind-retrying
+    (a definite refusal settles `failed` under the advisory review
+    account, bounded, with no duplicate reply). The lifecycle action is
+    advisory review-lane bookkeeping; it never blocks settlement.
+    Adapter `GitHubApi::review_threads`/`compare_files` reads are
+    bounded (thread listing truncated => indeterminate; diff files
+    capped at 300 files / 128 KiB per patch / 512 KiB total).
 - The **snapshot line** prints
   ``snapshot `<snapshot_id>` · snapshot_sha256 `<snapshot_sha16>` ``.
   `snapshot_sha256` is `sha256("review-snapshot-v1", canonical_json(target))`
@@ -300,9 +340,11 @@ snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
   comments carry their own finding markers.
 - All summary-body data — `verdict_sha256`, `snapshot_id`,
   `snapshot_sha256`, the sorted `category_counts` buckets, and the
-  `reconciled_counts` recap — is recorded on the durable
-  `review_publications` obligation row (schema v44 columns, plus the
-  rendered `inline_comments` JSON column added in schema v47 for #904)
+  `reconciled_counts` recap and verified-fixed lifecycle plan — is
+  recorded on the durable `review_publications` obligation row (schema
+  v44 columns, plus the rendered `inline_comments` JSON column added in
+  schema v47 for #904 and the `lifecycle` JSON column added in schema
+  v48 for #936)
   and the rendered body/comments are derived from those recorded fields,
   so the posted artifact and the queryable obligation never disagree.
   Rows written before v44 decode to empty/default metadata and keep
@@ -542,10 +584,14 @@ change names its cause.
   also refused, the vehicle fails and follows the bounded reissue /
   exhaustion path. Anchor diff-membership is still validated by the
   host, not locally against a snapshot.
-- **No cross-round verified-fixed reconciliation.** Prior inline
-  threads are not auto-resolved or re-labeled; each verdict is a fresh
-  head-bound review, and GitHub's own outdated marking handles moved
-  lines.
+- **No external-comment suppression / already-reported reconciliation.**
+  Cross-round verified-fixed lifecycle (#936) reconciles taisan's own
+  delivered findings only; human/third-party discussion comments are not
+  collected as suppression evidence, so `already_reported` stays `0`.
+  GitHub's own outdated marking for moved lines remains the host's
+  behavior — taisan closes matching findings through its own bounded
+  diff-evidence marker/reply/resolution lifecycle, not by replacing that
+  host marking.
 - **No cross-change dedup.** Obligations of different changes are
   independent rows; supersedure is scoped to the change the verdict
   names.

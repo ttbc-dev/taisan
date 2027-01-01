@@ -557,6 +557,37 @@ pub trait GitHubApi {
         change_id: &ChangeRequestId,
     ) -> Result<Vec<RemoteReviewFinding>, ApiError>;
 
+    /// List every review thread of one pull request with its comments
+    /// and resolution state (#936) — the surface the verified-fixed
+    /// lifecycle uses to prove an own-authored finding marker before a
+    /// reply/resolution. The default answers unsupported rather than
+    /// guessing; a transport without it degrades the lifecycle without
+    /// touching any thread.
+    fn review_threads(
+        &mut self,
+        _repository: &RepositoryRef,
+        _change_id: &ChangeRequestId,
+    ) -> Result<Vec<RemoteReviewThread>, ApiError> {
+        Err(ApiError::Refused {
+            reason: "review thread listing is not supported by this transport".into(),
+        })
+    }
+
+    /// The bounded head-to-head diff files between `from_head` and
+    /// `to_head` (#936) — the positive-evidence input for cross-round
+    /// verified-fixed matching. The default answers unsupported; a
+    /// missing diff never closes a finding.
+    fn compare_files(
+        &mut self,
+        _repository: &RepositoryRef,
+        _from_head: &str,
+        _to_head: &str,
+    ) -> Result<Vec<workloop_core::publication::ReviewDiffFile>, ApiError> {
+        Err(ApiError::Refused {
+            reason: "diff comparison is not supported by this transport".into(),
+        })
+    }
+
     /// Publish one review feedback record bound to `head` — the
     /// review-lane `COMMENT` event, never an approval or a
     /// change-request decision — with optional inline review comments

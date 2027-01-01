@@ -2945,3 +2945,93 @@ esac
         "an unreported draft bit is None, never a guessed value"
     );
 }
+
+/// #936 — the verified-fixed lifecycle transport reads: review threads
+/// parse thread/comments/resolution state bound to the named pull, a
+/// truncated thread listing is `Unknown` (never a false absence), and
+/// compare files parse bounded `path`/`patch` entries with definite
+/// refusals for invalid revisions or over-bound responses.
+#[test]
+fn review_threads_and_compare_files_parse_bounded_evidence() {
+    let dir = tempdir("verified-fixed-transport");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+if echo "$@" | grep -q 'pullRequest(number: 7)'; then
+  printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_node_1","reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"th-1","isResolved":true,"resolvedBy":{"login":"review-bot[bot]"},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"c-1","body":"own marker body","author":{"login":"review-bot[bot]"}}]}}]}}}}}'
+elif echo "$@" | grep -q 'pullRequest(number: 8)'; then
+  printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_node_2","reviewThreads":{"pageInfo":{"hasNextPage":true},"nodes":[]}}}}}'
+elif echo "$@" | grep -q 'pullRequest(number: 9)'; then
+  printf '%s\n' '{"data":{"repository":{"pullRequest":{"id":"PR_node_3","reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'
+elif echo "$@" | grep -q 'node(id: PR_node_'; then
+  printf '%s\n' '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}'
+elif echo "$@" | grep -q 'id=PR_node_1'; then
+  printf '%s\n' '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}'
+elif echo "$@" | grep -q 'id=PR_node_2'; then
+  printf '%s\n' '{"data":{"node":{"number":8,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}'
+elif echo "$@" | grep -q 'id=PR_node_3'; then
+  printf '%s\n' '{"data":{"node":{"number":9,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}'
+fi
+case "$2" in
+  repos/owner/repo/pulls/7|repos/owner/repo/pulls/8|repos/owner/repo/pulls/9)
+    printf '%s\n' '{"node_id":"PR_node_1","number":7,"state":"open","merged":false,"title":"t","body":"b","head":{"sha":"h9","ref":"feature/x"},"base":{"ref":"main"}}' ;;
+  repos/owner/repo/compare/a...b)
+    printf '%s\n' '{"files":[{"filename":"src/lib.rs","patch":"@@ -1,1 +1,1 @@\n-old\n+new"},{"filename":"docs/a.md"}]}' ;;
+  repos/owner/repo/compare/a...huge)
+    printf '%s\n' '{"files":[{"filename":"src/lib.rs","patch":"@@ -1 +1 @@\n-x\n+y"}]}' ;;
+  repos/owner/repo/compare/a...rate)
+    echo 'gh: Too Many Requests (HTTP 429)' >&2; exit 1 ;;
+  repos/owner/repo/compare/a...timeout)
+    echo 'gh: Request Timeout (HTTP 408)' >&2; exit 1 ;;
+  repos/owner/repo/compare/a...denied)
+    echo 'gh: Forbidden (HTTP 403)' >&2; exit 1 ;;
+esac
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let repo = repository();
+    let threads = api.review_threads(&repo, &change_id()).unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].thread_id, "th-1");
+    assert!(threads[0].resolved);
+    assert_eq!(threads[0].resolved_by.as_deref(), Some("review-bot[bot]"));
+    assert_eq!(threads[0].comments.len(), 1);
+    assert_eq!(threads[0].comments[0].author, "review-bot[bot]");
+    assert!(threads[0].comments_complete);
+
+    // A truncated reviewThreads page is indeterminate, never "no such thread".
+    assert!(matches!(
+        api.review_threads(&repo, &ChangeRequestId::trusted("PR_node_2")),
+        Err(ApiError::Unknown { .. })
+    ));
+    // An empty complete page is an empty listing.
+    assert!(
+        api.review_threads(&repo, &ChangeRequestId::trusted("PR_node_3"))
+            .unwrap()
+            .is_empty()
+    );
+
+    let files = api.compare_files(&repo, "a", "b").unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/lib.rs");
+    assert!(files[0].patch.contains("-old"));
+    assert!(matches!(
+        api.compare_files(&repo, "not a revision", "b"),
+        Err(ApiError::Refused { .. })
+    ));
+    // Transient HTTP statuses are Unknown, never a definite refusal;
+    // an ordinary 403 remains Refused.
+    assert!(matches!(
+        api.compare_files(&repo, "a", "rate"),
+        Err(ApiError::Unknown { .. })
+    ));
+    assert!(matches!(
+        api.compare_files(&repo, "a", "timeout"),
+        Err(ApiError::Unknown { .. })
+    ));
+    assert!(matches!(
+        api.compare_files(&repo, "a", "denied"),
+        Err(ApiError::Refused { .. })
+    ));
+}

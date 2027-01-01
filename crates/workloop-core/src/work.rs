@@ -146,6 +146,7 @@ fn action_capability(action: &HostAction) -> HostCapability {
         HostAction::PublishReviewFeedback { .. } => HostCapability::ReviewFeedback,
         HostAction::ReplyToThread { .. } => HostCapability::ThreadReply,
         HostAction::ResolveThread { .. } => HostCapability::ThreadResolve,
+        HostAction::OutdateReviewFinding { .. } => HostCapability::ThreadResolve,
         HostAction::MarkReady { .. } => HostCapability::MarkReady,
     }
 }
@@ -2516,6 +2517,7 @@ pub(crate) fn attributed_changes_for_work(
             | HostAction::PublishReviewFeedback { change, .. }
             | HostAction::ReplyToThread { change, .. }
             | HostAction::ResolveThread { change, .. }
+            | HostAction::OutdateReviewFinding { change, .. }
             | HostAction::MarkReady { change, .. } => note(change),
             _ => {}
         }
@@ -11407,6 +11409,33 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
             },
         ) => replied == change && replied_thread == thread_id && reply_marker == marker,
         (
+            HostAction::OutdateReviewFinding {
+                change,
+                reply_marker,
+                resolved_body,
+                unresolved_body,
+                ..
+            },
+            NormalizedEffectFact::ReplyPosted {
+                change: replied,
+                marker,
+                body_digest,
+                ..
+            },
+        ) => {
+            let resolved_digest = sha256_hex(
+                "reply-v1",
+                &canonical_json(&serde_json::json!({ "body": resolved_body })),
+            );
+            let unresolved_digest = sha256_hex(
+                "reply-v1",
+                &canonical_json(&serde_json::json!({ "body": unresolved_body })),
+            );
+            replied == change
+                && marker == reply_marker
+                && (*body_digest == resolved_digest || *body_digest == unresolved_digest)
+        }
+        (
             HostAction::ResolveThread {
                 change,
                 thread_id,
@@ -11546,6 +11575,7 @@ pub(crate) fn is_advisory_review_effect(intent: &HostActionIntent) -> bool {
                 HostAction::PostComment { .. }
                     | HostAction::UpsertComment { .. }
                     | HostAction::ResolveThread { .. }
+                    | HostAction::OutdateReviewFinding { .. }
             ))
 }
 
@@ -17148,6 +17178,19 @@ pub(crate) fn record_intent(
         // The capability is unconfirmed or denied: the effect is not
         // authorized. Keep waiting for a report (or a repair decision);
         // never record an unauthorized intent.
+        return Ok(None);
+    }
+    // A combined action needs every capability whose operation it
+    // performs: the verified-fixed lifecycle resolves AND replies, so
+    // ThreadReply is gated even though the primary capability is
+    // ThreadResolve.
+    if matches!(action, HostAction::OutdateReviewFinding { .. })
+        && !capability_held(
+            tx,
+            &work.binding.repository.host,
+            &HostCapability::ThreadReply,
+        )?
+    {
         return Ok(None);
     }
     let clears_deferral = matches!(

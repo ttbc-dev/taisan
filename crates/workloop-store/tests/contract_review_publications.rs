@@ -2276,7 +2276,7 @@ fn a_v43_publication_row_upgrades_with_default_metadata() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 47, "the v43 upgrade lands on the current format");
+    assert_eq!(version, 48, "the v43 upgrade lands on the current format");
     drop(conn);
     let rows = publications(&store, &work);
     let [row] = &rows[..] else {
@@ -2286,6 +2286,11 @@ fn a_v43_publication_row_upgrades_with_default_metadata() {
     assert!(
         row.inline_comments.is_empty(),
         "old rows have no inline comments"
+    );
+    assert_eq!(
+        row.lifecycle,
+        workloop_core::publication::FindingLifecycle::default(),
+        "old rows decode to an empty lifecycle plan"
     );
     assert_eq!(row.verdict_sha256, "");
     assert_eq!(row.snapshot_id, "");
