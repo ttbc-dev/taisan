@@ -5630,6 +5630,22 @@ fn in_flight_dispatch(tx: &mut dyn TxView, execution: &Execution) -> Result<bool
             return Ok(true);
         }
     }
+    // A consumed request whose remote `start` was already issued but
+    // never committed its Invocation can still leave a live remote
+    // writer: that marker is not history. Other consumed markers (a
+    // refused dispatch binding) are history and never hold the slot.
+    for request in tx.requests_for_execution(&execution.id)? {
+        if tx.invocation_for_request(&request.request_id)?.is_some() {
+            continue;
+        }
+        if tx
+            .executor_operations_for_request(&request.request_id)?
+            .iter()
+            .any(|o| o.operation_kind == crate::executor::OperationKind::Start)
+        {
+            return Ok(true);
+        }
+    }
     Ok(false)
 }
 
@@ -9850,11 +9866,21 @@ fn assess(
                             | Some(DesiredAction::Continue)
                     ));
             if stop_pending {
-                let writers_unresolved = tx
-                    .invocations_for_execution(&execution.id)?
-                    .iter()
-                    .any(|i| i.state.is_unresolved_writer());
-                if !writers_unresolved {
+                let proved = if execution.state == ExecutionState::Uncertain
+                    && execution.desired_action == Some(DesiredAction::Continue)
+                {
+                    // The Continue settle is new here: require the same
+                    // durable writer stop proof the cancel path applies
+                    // (`writers_proven_gone`), never resolve a local
+                    // writer with recorded identities on `Done` alone
+                    // (#566).
+                    writers_proven_gone(tx, &execution)?
+                } else {
+                    !tx.invocations_for_execution(&execution.id)?
+                        .iter()
+                        .any(|i| i.state.is_unresolved_writer())
+                };
+                if proved {
                     settle_after_writer_gone(tx, config, &execution, now_unix_seconds)?;
                 }
             }

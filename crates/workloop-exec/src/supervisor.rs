@@ -4062,16 +4062,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
             return Ok(());
         }
 
-        // The same Execution-state gate the local paths share: a
-        // request that can never launch spends no build or session.
-        let exec_state = store
-            .transact(|tx| tx.execution(&request.execution_id))?
-            .map(|e| e.state);
-        if exec_state != Some(ExecutionState::Ready) {
-            self.mark_consumed(store, &request.request_id)?;
-            return Ok(());
-        }
-
         // A fenced binding is parked on reconcile's named Attention:
         // the pending dispatch mints nothing under it and must not
         // fault on it either — the recorded-start incarnation gate
@@ -4109,19 +4099,27 @@ impl<P: ProcessControlPort> Supervisor<P> {
             );
         }
 
-        // The same terminal for a start the resend could not prove
-        // never-started: the endpoint's `unknown`/`started` verdict
-        // spent the one start slot the request admits, and the bound
-        // `stopped` proof reconcile's probe then adopted is durable
-        // evidence the writer is gone (#758). The recorded binding
-        // can never dispatch the request again — without this gate
-        // the drift park repeats forever on a settled binding. Only
-        // the adopted proof admits the consume: a sealed `unknown`
-        // verdict alone is still possibly-live, and a binding with
-        // no recorded start belongs to dispatch.
+        // A request carrying a recorded remote start is never consumed
+        // as history just because the Execution left `ready` (a cancel
+        // landed while the start operation existed without a committed
+        // Invocation): the writer may still be live, so the request
+        // stays pending for reconcile/stop proof instead of releasing
+        // the slot under it (#566).
         let has_recorded_start = recorded_ops
             .iter()
             .any(|o| o.operation_kind == workloop_core::executor::OperationKind::Start);
+        // The same Execution-state gate the local paths share: a
+        // request that can never launch spends no build or session.
+        let exec_state = store
+            .transact(|tx| tx.execution(&request.execution_id))?
+            .map(|e| e.state);
+        if exec_state != Some(ExecutionState::Ready) {
+            if has_recorded_start {
+                return Ok(());
+            }
+            self.mark_consumed(store, &request.request_id)?;
+            return Ok(());
+        }
         let adopted_terminal = if has_recorded_start {
             store
                 .transact(|tx| tx.executor_binding(&request.request_id))?
