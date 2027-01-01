@@ -5751,10 +5751,8 @@ fn verification_accounted(
             r.requirement == requirement
                 && r.argv == *argv
                 && Some(&r.produced) == row.produced.as_ref()
-                && matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                )
+                && (r.result.is_terminal()
+                    || crate::domain::is_conflict_bound_marker(&r.environment_digest))
         });
         if !covered {
             return Ok(false);
@@ -5866,7 +5864,11 @@ fn settle_artifact_verdict(
         .any(|required| {
             matches!(
                 latest_artifact_fact(&observations, writer, &required.kind),
-                Some(ArtifactFact::Missing | ArtifactFact::Corrupt { .. })
+                Some(
+                    ArtifactFact::Missing
+                        | ArtifactFact::Corrupt { .. }
+                        | ArtifactFact::ManifestDebris { .. }
+                )
             )
         })
         .then_some(SettleArtifactVerdict::Recoverable))
@@ -9845,6 +9847,7 @@ fn assess(
                         Some(DesiredAction::Cancel)
                             | Some(DesiredAction::Fail)
                             | Some(DesiredAction::Pause)
+                            | Some(DesiredAction::Continue)
                     ));
             if stop_pending {
                 let writers_unresolved = tx
