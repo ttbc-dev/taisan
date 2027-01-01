@@ -113,6 +113,16 @@ classification, verification pending-start replay, and normative docs).
   an ambiguous durable refusal (fail closed on unreadable ops). Covered by
   `an_ambiguous_stored_start_refusal_holds_the_endpoint_slot`.
 
+- **Finding (shadow review on `4924ca98`, security, blocker):**
+  `stored_ambiguous_start_verdict` answered the first ambiguous receipt
+  without inspecting lexicographically later corrupt receipts, and both
+  regression tests seeded only one receipt-bearing start operation.
+  **Disposition: fixed** — the verdict scan fails closed to `unknown` when
+  any stored start receipt is corrupt before answering any verdict, and
+  the tests now seed multiple receipt-bearing start operations (an
+  ambiguous refusal plus a later saturation receipt, and a corrupt receipt
+  after a transient one) covering the scan-all behavior (follow-up PR
+  #933).
 - **Finding (shadow review on `d7b2c52d`, security, blocker):** the
   helpers inspected only the lexicographically-last receipt-bearing start
   operation while `operations_for` sorts by operation id, so an older

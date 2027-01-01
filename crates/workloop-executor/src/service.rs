@@ -1896,14 +1896,16 @@ impl ExecutorService {
         };
         // Every receipt-bearing start operation is inspected — never
         // just the latest: the ledger sorts by operation id, not issue
-        // order, and a durable verdict is never superseded. The first
-        // ambiguous refusal answers the fresh start id verbatim; one
-        // corrupt receipt anywhere fails closed to `unknown`.
-        for op in ops
+        // order, and a durable verdict is never superseded. One corrupt
+        // receipt anywhere fails closed to `unknown` before any verdict
+        // is answered; otherwise the first ambiguous refusal answers
+        // the fresh start id verbatim.
+        let starts = ops
             .iter()
             .filter(|o| o.operation_kind == OperationKind::Start.as_str())
-            .filter(|o| o.receipt_body_b64.is_some())
-        {
+            .filter(|o| o.receipt_body_b64.is_some());
+        let mut decoded_receipts = Vec::new();
+        for op in starts {
             let decoded = op
                 .receipt_body_b64
                 .as_deref()
@@ -1916,6 +1918,9 @@ impl ExecutorService {
                     "diagnostic": "the stored start receipt is unreadable; the executor cannot prove the start outcome",
                 }));
             };
+            decoded_receipts.push(receipt);
+        }
+        for receipt in decoded_receipts {
             if receipt.result.get("status").and_then(|s| s.as_str()) != Some("refused")
                 || workloop_core::executor::receipt_is_slot_saturation(&receipt)
                 || workloop_core::capacity::receipt_proves_never_started(&receipt)
