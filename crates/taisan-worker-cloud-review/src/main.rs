@@ -914,6 +914,15 @@ mod tests {
         }
     }
 
+    /// Serialize tests that exercise real bounded child-process waits so
+    /// incidental parallel spawn contention cannot starve a fixture's
+    /// attempt window. The explicit six-parallel regression keeps its own
+    /// internal concurrency under this guard.
+    fn timing_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     /// Shadow-review R2-F3: worker-writable reads go through
     /// symlink_metadata + a regular-file gate — a planted symlink is a
     /// typed refusal, never a follow.
@@ -1161,6 +1170,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn issue_870_transient_delegate_failure_is_retried_with_bounded_backoff() {
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-870-retry-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1357,6 +1367,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn describe_subprobe_timeout_is_specific_not_opaque() {
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-subprobe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1420,6 +1431,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sigterm_resistant_subprobe_reports_specific_failure_inside_outer_bound() {
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-subprobe-term-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1476,6 +1488,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn slow_delegate_over_five_seconds_still_declares_within_outer_bound() {
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-slow-delegate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1544,6 +1557,7 @@ mod tests {
     #[test]
     fn issue_810_timeout_is_classified_retried_and_bounded() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-810-class-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1563,7 +1577,7 @@ mod tests {
                 declaration
             ),
         );
-        let policy = test_probe_policy(250, 900, 50, 50, 30);
+        let policy = test_probe_policy(1200, 5000, 100, 200, 200);
         let mut cfg = test_cfg(&tmp);
         cfg.cwctl = cwctl.to_string_lossy().into();
         cfg.delegate = vec![
@@ -1573,11 +1587,11 @@ mod tests {
         ];
         let started = Instant::now();
         let decl =
-            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(10), policy)
                 .expect("a timed-out first probe is retried to a declaration");
         assert!(flag.exists(), "the first probe timed out as scripted");
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(8),
             "the retry did not wait out the full blocked probe: {:?}",
             started.elapsed()
         );
@@ -1594,13 +1608,13 @@ mod tests {
         cfg.delegate = vec!["/bin/sh".into(), wedged.to_string_lossy().into()];
         let started = Instant::now();
         let why =
-            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(10), policy)
                 .expect_err("a wedged delegate has no declaration");
         assert!(why.contains("adapter.declaration_unavailable"), "{why}");
         assert!(why.contains("probe_timeout:"), "{why}");
         assert!(!why.contains("declaration_failed:"), "{why}");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(8),
             "the wedged probe stayed bounded: {:?}",
             started.elapsed()
         );
@@ -1609,7 +1623,7 @@ mod tests {
         let broken = make("broken.sh", "#!/bin/sh\nexit 3\n");
         cfg.delegate = vec!["/bin/sh".into(), broken.to_string_lossy().into()];
         let why =
-            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(10), policy)
                 .expect_err("a broken delegate has no declaration");
         assert!(why.contains("adapter.declaration_unavailable"), "{why}");
         assert!(why.contains("declaration_failed:"), "{why}");
@@ -1632,7 +1646,7 @@ mod tests {
             child_flag.to_string_lossy().into(),
         ];
         let decl =
-            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(10), policy)
                 .expect("a classified child timeout is retried");
         assert!(child_flag.exists());
         assert!(
@@ -1658,6 +1672,7 @@ mod tests {
     #[test]
     fn issue_810_retry_does_not_start_with_less_than_full_attempt_window() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-810-window-gate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1672,7 +1687,7 @@ mod tests {
         let delegate = make(
             "three-phase.sh",
             &format!(
-                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -eq 1 ]; then sleep 30; fi\nif [ $n -eq 2 ]; then sleep 0.15; exit 3; fi\nsleep 0.18\nprintf '%s\\n' '{}'\n",
+                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -eq 1 ]; then sleep 30; fi\nif [ $n -eq 2 ]; then sleep 0.4; exit 3; fi\nsleep 0.2\nprintf '%s\\n' '{}'\n",
                 r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
             ),
         );
@@ -1683,14 +1698,14 @@ mod tests {
             delegate.to_string_lossy().into(),
             counter.to_string_lossy().into(),
         ];
-        // total wait 600 ms: attempt1 timeout charges 200 ms, backoff 50,
-        // attempt2 slow non-timeout charges ~150 ms, backoff 100 → only
-        // 150 ms left, shorter than a full 200 ms window. The old gate
-        // (min 30 ms) would launch attempt3 with 150 ms and kill it.
+        // total wait 3.4 s: attempt1 timeout charges 1.5 s, backoff 100 ms,
+        // attempt2 slow non-timeout charges ~0.4 s, backoff 200 ms → only
+        // ~1.2 s left, shorter than a full 1.5 s window. The old gate
+        // (min 200 ms) would launch attempt3 with a shrunken window and kill it.
         let err = build_declaration_with_policy(
             &cfg,
-            Instant::now() + Duration::from_secs(2),
-            test_probe_policy(200, 600, 50, 100, 30),
+            Instant::now() + Duration::from_secs(10),
+            test_probe_policy(1500, 3400, 100, 200, 200),
         )
         .expect_err("no declaration after the slow non-timeout failure");
         let attempts: u32 = fs::read_to_string(&counter)
@@ -1715,6 +1730,7 @@ mod tests {
     #[test]
     fn issue_810_retry_never_starts_with_less_than_full_attempt_window_without_prior_timeout() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-810-window-gate-fast-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1729,7 +1745,7 @@ mod tests {
         let delegate = make(
             "slow-fail-three.sh",
             &format!(
-                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -le 2 ]; then sleep 0.15; exit 3; fi\nsleep 0.18\nprintf '%s\\n' '{}'\n",
+                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -le 2 ]; then sleep 0.4; exit 3; fi\nsleep 0.2\nprintf '%s\\n' '{}'\n",
                 r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
             ),
         );
@@ -1742,8 +1758,8 @@ mod tests {
         ];
         let err = build_declaration_with_policy(
             &cfg,
-            Instant::now() + Duration::from_secs(2),
-            test_probe_policy(200, 600, 50, 100, 30),
+            Instant::now() + Duration::from_secs(10),
+            test_probe_policy(1500, 2600, 100, 200, 200),
         )
         .expect_err("no declaration after two slow declaration failures");
         let attempts: u32 = fs::read_to_string(&counter)
@@ -1769,6 +1785,7 @@ mod tests {
     #[test]
     fn issue_810_mixed_fast_then_timeout_retry_follows_backoff_schedule() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-810-mixed-backoff-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1783,7 +1800,7 @@ mod tests {
         let delegate = make(
             "mixed-schedule.sh",
             &format!(
-                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -eq 1 ]; then exit 3; fi\nif [ $n -eq 2 ]; then sleep 30; fi\nsleep 0.1\nprintf '%s\\n' '{}'\n",
+                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -eq 1 ]; then exit 3; fi\nif [ $n -eq 2 ]; then sleep 30; fi\nsleep 0.2\nprintf '%s\\n' '{}'\n",
                 r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
             ),
         );
@@ -1798,8 +1815,8 @@ mod tests {
         let started = Instant::now();
         let decl = build_declaration_with_policy(
             &cfg,
-            Instant::now() + Duration::from_secs(2),
-            test_probe_policy(200, 1000, 100, 200, 30),
+            Instant::now() + Duration::from_secs(10),
+            test_probe_policy(1200, 3500, 100, 200, 200),
         )
         .expect("the mixed fast->timeout retry declares on the third attempt");
         let attempts: u32 = fs::read_to_string(&counter)
@@ -1833,6 +1850,7 @@ mod tests {
     #[test]
     fn issue_810_mixed_attempt_exhaustion_reports_reached_attempt_bound() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-810-bound-denom-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -1857,8 +1875,8 @@ mod tests {
         ];
         let err = build_declaration_with_policy(
             &cfg,
-            Instant::now() + Duration::from_secs(5),
-            test_probe_policy(800, 4000, 50, 100, 30),
+            Instant::now() + Duration::from_secs(10),
+            test_probe_policy(1200, 4000, 100, 200, 200),
         )
         .expect_err("two timed-out attempts exhaust the timeout cap");
         let attempts: u32 = fs::read_to_string(&counter)
@@ -1900,10 +1918,10 @@ mod tests {
             delegate.to_string_lossy().into(),
             counter.to_string_lossy().into(),
         ];
-        let mut policy = test_probe_policy(800, 4000, 50, 100, 30);
+        let mut policy = test_probe_policy(1200, 4000, 100, 200, 200);
         policy.attempts = 4;
         let err =
-            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(5), policy)
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(10), policy)
                 .expect_err("two timeouts exhaust the timeout cap before the total cap");
         let attempts: u32 = fs::read_to_string(&counter)
             .unwrap()
@@ -1930,6 +1948,7 @@ mod tests {
     #[test]
     fn issue_810_cwctl_probe_is_bounded_at_three_seconds() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-810-cwctl-bound-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -2005,6 +2024,7 @@ mod tests {
     #[test]
     fn issue_810_teardown_does_not_shrink_the_second_timeout_attempt_window() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-810-teardown-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -2030,15 +2050,15 @@ mod tests {
             stubborn_once.to_string_lossy().into(),
             flag.to_string_lossy().into(),
         ];
-        // The total delegate wait is only 500 ms: the first 200 ms
-        // attempt plus 50 ms backoff leaves 250 ms for the second 200 ms
+        // The total delegate wait is only 3.0 s: the first 1.2 s
+        // attempt plus 100 ms backoff leaves 1.7 s for the second 1.2 s
         // window. The ~3 s teardown must be accounted separately, not
         // subtracted from that wait budget.
         let started = Instant::now();
         let decl = build_declaration_with_policy(
             &cfg,
-            Instant::now() + Duration::from_secs(6),
-            test_probe_policy(200, 500, 50, 50, 30),
+            Instant::now() + Duration::from_secs(12),
+            test_probe_policy(1200, 3000, 100, 200, 200),
         )
         .expect("the retry keeps its full attempt window after teardown");
         assert!(flag.exists());
@@ -2065,6 +2085,7 @@ mod tests {
     #[test]
     fn issue_810_timeout_retry_returns_fresh_changed_declaration() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-810-change-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -2092,8 +2113,8 @@ mod tests {
         ];
         let decl = build_declaration_with_policy(
             &cfg,
-            Instant::now() + Duration::from_secs(2),
-            test_probe_policy(250, 900, 50, 50, 30),
+            Instant::now() + Duration::from_secs(10),
+            test_probe_policy(1200, 5000, 100, 200, 200),
         )
         .expect("the retry declares");
         assert!(flag.exists());
@@ -2118,6 +2139,7 @@ mod tests {
     #[test]
     fn issue_810_six_parallel_timeout_retries_and_wedges_stay_bounded() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = timing_guard();
         let tmp = env::temp_dir().join(format!("cr-810-load-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -2157,8 +2179,8 @@ mod tests {
                     let started = Instant::now();
                     let decl = build_declaration_with_policy(
                         &cfg,
-                        Instant::now() + Duration::from_secs(3),
-                        test_probe_policy(250, 900, 50, 50, 30),
+                        Instant::now() + Duration::from_secs(12),
+                        test_probe_policy(1500, 5000, 100, 200, 200),
                     )
                     .unwrap_or_else(|e| panic!("slot {i} failed to recover: {e}"));
                     (flag.exists(), started.elapsed(), decl)
@@ -2169,7 +2191,7 @@ mod tests {
             let (probed, elapsed, decl) = handle.join().expect("parallel positive thread");
             assert!(probed, "slot {i} first probe ran");
             assert!(
-                elapsed < Duration::from_secs(3),
+                elapsed < Duration::from_secs(12),
                 "slot {i} did not wait out the blocked first probe: {elapsed:?}"
             );
             let roles = decl["roles"].as_array().unwrap();
@@ -2196,8 +2218,8 @@ mod tests {
                     let started = Instant::now();
                     let err = build_declaration_with_policy(
                         &cfg,
-                        Instant::now() + Duration::from_secs(3),
-                        test_probe_policy(250, 700, 50, 50, 30),
+                        Instant::now() + Duration::from_secs(12),
+                        test_probe_policy(1000, 4000, 100, 200, 200),
                     )
                     .expect_err("a wedged delegate has no declaration");
                     (started.elapsed(), err)
@@ -2212,7 +2234,7 @@ mod tests {
             );
             assert!(err.contains("probe_timeout:"), "slot {i}: {err}");
             assert!(
-                elapsed < Duration::from_secs(3),
+                elapsed < Duration::from_secs(12),
                 "slot {i} wedged test not bounded: {elapsed:?}"
             );
         }

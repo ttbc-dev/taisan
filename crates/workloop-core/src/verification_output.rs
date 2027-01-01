@@ -1167,8 +1167,37 @@ fn rustfmt_diff_path(line: &str) -> Option<String> {
     if !digits(line_number) {
         return None;
     }
-    let path = normalize_diagnostic_path(raw_path);
+    let path = normalize_rustfmt_source_path(raw_path);
     (!path.is_empty()).then_some(path)
+}
+
+/// Normalize a rustfmt source path for the failure identity. Rustfmt
+/// run inside the endpoint's verification worktree reports an absolute
+/// scratch path
+/// (`<...>/.handoff/out/<execution>/<invocation>/verify-<tag>/<in-tree path>`).
+/// The execution/invocation/scratch components change across Fix
+/// revisions; keep only the in-tree path so an unchanged format failure
+/// keeps one normalized identity across revisions.
+fn normalize_rustfmt_source_path(raw: &str) -> String {
+    let normalized = normalize_diagnostic_path(raw);
+    if let Some(relative) = verification_scratch_relative_path(&normalized) {
+        return relative;
+    }
+    normalized
+}
+
+fn verification_scratch_relative_path(path: &str) -> Option<String> {
+    const MARKER: &str = "/.handoff/out/";
+    let after = &path[path.find(MARKER)? + MARKER.len()..];
+    let mut parts = after.splitn(3, '/');
+    parts.next()?; // execution id
+    parts.next()?; // invocation id
+    let rest = parts.next()?;
+    let (verify_dir, relative) = rest.split_once('/')?;
+    if !verify_dir.starts_with("verify-") || relative.is_empty() {
+        return None;
+    }
+    Some(relative.to_string())
 }
 
 /// Canonical bounded rustfmt diff header. Long paths are bounded with a
@@ -2562,6 +2591,22 @@ error: test failed, to rerun pass `--lib`\n"
             reextracted,
             normalized_failure_identities(&both).unwrap(),
             "retention round-trips the format diff identity"
+        );
+
+        let scratch_a = "Diff in /home/taisan/workspaces/.handoff/out/e-2306/inv-1162/verify-inv-1162-artifact.json-verification_argv-0-/crates/workloop-github/src/gh_cli.rs:387:\n";
+        let scratch_b = "Diff in /home/taisan/workspaces/.handoff/out/e-2306/inv-1163/verify-inv-1163-artifact.json-verification_argv-0-/crates/workloop-github/src/gh_cli.rs:99:\n";
+        let scratch_identity =
+            normalized_failure_identities(scratch_a).expect("known scratch diff");
+        assert_eq!(
+            scratch_identity,
+            vec![format!(
+                "{FAILURE_KIND_RUSTFMT_DIFF}:crates/workloop-github/src/gh_cli.rs"
+            )]
+        );
+        assert_eq!(
+            normalized_failure_identities(scratch_b),
+            Some(scratch_identity),
+            "verification scratch execution/invocation roots stay volatile"
         );
 
         let long_path = format!("/tmp/run-aaa/src/{}/file.rs", "deep/".repeat(80));
