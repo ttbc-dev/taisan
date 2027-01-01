@@ -16595,15 +16595,14 @@ pub(crate) fn record_intent(
             expected_state: execution.state.clone(),
         })?;
     }
-    // Recording a publish-stage intent supersedes any wait diagnostic
-    // an earlier conflict/backoff pass left on the Execution (#470
-    // review). Signal/comment/publication intents share this path and
-    // must not erase unrelated queue or target-observation diagnostics
-    // while their condition is unresolved.
+    // Recording a publish-stage intent supersedes only the resolved
+    // waiting-lane `resource_conflict` diagnostic an earlier
+    // conflict/backoff pass left on the Execution (#470 review).
+    // Signal/comment/publication intents and unrelated queue or
+    // target-observation diagnostics are never erased while their
+    // condition is unresolved.
     if clears_deferral {
-        tx.apply(&Effect::ClearDeferral {
-            execution_id: execution.id.clone(),
-        })?;
+        clear_resource_conflict_deferral(tx, execution)?;
     }
     Ok(Some(action_id))
 }
@@ -16648,15 +16647,16 @@ fn mint_republish_push(
     {
         return Ok(RepublishMint::ClaimConflict(existing));
     }
-    // No live foreign claim blocks the mint now: drop an earlier
-    // waiting-lane `resource_conflict` deferral so the capacity Query
-    // never reports the resolved conflict after the claim frees (#470
-    // review). The retarget below still requires authorization.
-    clear_resource_conflict_deferral(tx, execution)?;
     // The retarget accompanies the recorded republish intent, never a
-    // capability-refused mint: a queued Execution parking on the
-    // Capability prerequisite must not acquire (or move/delete) a
-    // reservation without an admitted intent (#470).
+    // capability-refused or terminal-Work mint: a queued Execution
+    // parking on the Capability prerequisite — or a Work whose terminal
+    // intent refuses the intent — must not acquire (or move/delete) a
+    // reservation without an admitted intent (#470). The resolved
+    // `resource_conflict` deferral clears only once `record_intent`
+    // commits the intent below.
+    if work.terminal_intent.is_some() {
+        return Ok(RepublishMint::Unauthorized);
+    }
     if !capability_held(tx, &work.binding.repository.host, &HostCapability::PushRef)? {
         return Ok(RepublishMint::Unauthorized);
     }

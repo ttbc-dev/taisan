@@ -112,7 +112,7 @@ coordinator actually submits — which is why no decoy works are needed
 to replay a recording under a different work id or installation
 identity — and the `work_id` literal binds `{work_id}` tokens in the
 rendered change-request body's trailing `work: w-N` line to that same
-submitted work id. A `gitref:` bindresolves lazily on first use and is cached for the rest of the run:
+submitted work id. A `gitref:` bind resolves lazily on first use and is cached for the rest of the run:
 the recorded contract is one push per bound ref, so a scenario that
 force-updates the work branch mid-run is outside what the replay can
 express.
