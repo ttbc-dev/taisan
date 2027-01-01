@@ -353,6 +353,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     line,
                 )
             {
+                if !thread.comments_complete {
+                    return Err(ApiError::Unknown {
+                        reason: "matched finding thread comment listing is truncated".into(),
+                        deadline_cut: None,
+                    });
+                }
                 return Ok(Some(thread));
             }
             if !thread.comments_complete {
@@ -565,7 +571,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     }
 
     fn supports(action: &HostAction) -> bool {
-        Self::declared_capabilities().contains(&Self::capability_for(action))
+        let declared = Self::declared_capabilities();
+        if matches!(action, HostAction::OutdateReviewFinding { .. }) {
+            return declared.contains(&"thread_resolve") && declared.contains(&"thread_reply");
+        }
+        declared.contains(&Self::capability_for(action))
     }
 
     /// Whether the capability-report `support` axis can honestly claim
@@ -7439,6 +7449,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 } else {
                     unresolved_body
                 };
+                let resolved_effect =
+                    (resolved_by_own && fresh.head_sha == head.object).then(|| {
+                        NormalizedEffectFact::ThreadResolved {
+                            change: change.clone(),
+                            thread_id: thread_id.clone(),
+                            target: DiffTarget {
+                                change: change.clone(),
+                                head: head.clone(),
+                                base: None,
+                                target_revision: None,
+                            },
+                            observed: head.clone(),
+                            relation: RefRelation::Equal,
+                        }
+                    });
                 match self.client.reply_on_thread(
                     &intent.repository,
                     &thread_id,
@@ -7501,19 +7526,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             reply_id: reply.reply_id.clone(),
                             body_digest,
                         }];
-                        if resolved_by_own && fresh.head_sha == head.object {
-                            effects.push(NormalizedEffectFact::ThreadResolved {
-                                change: change.clone(),
-                                thread_id: thread_id.clone(),
-                                target: DiffTarget {
-                                    change: change.clone(),
-                                    head: head.clone(),
-                                    base: None,
-                                    target_revision: None,
-                                },
-                                observed: head.clone(),
-                                relation: RefRelation::Equal,
-                            });
+                        if let Some(effect) = resolved_effect.clone() {
+                            effects.push(effect);
                         }
                         self.ingest(
                             store,
@@ -7528,25 +7542,32 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         )?;
                     }
                     Err(ApiError::Refused { reason }) => {
+                        // A definite reply refusal after a confirmed
+                        // resolution records the already-applied
+                        // resolution effect on the failed receipt: the
+                        // remote side effect happened and must stay
+                        // auditable, never misstated as absent.
+                        let effects = resolved_effect.into_iter().collect();
                         self.ingest(
                             store,
                             config,
                             obs(result(
                                 intent.action_id,
                                 HostActionStatus::Failed { reason },
-                                vec![],
+                                effects,
                             )),
                             now,
                         )?;
                     }
                     Err(ApiError::Unknown { reason, .. }) => {
+                        let effects = resolved_effect.into_iter().collect();
                         self.ingest(
                             store,
                             config,
                             obs(result(
                                 intent.action_id,
                                 HostActionStatus::Unknown { reason },
-                                vec![],
+                                effects,
                             )),
                             now,
                         )?;

@@ -8646,3 +8646,44 @@ fn verified_fixed_truncated_or_ambiguous_reply_listing_stays_indeterminate() {
         }));
     }
 }
+
+/// #936 — when thread resolution succeeds and the reply is definitively
+/// refused, the failed receipt still records the already-applied
+/// ThreadResolved effect instead of misstating the remote as untouched.
+#[test]
+fn verified_fixed_reply_refusal_after_resolution_records_the_resolution_effect() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "vf-partial");
+    let key = workloop_core::publication::finding_key_for_source_key("src/lib.rs:10:bug");
+    let marker = "wl-review-verified-fixed-partial";
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter.client_mut().add_thread_comment(
+        "th-1",
+        "root-1",
+        "pub-agent",
+        &verified_fixed_marker_body(&key, "head-0"),
+    );
+    adapter
+        .client_mut()
+        .refuse_next("reply_on_thread", "reply refused");
+    let (action, _, _) = outdate_action(&change, &head, &key, marker);
+    let action_id = insert_intent(&store, &work_id, action);
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+
+    assert!(matches!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Failed { .. }
+    ));
+    assert!(
+        intent_status_effects(&store, &action_id)
+            .iter()
+            .any(|effect| { matches!(effect, NormalizedEffectFact::ThreadResolved { .. }) })
+    );
+    let thread = adapter.client_mut().thread("th-1").expect("thread");
+    assert!(thread.resolved, "the resolution really landed");
+    assert_eq!(thread.comments.len(), 1, "no reply landed");
+}

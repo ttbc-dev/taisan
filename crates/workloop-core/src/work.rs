@@ -17180,6 +17180,19 @@ pub(crate) fn record_intent(
         // never record an unauthorized intent.
         return Ok(None);
     }
+    // A combined action needs every capability whose operation it
+    // performs: the verified-fixed lifecycle resolves AND replies, so
+    // ThreadReply is gated even though the primary capability is
+    // ThreadResolve.
+    if matches!(action, HostAction::OutdateReviewFinding { .. })
+        && !capability_held(
+            tx,
+            &work.binding.repository.host,
+            &HostCapability::ThreadReply,
+        )?
+    {
+        return Ok(None);
+    }
     let clears_deferral = matches!(
         &action,
         HostAction::PushRef { .. } | HostAction::OpenChangeRequest { .. }

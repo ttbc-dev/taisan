@@ -634,3 +634,62 @@ fn superseding_a_pending_verdict_retires_its_verified_fixed_actions() {
         .expect("pass row");
     assert_eq!(superseded.state, PublicationState::Superseded);
 }
+
+#[test]
+fn verified_fixed_action_is_not_minted_without_the_thread_reply_capability() {
+    let store = store();
+    let (work, _) = submit(&store, "vf-no-reply-cap");
+    // Grant ThreadResolve but withhold ThreadReply: the combined action
+    // requires both, so no lifecycle intent may be recorded.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: [
+                    HostCapability::ReviewFeedback,
+                    HostCapability::CommentWrite,
+                    HostCapability::ThreadResolve,
+                ]
+                .into_iter()
+                .map(|capability| CapabilityEntry {
+                    capability,
+                    support: CapabilityState::Supported,
+                    authorization: CapabilityState::Authorized,
+                })
+                .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    seal(
+        &store,
+        &work,
+        "head-1",
+        vec![occurrence("f-1", Some("src/lib.rs:10"))],
+    );
+    let prior = publications(&store, &work).remove(0);
+    deliver(&store, &work, &prior);
+    emit_diff(
+        &store,
+        &work,
+        "head-1",
+        "head-2",
+        "src/lib.rs",
+        "@@ -8,5 +8,4 @@\n line8\n line9\n-line10 old\n line11\n line12\n",
+    );
+    seal(&store, &work, "head-2", vec![]);
+    let rows = publications(&store, &work);
+    let next = rows
+        .iter()
+        .find(|row| row.head == rev("head-2"))
+        .expect("head-2 row");
+    assert_eq!(next.reconciled_counts.verified_fixed, 1);
+    assert!(lifecycle_actions(&store).is_empty());
+}

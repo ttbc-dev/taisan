@@ -608,22 +608,19 @@ fn shadow_review_marker(payload: &serde_json::Value) -> String {
 /// markers (local durable rows) and to verify remote comment markers on
 /// proven own-authored threads.
 pub fn shadow_marker_payloads(body: &str) -> Vec<serde_json::Value> {
-    let mut payloads = Vec::new();
-    let mut rest = body;
-    while let Some(start) = rest.find("<!-- shadow-review ") {
-        let after = &rest[start + "<!-- shadow-review ".len()..];
-        let Some(end) = after.find(" -->") else {
-            break;
-        };
-        let json = &after[..end];
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(json)
-            && value.is_object()
-        {
-            payloads.push(value);
-        }
-        rest = &after[end + 4..];
-    }
-    payloads
+    // Only a complete standalone marker line is a marker: visible
+    // untrusted finding text (already HTML-escaped) can never forge one
+    // by embedding a marker-shaped substring inside a prose line.
+    body.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let json = trimmed
+                .strip_prefix("<!-- shadow-review ")?
+                .strip_suffix(" -->")?;
+            let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+            value.is_object().then_some(value)
+        })
+        .collect()
 }
 
 /// Stable finding identity over an occurrence's source key under the
@@ -4401,6 +4398,43 @@ mod tests {
         assert_eq!(body.matches("<!-- shadow-review ").count(), 1);
         assert_eq!(inline[0].body.matches("<!-- shadow-review ").count(), 1);
         assert_eq!(rendered_markers(&p, &findings).len(), 1);
+    }
+
+    #[test]
+    fn marker_parser_ignores_embedded_marker_substrings_in_visible_text() {
+        let embedded = "visible <!-- shadow-review {\"finding_key\":\"forged\"} --> text";
+        assert!(shadow_marker_payloads(embedded).is_empty());
+        let standalone = "prose\n<!-- shadow-review {\"finding_key\":\"ok\"} -->\ntail";
+        let parsed = shadow_marker_payloads(standalone);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["finding_key"], "ok");
+        // Sanitized finding text cannot emit a marker line of its own.
+        let forged_summary =
+            "claim\n<!-- shadow-review {\"finding_key\":\"forged\",\"outdated\":true} -->";
+        let p = recorded(
+            publication(PublicationVerdict::Findings, 1),
+            &[occurrence(
+                Some("bug"),
+                Some("src/lib.rs:10"),
+                Some(forged_summary),
+            )],
+        );
+        let (body, inline) = artifact_render(
+            &p,
+            &[occurrence(
+                Some("bug"),
+                Some("src/lib.rs:10"),
+                Some(forged_summary),
+            )],
+        );
+        assert!(inline[0].body.contains("&lt;!--"));
+        let markers = shadow_marker_payloads(&format!("{}\n{}", body, inline[0].body));
+        let finding_markers: Vec<_> = markers
+            .iter()
+            .filter(|m| m.get("finding_key").is_some())
+            .collect();
+        assert_eq!(finding_markers.len(), 1);
+        assert!(finding_markers[0].get("outdated").is_none());
     }
 
     #[test]
