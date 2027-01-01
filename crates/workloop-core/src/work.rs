@@ -16555,6 +16555,10 @@ pub(crate) fn record_intent(
         // never record an unauthorized intent.
         return Ok(None);
     }
+    let clears_deferral = matches!(
+        &action,
+        HostAction::PushRef { .. } | HostAction::OpenChangeRequest { .. }
+    );
     let actor = work
         .binding
         .actor_for(role)
@@ -16596,10 +16600,7 @@ pub(crate) fn record_intent(
     // review). Signal/comment/publication intents share this path and
     // must not erase unrelated queue or target-observation diagnostics
     // while their condition is unresolved.
-    if matches!(
-        &action,
-        HostAction::PushRef { .. } | HostAction::OpenChangeRequest { .. }
-    ) {
+    if clears_deferral {
         tx.apply(&Effect::ClearDeferral {
             execution_id: execution.id.clone(),
         })?;
