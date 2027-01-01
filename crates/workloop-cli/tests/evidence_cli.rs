@@ -93,6 +93,8 @@ fn populate(db: &Path) {
         provenance: WorkProvenance::Lane,
         created_seq: 0,
         change_binding: None,
+        terminal_intent: None,
+        terminal_intent_seq: None,
     };
     let spec = SpecSnapshot {
         work_id: work.id.clone(),
@@ -121,6 +123,7 @@ fn populate(db: &Path) {
         state: ExecutionState::Running,
         waiting_reason: None,
         desired_action: None,
+        stop_cause: None,
         terminal_code: None,
         pause_reason: None,
         repair_prerequisites: vec![],
@@ -149,6 +152,7 @@ fn populate(db: &Path) {
         paused_seconds_total: 0,
         next_role: None,
         resume_note: None,
+        paused_waiting_reason: None,
     };
     let effects = vec![
         Effect::InsertWork {
@@ -235,6 +239,7 @@ fn populate(db: &Path) {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         },
         Effect::InsertRoundJudgment {
@@ -679,6 +684,8 @@ fn append_plan_artifact(db: &Path) -> (String, String) {
         provenance: WorkProvenance::Lane,
         created_seq: 0,
         change_binding: None,
+        terminal_intent: None,
+        terminal_intent_seq: None,
     };
     store
         .append_event(

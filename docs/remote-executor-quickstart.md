@@ -316,6 +316,13 @@ record (fixture adapter — no model, no GitHub). Notes:
   A permanently-refused collection settles the Execution `failed`
   (`collection_limit_exceeded`) — recovery is a bound change plus
   `retry`, not an in-place repair.
+- `endpoint.max_concurrent_invocations` is optional (#696): the
+  execution-slot count the endpoint admits across live Worker and
+  `verify-task/1` invocations at once — `1` when absent (the pre-#696
+  single-slot semantics), `0` refused at the boundary. The endpoint's
+  own `endpoint.toml` `max_concurrent_invocations` should match: the
+  sealed binding's bound drives the coordinator's slot probe, while
+  the endpoint enforces its configured count on every start.
 - The `selector` section in the example enables deterministic
   `propose --snapshot` admission (§6); omit it to refuse selector
   admission.
@@ -473,12 +480,32 @@ accept the `conflicting_replay` pause and resume after archiving.
 each):
 
 - A remote `start` can be refused `input_invalid` or `limit_exceeded`
-  on first dispatch — the endpoint's describe-probe has a ~5 s bound
-  and the endpoint holds a single execution slot whose release can lag
+  on first dispatch — the endpoint's describe-probe is bounded by the
+  shared describe budget (10 s per-attempt inner sub-probe budget plus
+  bounded timeout retries, teardown, and spawn margin;
+  `workloop-core::describe_budget`, #862/#810)
+  and the endpoint holds a bounded execution-slot pool (one slot by
+  default; `max_concurrent_invocations`, #696) whose release can lag
   the collection acknowledgement. `resume` redispatches cleanly.
 - The coordinator's local git mirror must observe a produced head
   before review mints; a `placement_unavailable`/`stale` pause on the
   review mint is cured by `git -C <mirror> fetch origin` + `resume`.
+  Local writer workspace preparation refreshes a missing base,
+  produced commit, or conflict target from the mirror's `origin`
+  automatically (one bounded refresh pass: 30 s fetch ceiling, 160 s
+  per-mirror lock wait, 5 s per local check, #848), so conflict-repair
+  Fix launches no longer need that manual fetch; a failed or skipped
+  refresh now surfaces its stage and a bounded credential-free detail
+  (a git error excerpt or timeout reason when a fetch fails, or the
+  bounded skip reason for lock contention/unconfigured origin) in the
+  launch refusal (#867).
+  A Work's first Coding
+  request resolves its immutable base from the refreshed target ref and
+  moves the mirror `HEAD` to that commit (#869), and later Coding
+  requests for that Work reuse the recorded base, so a stale detached
+  mirror no longer pins new works to an old commit; the remote
+  export/review mint path still requires the mirror to already carry
+  the produced head.
 - On Endpoint A (the Lima guest) the executor is a manual process —
   restart `taisan-executor serve` on the staged binary before any
   guest-bound dispatch and note the fresh incarnation id.
@@ -641,8 +668,9 @@ order is load-bearing:
 
 ## 11. Non-claims
 
-- One endpoint, one coordinator, one execution slot — no multi-tenancy,
-  pooling, provisioning, or discovery. Additional endpoints are separate
+- One endpoint, one coordinator, one bounded execution-slot pool
+  (a single slot by default) — no multi-tenancy, pooling,
+  provisioning, or discovery. Additional endpoints are separate
   installations, not this contract.
 - The vz/Lima recipe is measured on one arm64 Mac only; Intel-Mac and
   Linux-host numbers are unverified absences, not claims.

@@ -147,6 +147,12 @@ pub struct IdentityRead {
     pub host_instance: String,
     /// Repository stable id the observation is pinned to, from config.
     pub repository: String,
+    /// The role binding's credential slot reference (`kind:name`), when
+    /// the binding names one. A reference, never a value: the probe
+    /// resolves it against its own providers so the read authenticates
+    /// under the same credential the publish path will. `None` and the
+    /// `default` slot both mean the transport's ambient identity (#321).
+    pub credential_ref: Option<String>,
 }
 
 /// What a remote identity read observed for one bound actor: the actor
@@ -228,6 +234,11 @@ pub struct CapabilityRead {
     pub host_instance: String,
     /// Repository stable id the read is pinned to, from config.
     pub repository: String,
+    /// The role binding's credential slot reference (`kind:name`), when
+    /// the binding names one — resolved by the probe so the grant axis
+    /// reads the same credential the publish path will. `None` and the
+    /// `default` slot both mean the transport's ambient identity (#321).
+    pub credential_ref: Option<String>,
     /// Required capability names for this role; the answer must carry
     /// one status per name.
     pub capabilities: Vec<String>,

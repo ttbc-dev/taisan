@@ -1157,13 +1157,13 @@ fn an_empty_blob_with_an_inconsistent_descriptor_is_corrupt() {
             "empty-size-mismatch",
             6_u64,
             sha256_hex("artifact-v1", b""),
-            "declared size disagrees with the produced blob",
+            "declared size disagrees with the artifact body",
         ),
         (
             "empty-digest-mismatch",
             0_u64,
             sha256_hex("artifact-v1", b"RESULT"),
-            "claimed digest disagrees with the produced blob",
+            "claimed digest disagrees with the artifact body",
         ),
     ];
     for (tag, bytes, claimed_sha256, expected_reason) in cases {

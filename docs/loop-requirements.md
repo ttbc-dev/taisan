@@ -964,7 +964,7 @@ Planned proof: lose a whole tick — pending intents remain owed and drain on th
 
 ## R231
 
-One-shot deadline-bounded read-only probe — `check`/diagnose-style commands are read-only and their verdicts never feed dispatch.
+One-shot deadline-bounded probe — `check`/diagnose-style commands write nothing to the store or remote state (the probe stage's evidence maintenance in the config and state root is `check`'s only write surface) and their verdicts never feed dispatch.
 
 Clause: [command surface](execution-loop.md#command-surface); [installation config](installation-config.md#setup-contract). Suite: LP-07, cited CF suite.
 

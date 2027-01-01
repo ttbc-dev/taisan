@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
-use workloop_core::domain::{ExecutionId, InvocationId, InvocationRole, sha256_hex};
+use workloop_core::domain::{
+    ExecutionId, InvocationId, InvocationRole, ProcessIdentity, sha256_hex,
+};
 use workloop_core::executor::{
     CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1,
     ExecutorIdentity, ExecutorReceiptV1, ExecutorTransferV1, OperationKind, TransferItemV1,
@@ -31,7 +33,7 @@ use workloop_executor::adapter::RemoteExecutor;
 use workloop_executor::auth::CredentialDelivery;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
 use workloop_executor::service::ExecutorService;
-use workloop_executor::state::EndpointState;
+use workloop_executor::state::{EndpointState, OpRecord, ProcessRecord, StopProof};
 
 const INSTALLATION: &str = "inst-fixture";
 const ENDPOINT: &str = "ep-fixture";
@@ -118,6 +120,7 @@ fn endpoint_config(dir: &Path) -> EndpointConfig {
         max_clock_offset_ms: 0,
         max_one_way_delay_ms: 0,
         max_state_bytes: 256 * 1024 * 1024,
+        max_concurrent_invocations: 1,
         verification: None,
         worker_model_api_hosts: Vec::new(),
     }
@@ -471,6 +474,1735 @@ fn full_lifecycle_over_one_session() {
 }
 
 // ---------------------------------------------------------------------
+// #888: durable invocation lifecycle evidence
+// ---------------------------------------------------------------------
+
+fn lifecycle_prepare(
+    fx: &Fixture,
+    body: &[u8],
+    op: &str,
+    config: &serde_json::Value,
+) -> ExecutorReceiptV1 {
+    issue_v2(
+        &fx.service,
+        body,
+        op,
+        OperationKind::Prepare,
+        json!({
+            "launch_config": config,
+            "launch_config_digest": launch_config_digest_of(config),
+            "items": [{
+                "item_id": "request",
+                "dest": "request",
+                "path": "",
+                "digest": item_content_digest(body),
+                "bytes": body.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(body),
+            }]
+        }),
+    )
+    .expect("prepare receipt")
+}
+
+fn lifecycle_start(
+    fx: &Fixture,
+    body: &[u8],
+    op: &str,
+    config: &serde_json::Value,
+    prepared: &ExecutorReceiptV1,
+) -> ExecutorReceiptV1 {
+    issue_v2(
+        &fx.service,
+        body,
+        op,
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(config),
+        }),
+    )
+    .expect("start receipt")
+}
+
+#[test]
+fn normal_completion_persists_lifecycle_evidence_and_retains_it_after_ack() {
+    let fx = fixture("lifecycle-normal");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    assert_eq!(prepared.result["status"], "prepared");
+    assert_eq!(
+        prepared.result["lifecycle"]["phase"], "prepared",
+        "prepare persists the initial durable lifecycle snapshot"
+    );
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let lc = started.result["lifecycle"]
+        .as_object()
+        .expect("start receipt carries lifecycle evidence");
+    assert_eq!(lc["format_version"], "taisan.invocation.lifecycle/1");
+    assert_eq!(lc["request_id"], REQUEST_ID);
+    assert_eq!(lc["invocation_id"], INVOCATION_ID);
+    assert_eq!(lc["execution_id"], EXECUTION_ID);
+    assert_eq!(lc["role"], "coding");
+    assert_eq!(lc["phase"], "running");
+    assert_eq!(lc["observer"]["kind"], "executor");
+    assert!(lc["process"]["leader_pid"].as_i64().is_some());
+    assert!(lc["started_at_unix_seconds"].as_i64().is_some());
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    std::fs::write(request_dir.join("out/runtime.log"), b"log line\n").unwrap();
+    fx.port.exit_all(0);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["phase"], "stopped");
+    assert_eq!(lc["termination"]["exit_status"]["state"], "exited");
+    assert_eq!(lc["termination"]["exit_status"]["code"], 0);
+    assert_eq!(lc["termination"]["timeout"]["state"], "not_timed_out");
+    assert_eq!(lc["report"]["state"], "present");
+    assert_eq!(lc["log"]["state"], "present");
+    assert_eq!(
+        lc["artifact"]["state"]["state"], "missing",
+        "a writable run with no handoff member records artifact custody missing, never success"
+    );
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"process_spawned"));
+    assert!(kinds.contains(&"process_exited"));
+    assert!(kinds.contains(&"stop_proof_committed"));
+
+    let proof = stopped.receipt_digest.clone();
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(collected.result["status"], "collected");
+    assert_eq!(collected.result["lifecycle"]["phase"], "collected");
+    assert_eq!(
+        collected.result["lifecycle"]["collection"]["state"],
+        "collected"
+    );
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue_v2(
+        &fx.service,
+        &body,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("acknowledge");
+    assert_eq!(ack.result["status"], "acknowledged");
+    assert_eq!(ack.result["lifecycle"]["phase"], "acknowledged");
+    assert_eq!(
+        ack.result["lifecycle"]["collection"]["state"],
+        "acknowledged"
+    );
+    // Lifecycle metadata survives body reclamation and re-verifies on read.
+    assert!(!request_dir.join("out").exists());
+    assert!(request_dir.join("lifecycle.json").exists());
+    let persisted = fx.state.lifecycle(REQUEST_ID).unwrap().expect("lifecycle");
+    assert_eq!(persisted.validate(), Ok(()));
+    assert_eq!(
+        persisted.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Acknowledged
+    );
+}
+
+#[test]
+fn abnormal_termination_distinguishes_worker_exit_from_absent_report_and_artifact() {
+    let fx = fixture("lifecycle-abnormal");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    fx.port.exit_all(7);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["phase"], "stopped");
+    assert_eq!(lc["termination"]["exit_status"]["state"], "exited");
+    assert_eq!(lc["termination"]["exit_status"]["code"], 7);
+    assert_eq!(lc["report"]["state"], "absent");
+    assert_eq!(lc["log"]["state"], "absent");
+    assert_eq!(lc["artifact"]["state"]["state"], "missing");
+    assert_eq!(lc["artifact"]["handoff"]["state"], "absent");
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"process_exited"));
+    assert!(kinds.contains(&"report_absent_at_exit"));
+
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(collected.result["status"], "incomplete");
+    assert_eq!(collected.result["reason"], "collection_incomplete");
+    assert_eq!(
+        collected.result["lifecycle"]["collection"]["state"],
+        "incomplete"
+    );
+    assert_eq!(
+        collected.result["lifecycle"]["report"]["state"], "absent",
+        "missing evidence is never filled in by collection"
+    );
+}
+
+#[test]
+fn timeout_termination_is_recorded_as_timeout_with_explicit_unknown_exit() {
+    let fx = fixture("lifecycle-timeout");
+    let deadline = now_seconds() + 2;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    assert_eq!(stopped.result["proof"]["manner"], "signaled");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["termination"]["timeout"]["state"], "timed_out");
+    assert_eq!(
+        lc["termination"]["exit_status"]["state"], "unknown",
+        "a signaled leader exposes exit status as explicit unknown, never a fabricated code"
+    );
+    assert_eq!(lc["interruption"]["state"], "deadline_enforced");
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"deadline_enforced"));
+    assert!(kinds.contains(&"stop_proof_committed"));
+}
+
+#[test]
+fn executor_restart_during_an_invocation_is_recorded_without_losing_prior_evidence() {
+    let dir = test_dir("lifecycle-restart");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let old_incarnation = fx.service.incarnation().to_string();
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port.clone()))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let lifecycle = fx
+        .state
+        .lifecycle(REQUEST_ID)
+        .unwrap()
+        .expect("lifecycle survives restart");
+    match &lifecycle.interruption {
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart {
+            previous_incarnation_id,
+            observer_incarnation_id,
+            ..
+        } => {
+            assert_eq!(previous_incarnation_id, &old_incarnation);
+            assert_eq!(observer_incarnation_id, restarted.incarnation());
+        }
+        other => panic!("expected executor restart interruption, got {other:?}"),
+    }
+    let kinds: Vec<String> = lifecycle
+        .milestones
+        .iter()
+        .map(|m| format!("{:?}", m.kind))
+        .collect();
+    assert!(kinds.iter().any(|k| k == "ProcessSpawned"));
+    assert!(kinds.iter().any(|k| k == "ExecutorRestartObserved"));
+    assert!(
+        lifecycle
+            .process
+            .as_ref()
+            .and_then(|p| p.leader_pid)
+            .is_some(),
+        "the pre-restart process identity is preserved"
+    );
+}
+
+/// #888 shadow: a crash between the durable spawn ProcessRecord and
+/// the post-launch lifecycle write leaves lifecycle evidence at
+/// Starting with no process identity. The next executor incarnation's
+/// restart sweep must restore that identity from the already-durable
+/// ProcessRecord instead of leaving the evidence process-less.
+#[test]
+fn restart_recovery_restores_spawned_process_identity_into_lifecycle() {
+    let dir = test_dir("lifecycle-restart-process-recovery");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let old_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    assert_eq!(prepared.result["status"], "prepared");
+
+    // Crash point: start intent committed (`live_unknown`) and the
+    // durable spawn ProcessRecord written, but lifecycle evidence is
+    // still Starting without the process identity because the service
+    // died before its post-launch update.
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    let now = now_seconds();
+    workloop_executor::lifecycle::update(&fx.state, &record, &old_incarnation, now, |lc| {
+        workloop_executor::lifecycle::note_start_intent(lc, now);
+    })
+    .unwrap();
+    record.state = "live_unknown".into();
+    fx.state.put_request(&record).unwrap();
+    let identity_digest = "i".repeat(64);
+    let process = ProcessRecord {
+        evidence_ref: "proc-fixture-recovery".into(),
+        identity_digest: identity_digest.clone(),
+        leader: ProcessIdentity {
+            pid: 4242,
+            started_at: "lstart-4242".into(),
+            pgid: Some(4242),
+        },
+        descendants: vec![],
+        snapshot_digest: "s".repeat(64),
+        leader_exit_code: None,
+        local_deadline_unix_ms: deadline * 1000,
+    };
+    fx.state.put_process(REQUEST_ID, &process).unwrap();
+    let before_restart = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before_restart.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Starting
+    );
+    assert!(before_restart.process.is_none());
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let lifecycle = fx
+        .state
+        .lifecycle(REQUEST_ID)
+        .unwrap()
+        .expect("lifecycle survives restart");
+    let recovered = lifecycle
+        .process
+        .as_ref()
+        .expect("restart recovery restores the durable ProcessRecord identity");
+    assert_eq!(
+        recovered.evidence_ref.as_deref(),
+        Some("proc-fixture-recovery")
+    );
+    assert_eq!(recovered.leader_pid, Some(4242));
+    assert_eq!(recovered.leader_started_at.as_deref(), Some("lstart-4242"));
+    assert_eq!(recovered.leader_pgid, Some(4242));
+    assert_eq!(
+        recovered.identity_digest.as_deref(),
+        Some(identity_digest.as_str())
+    );
+    assert_eq!(recovered.descendant_count, 0);
+    assert!(matches!(
+        lifecycle.interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart { .. }
+    ));
+    assert_eq!(
+        lifecycle.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: restarted.incarnation().to_string(),
+        },
+        "restart recovery stamps the serving incarnation as observer"
+    );
+    let kinds: Vec<String> = lifecycle
+        .milestones
+        .iter()
+        .map(|m| format!("{:?}", m.kind))
+        .collect();
+    assert!(kinds.iter().any(|k| k == "ExecutorRestartObserved"));
+}
+
+/// #888 shadow: a terminal lifecycle snapshot whose process identity
+/// was lost by a failed diagnostic write must still be repaired from
+/// the durable ProcessRecord on restart, without regressing its
+/// settled phase, interruption, or milestone history.
+#[test]
+fn restart_recovery_repairs_terminal_lifecycle_process_identity() {
+    let dir = test_dir("lifecycle-terminal-process-repair");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let old_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    assert_eq!(prepared.result["status"], "prepared");
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    record.state = "stopped".into();
+    fx.state.put_request(&record).unwrap();
+    let identity_digest = "i".repeat(64);
+    let process = ProcessRecord {
+        evidence_ref: "proc-terminal-repair".into(),
+        identity_digest,
+        leader: ProcessIdentity {
+            pid: 5252,
+            started_at: "lstart-5252".into(),
+            pgid: Some(5252),
+        },
+        descendants: vec![],
+        snapshot_digest: "s".repeat(64),
+        leader_exit_code: Some(Some(0)),
+        local_deadline_unix_ms: deadline * 1000,
+    };
+    fx.state.put_process(REQUEST_ID, &process).unwrap();
+    let now = now_seconds();
+    let out_dir = fx.state.request_path(REQUEST_ID).join("out");
+    workloop_executor::lifecycle::update(&fx.state, &record, &old_incarnation, now, |lc| {
+        workloop_executor::lifecycle::note_stopped(lc, &out_dir, "exit", Some(0), now);
+    })
+    .unwrap();
+    let before_restart = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before_restart.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+    assert!(before_restart.process.is_none());
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let lifecycle = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    let repaired = lifecycle
+        .process
+        .as_ref()
+        .expect("terminal restart recovery restores durable process identity");
+    assert_eq!(
+        repaired.evidence_ref.as_deref(),
+        Some("proc-terminal-repair")
+    );
+    assert_eq!(repaired.leader_pid, Some(5252));
+    assert_eq!(lifecycle.phase, before_restart.phase);
+    assert_eq!(lifecycle.interruption, before_restart.interruption);
+    assert_eq!(lifecycle.milestones, before_restart.milestones);
+    assert_eq!(
+        lifecycle.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: restarted.incarnation().to_string(),
+        },
+        "terminal repair stamps the serving incarnation as observer"
+    );
+}
+
+/// #888 shadow: a durable stop proof is terminal lifecycle authority.
+/// Observe/stop replay and restart must repair a crash window where
+/// `put_stop_proof` landed before `note_stopped`, converging to
+/// Stopped instead of returning with nonterminal lifecycle or later
+/// marking the proved request Interrupted.
+#[test]
+fn durable_stop_proof_repairs_unsettled_lifecycle_on_replay_and_restart() {
+    let fx = fixture("lifecycle-stopproof-replay");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    let process = fx.state.process(REQUEST_ID).unwrap().unwrap();
+    let proof = StopProof {
+        manner: "exit".into(),
+        leader_identity_digest: process.identity_digest.clone(),
+        snapshot_digest: process.snapshot_digest.clone(),
+        incarnation_id: record.bound_incarnation_id.clone(),
+        proven_at_unix_seconds: now_seconds(),
+        proving_operation_id: "op-unsettled-proof".into(),
+        proof_digest: "p".repeat(64),
+    };
+    fx.state.put_stop_proof(REQUEST_ID, &proof).unwrap();
+    assert_ne!(
+        fx.state.lifecycle(REQUEST_ID).unwrap().unwrap().phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+
+    let observed = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe-repair",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(observed.result["status"], "stopped");
+    let lifecycle = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        lifecycle.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped,
+        "durable stop-proof replay repairs nonterminal lifecycle evidence"
+    );
+    assert!(matches!(
+        lifecycle.interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::StopProven { .. }
+    ));
+    assert!(
+        lifecycle.milestones.iter().any(|m| m.kind
+            == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted)
+    );
+
+    // Restart variant: the durable proof must win over restart marking.
+    let dir = test_dir("lifecycle-stopproof-restart");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx2 = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let old_incarnation = fx2.service.incarnation().to_string();
+    let prepared = lifecycle_prepare(&fx2, &body, "op-prepare", &launch);
+    fx2.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx2, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let record = fx2.state.request(REQUEST_ID).unwrap().unwrap();
+    let process = fx2.state.process(REQUEST_ID).unwrap().unwrap();
+    let proof = StopProof {
+        manner: "exit".into(),
+        leader_identity_digest: process.identity_digest.clone(),
+        snapshot_digest: process.snapshot_digest.clone(),
+        incarnation_id: record.bound_incarnation_id.clone(),
+        proven_at_unix_seconds: now_seconds(),
+        proving_operation_id: "op-unsettled-proof".into(),
+        proof_digest: "p".repeat(64),
+    };
+    fx2.state.put_stop_proof(REQUEST_ID, &proof).unwrap();
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    let lifecycle = fx2.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        lifecycle.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped,
+        "restart repairs from the durable stop proof instead of marking Interrupted"
+    );
+    assert!(
+        !matches!(
+            lifecycle.interruption,
+            workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart { .. }
+        ),
+        "no ExecutorRestart interruption overrides durable stop proof"
+    );
+    assert!(
+        lifecycle.milestones.iter().any(|m| m.kind
+            == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted)
+    );
+    assert_eq!(
+        lifecycle.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: restarted.incarnation().to_string(),
+        },
+        "stop-proof repair on a restarted endpoint stamps the serving incarnation"
+    );
+    assert_eq!(
+        lifecycle.bound_incarnation_id.as_deref(),
+        Some(old_incarnation.as_str()),
+        "the binding keeps the replaced incarnation while the observer advances"
+    );
+
+    // The repaired snapshot rides a receipt emitted by the restarted
+    // incarnation, so the coordinator's observer==responder binding
+    // accepts it instead of dropping the crash-window repair.
+    let command = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: INSTALLATION.into(),
+            endpoint_id: ENDPOINT.into(),
+            endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+            bound_incarnation_id: old_incarnation.clone(),
+            request_id: REQUEST_ID.into(),
+            invocation_id: INVOCATION_ID.into(),
+            request_digest: sha256_hex("taisan.test.request", &body),
+        },
+        "op-observe-restarted",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("restarted observe command seals");
+    let receipt = issue_command(&restarted, &command).expect("restarted observe receipt");
+    assert_eq!(receipt.responder_incarnation_id, restarted.incarnation());
+    assert_eq!(
+        receipt.result["lifecycle"]["observer"]["incarnation_id"].as_str(),
+        Some(restarted.incarnation()),
+        "the receipt carries the repaired Stopped evidence under the responding incarnation"
+    );
+    assert_eq!(receipt.result["lifecycle"]["phase"], "stopped");
+    assert_eq!(
+        receipt.result["lifecycle"]["bound_incarnation_id"].as_str(),
+        Some(old_incarnation.as_str())
+    );
+}
+
+/// #888 shadow: even when the durable lifecycle snapshot still carries
+/// the dead incarnation as observer (a terminal record that restart
+/// recovery does not rewrite), the receipt emitted by the restarted
+/// incarnation stamps its own observer identity on the attached
+/// snapshot so the coordinator's observer==responder binding accepts it.
+#[test]
+fn restarted_receipt_stamps_observer_on_unrepaired_terminal_record() {
+    let dir = test_dir("lifecycle-receipt-observer-stamp");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let old_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    assert_eq!(prepared.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    record.state = "stopped".into();
+    fx.state.put_request(&record).unwrap();
+    let now = now_seconds();
+    let out_dir = fx.state.request_path(REQUEST_ID).join("out");
+    workloop_executor::lifecycle::update(&fx.state, &record, &old_incarnation, now, |lc| {
+        workloop_executor::lifecycle::note_stopped(lc, &out_dir, "exit", Some(0), now);
+    })
+    .unwrap();
+    let before_restart = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before_restart.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: old_incarnation.clone(),
+        }
+    );
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let durable = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        durable.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: old_incarnation.clone(),
+        },
+        "the terminal record with an existing process is not rewritten by restart recovery"
+    );
+
+    let command = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: INSTALLATION.into(),
+            endpoint_id: ENDPOINT.into(),
+            endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+            bound_incarnation_id: old_incarnation.clone(),
+            request_id: REQUEST_ID.into(),
+            invocation_id: INVOCATION_ID.into(),
+            request_digest: sha256_hex("taisan.test.request", &body),
+        },
+        "op-observe-unrepaired",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("restarted observe command seals");
+    let receipt = issue_command(&restarted, &command).expect("restarted observe receipt");
+    assert_eq!(receipt.responder_incarnation_id, restarted.incarnation());
+    assert_eq!(
+        receipt.result["lifecycle"]["observer"]["incarnation_id"].as_str(),
+        Some(restarted.incarnation()),
+        "receipt attachment stamps the responding incarnation even without a durable repair"
+    );
+}
+
+/// #888 shadow: leader exit with surviving recorded descendants is
+/// not final exit — absence and artifact custody stay open until all
+/// identities stop, and present output later settles custody.
+#[test]
+fn leader_exit_with_surviving_descendant_does_not_finalize_lifecycle_inventory() {
+    let fx = fixture("lifecycle-surviving-descendant");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+    let descendant = fx.port.adopt_child_in_group(leader, "descendant-writer");
+    fx.port.exit(leader, 0);
+
+    let observed = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe-leader-exit",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(observed.result["status"], "exited");
+    let lc = &observed.result["lifecycle"];
+    assert_eq!(lc["phase"], "exited");
+    assert_eq!(
+        lc["report"]["state"], "not_observed",
+        "absence while recorded descendants still live is not final"
+    );
+    assert_eq!(
+        lc["artifact"]["state"]["state"], "awaiting_worker",
+        "leader exit does not finalize artifact custody Missing"
+    );
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(!kinds.contains(&"report_absent_at_exit"));
+    assert!(!kinds.contains(&"handoff_absent_at_exit"));
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(request_dir.join("out/handoff.json"), b"handoff").unwrap();
+    fx.port.exit(descendant, 0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe-final-exit",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["artifact"]["handoff"]["state"], "present");
+    assert_eq!(
+        lc["artifact"]["state"]["state"], "handoff_observed",
+        "final exit records the present handoff custody"
+    );
+}
+
+#[test]
+fn interrupted_report_write_is_present_not_absent_and_evidence_is_redacted() {
+    let fx = fixture("lifecycle-report-write");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    let partial = br#"{"format_version":"taisan.worker.report/2","secret":"SECRET-TOKEN-888""#;
+    std::fs::write(request_dir.join("out/report.json"), partial).unwrap();
+    fx.port.exit_all(1);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["report"]["state"], "present");
+    assert_eq!(lc["report"]["bytes"], partial.len() as u64);
+    assert_ne!(lc["report"]["state"], "absent");
+    let serialized = serde_json::to_string(lc).unwrap();
+    assert!(
+        !serialized.contains("SECRET-TOKEN-888"),
+        "worker report content never enters lifecycle evidence: {serialized}"
+    );
+    let file = std::fs::read_to_string(request_dir.join("lifecycle.json")).unwrap();
+    assert!(!file.contains("SECRET-TOKEN-888"));
+}
+
+#[test]
+fn duplicate_observe_and_collect_reconciliation_is_idempotent() {
+    let fx = fixture("lifecycle-duplicate");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+
+    let command = ExecutorCommandV1::new(
+        v2_identity(&fx.service, &body),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .unwrap();
+    let first = issue_raw(&fx.service, &command).expect("first observe");
+    let second = issue_raw(&fx.service, &command).expect("replayed observe");
+    assert_eq!(first, second, "replayed receipt bytes stay identical");
+    let stopped = ExecutorReceiptV1::parse(&first).unwrap();
+    let lifecycle_after_stop = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+
+    let collect = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(collect.result["status"], "collected");
+    let lifecycle_after_collect = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    let replayed_collect = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect-2",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("second collect");
+    assert_eq!(
+        replayed_collect.result["collection_id"],
+        collect.result["collection_id"]
+    );
+    let lifecycle_after_replay = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        lifecycle_after_collect.revision, lifecycle_after_replay.revision,
+        "idempotent recollection does not grow lifecycle evidence"
+    );
+    assert!(lifecycle_after_replay.revision >= lifecycle_after_stop.revision);
+}
+
+#[test]
+fn late_stop_request_never_regresses_settled_lifecycle_phase() {
+    let fx = fixture("lifecycle-late-stop");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    assert_eq!(stopped.result["lifecycle"]["phase"], "stopped");
+
+    let late = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop-late",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("late stop");
+    assert_eq!(late.result["status"], "stopped");
+    assert_eq!(
+        late.result["lifecycle"]["phase"], "stopped",
+        "a late stop request must not regress the settled stopped phase"
+    );
+    assert_ne!(
+        late.result["lifecycle"]["interruption"]["state"], "stop_requested",
+        "settled stop interruption is not overwritten by a late request"
+    );
+
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue_v2(
+        &fx.service,
+        &body,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["lifecycle"]["phase"], "acknowledged");
+    let after_ack_stop = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop-after-ack",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop after ack");
+    assert_eq!(
+        after_ack_stop.result["lifecycle"]["phase"], "acknowledged",
+        "a stop after acknowledgement never regresses the settled phase"
+    );
+}
+
+#[test]
+fn known_not_started_launch_refusal_records_refused_phase() {
+    let fx = fixture("lifecycle-refused");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Refused {
+        reason: "no capacity".into(),
+    });
+    let refused = lifecycle_start(&fx, &body, "op-start-1", &config, &prepared);
+    assert_eq!(refused.result["status"], "known_not_started");
+    assert_eq!(
+        refused.result["lifecycle"]["phase"], "refused",
+        "known_not_started is a refused phase, not Prepared"
+    );
+    assert_eq!(
+        refused.result["lifecycle"]["termination"]["exit_status"]["state"],
+        "not_applicable"
+    );
+    assert_eq!(
+        refused.result["lifecycle"]["termination"]["timeout"]["state"],
+        "not_timed_out"
+    );
+    assert!(
+        refused.result["lifecycle"]["milestones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "launch_refused")
+    );
+
+    // A refused launch left the constructed workspace behind; the
+    // retry path rebuilds it from staging (the fixture is uncontained).
+    let _ = std::fs::remove_dir_all(fx.state.request_path(REQUEST_ID).join("workspace"));
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start-2", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    assert_eq!(started.result["lifecycle"]["phase"], "running");
+    assert_eq!(
+        started.result["lifecycle"]["termination"]["exit_status"]["state"], "not_observed",
+        "an admitted retry resets termination evidence for the live process"
+    );
+}
+
+#[test]
+fn worker_planted_out_bundle_never_counts_as_collected_custody() {
+    let fx = fixture("lifecycle-planted-bundle");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    // A worker-planted file at the untrusted out path is never the
+    // executor's retained object bundle.
+    std::fs::write(
+        request_dir.join("out/objects.bundle"),
+        b"untrusted worker bytes",
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    assert_ne!(
+        stopped.result["lifecycle"]["artifact"]["objects_bundle"]["state"],
+        "present"
+    );
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(collected.result["status"], "collected");
+    assert_ne!(
+        collected.result["lifecycle"]["artifact"]["objects_bundle"]["state"], "present",
+        "out/objects.bundle is not the collected bundle"
+    );
+    assert_eq!(
+        collected.result["lifecycle"]["artifact"]["state"]["state"], "missing",
+        "planted out bundle cannot flip artifact custody to collected"
+    );
+}
+
+#[test]
+fn collection_carried_objects_bundle_is_observed_from_request_dir() {
+    use workloop_core::lifecycle_evidence::{
+        ArtifactCustodyState, InvocationLifecycle, LifecycleObserver, OutputEvidence,
+    };
+    let dir = test_dir("lifecycle-bundle-positive");
+    let request_dir = dir.join("req");
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(request_dir.join("out/report.json"), b"report").unwrap();
+    std::fs::write(request_dir.join("out/handoff.json"), b"handoff").unwrap();
+    std::fs::write(request_dir.join("objects.bundle"), b"REAL-BUNDLE").unwrap();
+    // A planted out/objects.bundle is ignored even when the item is carried.
+    std::fs::write(request_dir.join("out/objects.bundle"), b"FAKE-OUT").unwrap();
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: "inc-test".into(),
+        },
+        REQUEST_ID,
+        INVOCATION_ID,
+        Some(EXECUTION_ID.into()),
+        Some("w-fixture".into()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some("inc-test".into()),
+        true,
+        100,
+    );
+    let items = vec![
+        "report.json".to_string(),
+        "handoff.json".to_string(),
+        "objects.bundle".to_string(),
+    ];
+    workloop_executor::lifecycle::note_collection_collected(
+        &mut lifecycle,
+        "col-1",
+        &"d".repeat(64),
+        items.len() as u64,
+        &request_dir,
+        &items,
+        101,
+    );
+    assert_eq!(
+        lifecycle.artifact.objects_bundle,
+        OutputEvidence::Present {
+            bytes: b"REAL-BUNDLE".len() as u64
+        },
+        "the executor-owned request-dir bundle is recorded when the collection carries it"
+    );
+    assert_eq!(lifecycle.report, OutputEvidence::Present { bytes: 6 });
+    assert_eq!(lifecycle.artifact.state, ArtifactCustodyState::Collected);
+
+    // When the collection does not carry the bundle, even an existing
+    // request-dir bundle is not reported as collected custody.
+    let mut without_bundle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: "inc-test".into(),
+        },
+        REQUEST_ID,
+        INVOCATION_ID,
+        Some(EXECUTION_ID.into()),
+        Some("w-fixture".into()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some("inc-test".into()),
+        true,
+        100,
+    );
+    workloop_executor::lifecycle::note_collection_collected(
+        &mut without_bundle,
+        "col-2",
+        &"e".repeat(64),
+        1,
+        &request_dir,
+        &["report.json".to_string()],
+        101,
+    );
+    assert_eq!(
+        without_bundle.artifact.objects_bundle,
+        OutputEvidence::NotObserved,
+        "an un-carried bundle is never observed"
+    );
+    assert_eq!(
+        without_bundle.artifact.state,
+        ArtifactCustodyState::Missing {
+            reason: "collection carried no artifact custody members".into()
+        }
+    );
+}
+
+/// #888 shadow: a corrupt/unwritable lifecycle record is diagnostic
+/// evidence only — it must never turn a start into `unknown` after the
+/// live_unknown intent committed, wedging the single execution slot.
+#[test]
+fn corrupt_lifecycle_evidence_after_prepare_never_blocks_start() {
+    let fx = fixture("lifecycle-corrupt-start");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    assert_eq!(prepared.result["status"], "prepared");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::write(
+        request_dir.join("lifecycle.json"),
+        b"not a sealed lifecycle record",
+    )
+    .unwrap();
+
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(
+        started.result["status"], "started",
+        "a corrupt lifecycle record must not abort the start or wedge live_unknown"
+    );
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "started"
+    );
+    assert!(fx.state.process(REQUEST_ID).unwrap().is_some());
+}
+
+/// The prepare-side sibling: an unwritable lifecycle target is
+/// diagnostic too; the operational binding and prepared receipt must
+/// still commit and start must still launch.
+#[test]
+fn unwritable_lifecycle_evidence_never_blocks_prepare_or_start() {
+    let fx = fixture("lifecycle-unwritable");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("lifecycle.json")).unwrap();
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    assert_eq!(
+        prepared.result["status"], "prepared",
+        "a lifecycle write failure must not change the prepare verdict"
+    );
+    assert!(fx.state.request(REQUEST_ID).unwrap().is_some());
+
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    assert!(fx.state.process(REQUEST_ID).unwrap().is_some());
+}
+
+/// #888 shadow: a worker-planted symlink at `out` must not re-root
+/// lifecycle member inspection onto host paths and report host file
+/// metadata as output evidence.
+#[test]
+fn symlinked_out_directory_never_reports_host_output_evidence() {
+    let fx = fixture("lifecycle-out-symlink");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let host = fx._dir.join("host-out");
+    std::fs::create_dir_all(&host).unwrap();
+    for name in [
+        "report.json",
+        "runtime.log",
+        "handoff.json",
+        "artifact.json",
+    ] {
+        std::fs::write(host.join(name), b"host-bytes").unwrap();
+    }
+    let out_dir = request_dir.join("out");
+    match std::fs::symlink_metadata(&out_dir) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&out_dir).unwrap(),
+        Ok(_) => std::fs::remove_file(&out_dir).unwrap(),
+        Err(_) => std::fs::create_dir_all(&request_dir).unwrap(),
+    }
+    std::os::unix::fs::symlink(&host, &out_dir).unwrap();
+    fx.port.exit_all(0);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["report"]["state"], "unsafe");
+    assert_eq!(lc["log"]["state"], "unsafe");
+    assert_eq!(lc["artifact"]["handoff"]["state"], "unsafe");
+    assert_eq!(lc["artifact"]["artifact_member"]["state"], "unsafe");
+    assert_eq!(lc["artifact"]["state"]["state"], "missing");
+}
+
+/// #888 shadow: a late collect after acknowledgement/body reclamation
+/// must never regress the durable acknowledged collection evidence.
+#[test]
+fn late_collect_after_acknowledge_never_regresses_lifecycle_evidence() {
+    let fx = fixture("lifecycle-collect-after-ack");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue_v2(
+        &fx.service,
+        &body,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["status"], "acknowledged");
+    let before = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before.collection,
+        workloop_core::lifecycle_evidence::CollectionEvidence::Acknowledged {
+            collection_id,
+            collection_digest: digest,
+        }
+    );
+
+    let late = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect-late",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("late collect");
+    assert_eq!(
+        late.result["status"], "unknown",
+        "reclaimed bodies answer the late collect unknown"
+    );
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after, before,
+        "a late collect failure/unknown never overwrites acknowledged evidence"
+    );
+}
+
+/// #888 shadow: a retention sweep over a record left `collected` by a
+/// torn acknowledgement tail (lifecycle already Acknowledged) must not
+/// overwrite acknowledged collection identity/digest with Reclaimed.
+#[test]
+fn late_retention_reclaim_after_torn_ack_keeps_acknowledged_lifecycle_evidence() {
+    let fx = fixture("lifecycle-reclaim-after-ack");
+    let (collected, _proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(collected.result["status"], "collected");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let collection_digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue(
+        &fx.service,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["status"], "acknowledged");
+    let acked = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        acked.collection,
+        workloop_core::lifecycle_evidence::CollectionEvidence::Acknowledged {
+            collection_id,
+            collection_digest,
+        }
+    );
+
+    // Simulate op_acknowledge's best-effort request-state write failing:
+    // the durable record stays `collected` for the retention sweep while
+    // lifecycle evidence has already advanced to Acknowledged.
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    record.state = "collected".into();
+    fx.state.put_request(&record).unwrap();
+    let mut collection = fx.state.collection(REQUEST_ID).unwrap().unwrap();
+    collection.collected_at_unix_seconds = now_seconds() - 90_000;
+    fx.state.put_collection(REQUEST_ID, &collection).unwrap();
+    let _ = issue(
+        &fx.service,
+        "op-observe-retention",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("retention sweep observe");
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after, acked,
+        "a late retention sweep must not overwrite acknowledged collection evidence"
+    );
+}
+
+/// #888 shadow: retention reclamation writes lifecycle evidence once,
+/// and late collect attempts after reclamation/acknowledgement cannot
+/// regress the settled collection outcome.
+#[test]
+fn reclaimed_collection_is_idempotent_and_not_regressed_by_late_collect() {
+    let fx = fixture("lifecycle-reclaim-idempotent");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let (collected, proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(collected.result["status"], "collected");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut collection = fx.state.collection(REQUEST_ID).unwrap().unwrap();
+    collection.collected_at_unix_seconds = now_seconds() - 90_000;
+    fx.state.put_collection(REQUEST_ID, &collection).unwrap();
+    let _ = issue(
+        &fx.service,
+        "op-observe-retention-1",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert!(!request_dir.join("out").exists());
+    let first = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        first.collection,
+        workloop_core::lifecycle_evidence::CollectionEvidence::Reclaimed {
+            collection_id: Some(collection_id.clone()),
+            reason: "retention_expired".into(),
+        }
+    );
+    assert_eq!(
+        first.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Collected
+    );
+
+    // A later ticker sweep over the same already-reclaimed state must
+    // not rewrite lifecycle.json or advance the revision.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let _ = issue(
+        &fx.service,
+        "op-observe-retention-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    let second = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        second, first,
+        "repeated retention sweeps must be idempotent, not rewrite forever"
+    );
+
+    // Late collect after reclamation must not overwrite Reclaimed.
+    let late = issue(
+        &fx.service,
+        "op-collect-after-reclaim",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("late collect");
+    assert_eq!(late.result["status"], "unknown");
+    let after_late = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(after_late, first);
+
+    let ack = issue(
+        &fx.service,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["status"], "acknowledged");
+    let acked = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        acked.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Acknowledged
+    );
+    assert_eq!(acked.collection, first.collection);
+
+    // A late collect after acknowledgement cannot regress the phase or
+    // collection either.
+    let late_after_ack = issue(
+        &fx.service,
+        "op-collect-after-ack",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("late collect after ack");
+    assert_eq!(late_after_ack.result["status"], "unknown");
+    let unchanged = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(unchanged, acked);
+}
+
+/// #888 shadow: an observe during stop escalation must not regress a
+/// Stopping lifecycle back to Running or append RunningObserved after
+/// StopRequested.
+#[test]
+fn observe_during_stop_escalation_keeps_stopping_lifecycle_phase() {
+    let fx = fixture("lifecycle-stop-observe");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let mut config = launch_config(deadline);
+    config["stop_grace_ms"] = json!(50);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+    fx.port.set_survives_signal(leader, true);
+
+    let stop = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("request stop");
+    assert_eq!(stop.result["status"], "stop_requested");
+    let stopping = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        stopping.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopping
+    );
+
+    let observed = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(observed.result["status"], "running");
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopping,
+        "an observe during stop escalation must not regress Stopping to Running"
+    );
+    assert_eq!(after.interruption, stopping.interruption);
+    let kinds: Vec<_> = after.milestones.iter().map(|m| m.kind).collect();
+    let stop_idx = kinds
+        .iter()
+        .rposition(|k| {
+            *k == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopRequested
+        })
+        .expect("StopRequested milestone settled");
+    assert!(
+        !kinds[stop_idx + 1..]
+            .contains(&workloop_core::lifecycle_evidence::LifecycleMilestoneKind::RunningObserved),
+        "RunningObserved must never follow StopRequested: {kinds:?}"
+    );
+}
+
+/// #888 shadow: a known_not_started launch already settled the Refused
+/// phase; a later stopping of the prepared residue records its durable
+/// stop proof but must not overwrite the Refused lifecycle evidence.
+#[test]
+fn refused_launch_stays_refused_after_stop_proof() {
+    let fx = fixture("lifecycle-refused-stop");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Refused {
+        reason: "no capacity".into(),
+    });
+    let refused = lifecycle_start(&fx, &body, "op-start-1", &config, &prepared);
+    assert_eq!(refused.result["status"], "known_not_started");
+    let before = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Refused
+    );
+
+    let stop = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("request stop after refusal");
+    assert_eq!(stop.result["status"], "stopped");
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Refused,
+        "a stop proof over a refused launch must not regress Refused to Stopped"
+    );
+    assert!(!after.milestones.iter().any(|m| {
+        m.kind == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted
+    }));
+    let before_collect = after.clone();
+    let collect = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect-after-refused",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stop.receipt_digest}),
+    )
+    .expect("collect after refused");
+    let collect_status = collect.result["status"].as_str().unwrap_or("unknown");
+    assert!(
+        matches!(
+            collect_status,
+            "collected" | "incomplete" | "invalid" | "unknown" | "refused"
+        ),
+        "collect answers its closed status vocabulary: {collect_status}"
+    );
+    let after_collect = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after_collect, before_collect,
+        "late collection outcomes never mutate a launch-refused lifecycle record"
+    );
+}
+
+// ---------------------------------------------------------------------
 // Replay and fencing
 // ---------------------------------------------------------------------
 
@@ -724,8 +2456,8 @@ fn a_corrupt_binding_record_fails_the_slot_check_closed() {
     fx.port.push_plan(SpawnPlan::Resident);
 
     // One unreadable binding record aborts the slot-check scan; the
-    // start must refuse rather than let a second Invocation slip the
-    // single execution slot.
+    // start must refuse rather than let a second Invocation slip past
+    // the execution-slot bound.
     let corrupt = fx.state.request_path("corrupt-request");
     std::fs::create_dir_all(&corrupt).expect("corrupt dir");
     std::fs::write(corrupt.join("binding.json"), b"{ not json").expect("corrupt");
@@ -744,6 +2476,813 @@ fn a_corrupt_binding_record_fails_the_slot_check_closed() {
     assert_eq!(receipt.result["status"], "refused");
     assert_eq!(receipt.result["reason"], "unavailable");
     assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+// ---------------------------------------------------------------------
+// Bounded concurrent invocations (#696)
+// ---------------------------------------------------------------------
+
+/// A fixture endpoint admitting `limit` concurrent live request
+/// records — Worker and `verify-task/1` share the one slot pool.
+fn slotted_fixture(name: &str, limit: u32) -> Fixture {
+    let dir = test_dir(name);
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.max_concurrent_invocations = limit;
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service =
+        ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service boots");
+    let state = EndpointState::open(dir.join("state")).expect("state");
+    Fixture {
+        service,
+        port,
+        _dir: dir,
+        state,
+    }
+}
+
+/// A second request's identity over one session — the request and
+/// Invocation ids plus the digest of its own request body.
+fn peer_identity(
+    service: &ExecutorService,
+    request_id: &str,
+    invocation_id: &str,
+    body_seed: &[u8],
+) -> ExecutorIdentity {
+    ExecutorIdentity {
+        request_id: request_id.into(),
+        invocation_id: invocation_id.into(),
+        request_digest: sha256_hex("taisan.test.request", body_seed),
+        ..identity(service)
+    }
+}
+
+fn prepare_peer(
+    service: &ExecutorService,
+    identity: &ExecutorIdentity,
+    op: &str,
+    deadline: i64,
+) -> ExecutorReceiptV1 {
+    let command = ExecutorCommandV1::new(
+        identity.clone(),
+        op,
+        OperationKind::Prepare,
+        prepare_payload(&launch_config(deadline)),
+    )
+    .expect("command");
+    issue_command(service, &command).expect("prepare receipt")
+}
+
+fn start_peer(
+    service: &ExecutorService,
+    identity: &ExecutorIdentity,
+    body_seed: &[u8],
+    op: &str,
+    deadline: i64,
+) -> ExecutorReceiptV1 {
+    let command = ExecutorCommandV1::new(
+        identity.clone(),
+        op,
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", body_seed)[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    issue_command(service, &command).expect("start receipt")
+}
+
+/// With `max_concurrent_invocations = 2` two requests hold live
+/// records at once — each under its own request directory — while a
+/// third start meets the saturated bound with the slot-scoped
+/// `limit_exceeded` answer (#696).
+#[test]
+fn two_invocations_share_the_endpoint_under_a_configured_limit() {
+    let fx = slotted_fixture("two-slots", 2);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    let peer1 = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let receipt = prepare_peer(&fx.service, &peer1, "op-prepare-2", deadline);
+    assert_eq!(receipt.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer1, b"peer-one", "op-start-2", deadline);
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the second slot admits the peer: {}",
+        receipt.result
+    );
+    assert_eq!(fx.port.spawn_calls(), 2);
+    // Each live record keeps its own workspace and out directories.
+    let request_dirs: Vec<PathBuf> = ["e-7:inv:2", "e-9:inv:9"]
+        .iter()
+        .map(|r| fx.state.request_path(r))
+        .collect();
+    assert!(request_dirs[0] != request_dirs[1]);
+
+    // The third contender meets the saturated bound — slot-scoped,
+    // distinguishable from any other `limit_exceeded`.
+    let peer2 = peer_identity(&fx.service, "e-10:inv:10", "inv-43", b"peer-two");
+    let receipt = prepare_peer(&fx.service, &peer2, "op-prepare-3", deadline);
+    assert_eq!(receipt.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer2, b"peer-two", "op-start-3", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(
+        receipt.result["limit_scope"], "execution_slots",
+        "slot saturation is distinguishable from other limit_exceeded refusals"
+    );
+    assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// The slot pool is shared across task kinds (#696): under the bound
+/// a Worker request and a `verify-task/1` run hold live records at
+/// once — a third request of either kind meets the saturated bound.
+#[test]
+fn a_worker_and_a_verify_run_share_the_slot_pool() {
+    let dir = test_dir("worker-verify-pool");
+    write_credentials(&dir);
+    let mut config = verify_endpoint_config(&dir);
+    config.max_concurrent_invocations = 2;
+    let (service, port, _state) = verify_fixture(&dir, config);
+    let deadline = now_seconds() + 3600;
+
+    // A Worker request takes one slot.
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    // A verify task takes the other.
+    let (produced, bundle) = source_bundle(&dir, "verify-source");
+    let task_bytes = verify_task_body(
+        VERIFY_ARTIFACT,
+        "",
+        &produced,
+        vec![vec!["cargo".to_string(), "test".to_string()]],
+        vec![],
+    );
+    let verify_config = verify_launch_config(deadline);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-verify-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &verify_config),
+    )
+    .expect("verify prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+    let prepared_id = receipt.result["prepared_id"].clone();
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-verify-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared_id,
+            "launch_config_digest": launch_config_digest_of(&verify_config),
+        }),
+    )
+    .expect("verify start");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the verify run shares the bounded pool: {}",
+        receipt.result
+    );
+    assert_eq!(port.spawn_calls(), 2);
+
+    // A third start of either kind meets the saturated bound.
+    let peer = peer_identity(&service, "e-9:inv:9", "inv-42", b"peer-three");
+    let receipt = prepare_peer(&service, &peer, "op-prepare-3", deadline);
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&service, &peer, b"peer-three", "op-start-3", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(receipt.result["limit_scope"], "execution_slots");
+    assert_eq!(port.spawn_calls(), 2);
+}
+
+/// A recorded start verdict `refused`/`limit_exceeded` naming a bound
+/// other than `execution_slots` is durable — contract §4 scopes the
+/// transient busy answer to the execution-slot bound alone: the
+/// replay fence returns the sealed receipt verbatim instead of
+/// re-running admission over it (#696 review).
+#[test]
+fn a_foreign_scope_refusal_replays_its_sealed_verdict() {
+    let fx = fixture("foreign-scope-verdict");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    let command = ExecutorCommandV1::new(
+        identity(&fx.service),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+
+    // The durable verdict a bound other than the execution slots
+    // seals on the recorded operation.
+    let verdict = ExecutorReceiptV1::new(
+        identity(&fx.service),
+        fx.service.incarnation().to_string(),
+        command.operation_id.clone(),
+        command.operation_kind,
+        command.payload_digest.clone(),
+        command.command_digest.clone(),
+        json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        }),
+    )
+    .expect("verdict");
+    let verdict_bytes = verdict.to_canonical_bytes().expect("verdict bytes");
+    fx.state
+        .put_operation(
+            &command.request_id,
+            &workloop_executor::state::OpRecord {
+                operation_id: command.operation_id.clone(),
+                operation_kind: command.operation_kind.as_str().into(),
+                command_body_b64: workloop_executor::auth::base64_nopad_encode(
+                    &command.to_canonical_bytes().expect("command bytes"),
+                ),
+                command_digest: command.command_digest.clone(),
+                receipt_body_b64: Some(workloop_executor::auth::base64_nopad_encode(
+                    &verdict_bytes,
+                )),
+                receipt_digest: Some(verdict.receipt_digest.clone()),
+            },
+        )
+        .expect("seed the recorded verdict");
+
+    // The identical command replays the sealed verdict byte-for-byte —
+    // admission never re-runs over a durable refusal and no spawn is
+    // spent.
+    let bytes = issue_raw(&fx.service, &command).expect("receipt");
+    assert_eq!(
+        bytes, verdict_bytes,
+        "a foreign-scope refusal is the operation's verdict — replayed verbatim"
+    );
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+/// A `prepared` record whose stored start receipt is an ambiguous
+/// durable refusal — a foreign-scope `limit_exceeded` verdict (contract
+/// §4.1's fail-closed rows) — occupies an execution slot: the
+/// coordinator probe counts it possibly-live, so the endpoint refuses a
+/// peer start with the slot-scoped saturation answer instead of
+/// admitting over it (#696 review).
+#[test]
+fn an_ambiguous_stored_start_refusal_holds_the_endpoint_slot() {
+    let fx = fixture("ambiguous-refusal-slot");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    seed_start_receipt(
+        &fx,
+        "op-start",
+        Some(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        })),
+    );
+    // A later transient saturation receipt must not release the slot
+    // the earlier ambiguous verdict holds.
+    seed_start_receipt(
+        &fx,
+        "op-start-2-z",
+        Some(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "execution_slots"
+        })),
+    );
+
+    // A peer's start meets the occupied slot — the record is durable
+    // and possibly-live, so admission refuses rather than spawning a
+    // second Invocation over it.
+    let peer = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer, "op-prepare-2", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(receipt.result["limit_scope"], "execution_slots");
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+/// Seed one recorded start operation on a prepared request: `result`
+/// seals a receipt with that result; `None` seals a receipt body that
+/// cannot decode (the corrupt shape the occupancy scan fails closed
+/// over).
+fn seed_start_receipt(fx: &Fixture, op: &str, result: Option<serde_json::Value>) {
+    let deadline = now_seconds() + 3600;
+    let command = ExecutorCommandV1::new(
+        identity(&fx.service),
+        op,
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt_body = match result {
+        Some(result) => {
+            let verdict = ExecutorReceiptV1::new(
+                identity(&fx.service),
+                fx.service.incarnation().to_string(),
+                command.operation_id.clone(),
+                command.operation_kind,
+                command.payload_digest.clone(),
+                command.command_digest.clone(),
+                result,
+            )
+            .expect("verdict");
+            Some((
+                workloop_executor::auth::base64_nopad_encode(
+                    &verdict.to_canonical_bytes().expect("verdict bytes"),
+                ),
+                verdict.receipt_digest.clone(),
+            ))
+        }
+        None => Some(("!!!not-base64!!!".into(), "digest".into())),
+    };
+    fx.state
+        .put_operation(
+            &command.request_id,
+            &OpRecord {
+                operation_id: command.operation_id.clone(),
+                operation_kind: command.operation_kind.as_str().into(),
+                command_body_b64: workloop_executor::auth::base64_nopad_encode(
+                    &command.to_canonical_bytes().expect("command bytes"),
+                ),
+                command_digest: command.command_digest.clone(),
+                receipt_body_b64: receipt_body.as_ref().map(|(body, _)| body.clone()),
+                receipt_digest: receipt_body.map(|(_, digest)| digest),
+            },
+        )
+        .expect("seed the recorded start receipt");
+}
+
+/// A fresh start operation id for a prepared request whose prior start
+/// carries an ambiguous durable refusal (a foreign-scope
+/// `limit_exceeded` verdict) returns the recorded verdict verbatim and
+/// never re-runs admission over it — no second process is created. The
+/// scan covers every receipt-bearing start operation, so the verdict
+/// is answered even when a lexicographically later receipt (here the
+/// transient saturation shape) exists (contract §4 one-start slot,
+/// §4.1 never-re-admit rows, #696 review).
+#[test]
+fn a_fresh_start_id_replays_an_ambiguous_durable_refusal() {
+    let fx = fixture("fresh-start-ambiguous");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    seed_start_receipt(
+        &fx,
+        "op-start",
+        Some(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        })),
+    );
+    // A later transient saturation receipt must not hide the earlier
+    // ambiguous verdict.
+    seed_start_receipt(
+        &fx,
+        "op-start-2-z",
+        Some(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "execution_slots"
+        })),
+    );
+
+    // A fresh start id answers the recorded verdict verbatim — no
+    // admission re-run, no spawn.
+    let fresh = ExecutorCommandV1::new(
+        identity(&fx.service),
+        "op-start-3",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&fx.service, &fresh).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(
+        receipt.result["limit_scope"], "verify_task_bytes",
+        "the earlier ambiguous verdict answers verbatim"
+    );
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+/// A corrupt receipt anywhere in the start ledger fails the fresh
+/// start id closed to `unknown` — never the ambiguous verdict, never a
+/// re-admission (#696 review).
+#[test]
+fn a_corrupt_start_receipt_answers_a_fresh_start_id_unknown() {
+    let fx = fixture("corrupt-fresh-start");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    seed_start_receipt(
+        &fx,
+        "op-start",
+        Some(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        })),
+    );
+    seed_start_receipt(&fx, "op-start-2-z", None);
+
+    let fresh = ExecutorCommandV1::new(
+        identity(&fx.service),
+        "op-start-3",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&fx.service, &fresh).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "unavailable");
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+/// A prepared record whose stored start receipt cannot decode is
+/// corrupt — the occupancy scan fails closed: a peer start is refused
+/// with the slot-scoped saturation answer, never admitted over an
+/// unproven writer (#696 review).
+#[test]
+fn a_corrupt_stored_start_receipt_holds_the_endpoint_slot_fail_closed() {
+    let fx = fixture("corrupt-receipt-slot");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    // A transient saturation receipt alone would release the slot; the
+    // later corrupt receipt fails it closed.
+    seed_start_receipt(
+        &fx,
+        "op-start",
+        Some(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "execution_slots"
+        })),
+    );
+    seed_start_receipt(&fx, "op-start-2-z", None);
+
+    let peer = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer, "op-prepare-2", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(receipt.result["limit_scope"], "execution_slots");
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
+/// Concurrent arrivals cannot exceed the configured bound (#696):
+/// admission (occupancy scan plus the `live_unknown` commit) is
+/// serialized on the service lock, so racing starts admit at most
+/// the configured slots.
+#[test]
+fn concurrent_starts_cannot_exceed_the_configured_limit() {
+    let fx = slotted_fixture("racing-starts", 2);
+    let deadline = now_seconds() + 3600;
+    let service = Arc::new(fx.service);
+
+    let identities: Vec<ExecutorIdentity> = (0..3)
+        .map(|i| {
+            let seed = format!("race-{i}").into_bytes();
+            let identity = peer_identity(
+                &service,
+                &format!("e-{i}:inv:{i}"),
+                &format!("inv-race-{i}"),
+                &seed,
+            );
+            let receipt = prepare_peer(&service, &identity, &format!("op-prepare-{i}"), deadline);
+            assert_eq!(receipt.result["status"], "prepared");
+            identity
+        })
+        .collect();
+    // Every start races on a Resident plan — the scripted port never
+    // runs out of plans mid-race.
+    fx.port.push_plan(SpawnPlan::Resident);
+    fx.port.push_plan(SpawnPlan::Resident);
+    fx.port.push_plan(SpawnPlan::Resident);
+
+    let mut outcomes = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (i, identity) in identities.iter().enumerate() {
+            let service = Arc::clone(&service);
+            let seed = format!("race-{i}").into_bytes();
+            let op = format!("op-start-{i}");
+            handles.push(scope.spawn(move || start_peer(&service, identity, &seed, &op, deadline)));
+        }
+        for handle in handles {
+            outcomes.push(handle.join().expect("start thread"));
+        }
+    });
+
+    let started = outcomes
+        .iter()
+        .filter(|r| r.result["status"] == "started")
+        .count();
+    let refused = outcomes
+        .iter()
+        .filter(|r| r.result["status"] == "refused" && r.result["reason"] == "limit_exceeded")
+        .count();
+    assert_eq!(started, 2, "exactly the bound admits: {outcomes:?}");
+    assert_eq!(refused, 1, "the loser meets slot saturation: {outcomes:?}");
+    assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// An unproven launch outcome (`live_unknown` — the durable start
+/// intent whose spawn answer was never proven) still occupies its
+/// slot under the bound (#696): occupancy counts durable state, not
+/// answered receipts.
+#[test]
+fn an_unproven_start_holds_its_slot_under_the_bound() {
+    let fx = slotted_fixture("unproven-slot", 2);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Unknown {
+        reason: "spawn outcome lost".into(),
+    });
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "live_unknown",
+        "the durable start intent stands unproven"
+    );
+
+    // The unproven record counts: one slot is gone, one remains.
+    let peer1 = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer1, "op-prepare-2", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer1, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let peer2 = peer_identity(&fx.service, "e-10:inv:10", "inv-43", b"peer-two");
+    let _ = prepare_peer(&fx.service, &peer2, "op-prepare-3", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer2, b"peer-two", "op-start-3", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// A restart changes the incarnation, never the occupancy (#696): a
+/// record bound to the previous boot that still reads live counts
+/// against the new incarnation's slots — the same fail-closed
+/// reading the coordinator's probe holds.
+#[test]
+fn a_restart_counts_the_prior_incarnations_live_record() {
+    let dir = test_dir("restart-occupancy");
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.max_concurrent_invocations = 2;
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let deadline = now_seconds() + 3600;
+
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let first_incarnation = service.incarnation().to_string();
+    drop(service);
+
+    // The new incarnation inherits the live record: one slot stays
+    // taken, the other still admits — the bound degrades, never
+    // silently opens.
+    let service2 =
+        ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service reboots");
+    assert_ne!(
+        service2.incarnation(),
+        first_incarnation,
+        "a fresh boot mints a new incarnation"
+    );
+    let peer1 = peer_identity(&service2, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&service2, &peer1, "op-prepare-2", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&service2, &peer1, b"peer-one", "op-start-2", deadline);
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the free slot still admits: {}",
+        receipt.result
+    );
+    let peer2 = peer_identity(&service2, "e-10:inv:10", "inv-43", b"peer-two");
+    let _ = prepare_peer(&service2, &peer2, "op-prepare-3", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&service2, &peer2, b"peer-two", "op-start-3", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(port.spawn_calls(), 2);
+}
+
+/// A proven stop frees exactly the holder's own slot under the bound
+/// (#696): with two live records one `request_stop` admits a fresh
+/// start while the other slot stays held.
+#[test]
+fn a_proven_stop_frees_one_slot_under_the_bound() {
+    let fx = slotted_fixture("stop-frees-one", 2);
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let peer1 = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer1, "op-prepare-2", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer1, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    // The stop proof on the first request frees exactly one slot.
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+
+    let peer2 = peer_identity(&fx.service, "e-10:inv:10", "inv-43", b"peer-two");
+    let _ = prepare_peer(&fx.service, &peer2, "op-prepare-3", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer2, b"peer-two", "op-start-3", deadline);
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the freed slot admits the queued start: {}",
+        receipt.result
+    );
+    // And the bound still holds: a fourth contender is refused while
+    // both slots are live again.
+    let peer3 = peer_identity(&fx.service, "e-11:inv:11", "inv-44", b"peer-three");
+    let _ = prepare_peer(&fx.service, &peer3, "op-prepare-4", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer3, b"peer-three", "op-start-4", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(fx.port.spawn_calls(), 3);
+}
+
+/// Overlapping Invocations under the bound keep their own workspace,
+/// output, credential staging, and stop/reclaim lifecycle (#696):
+/// stopping and reclaiming the first request seals only its own
+/// record and removes only its own bodies — the sibling's process,
+/// staged credential, and lifecycle stay intact.
+#[test]
+fn overlapping_invocations_keep_isolated_resources_and_cleanup() {
+    let fx = slotted_fixture("overlap-isolation", 2);
+    let deadline = now_seconds() + 3600;
+    let config = launch_config(deadline);
+    let launch_digest = launch_config_digest_of(&config);
+
+    // Request A holds slot one with its own staged credential.
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        REQUEST_ID,
+        INVOCATION_ID,
+        &launch_digest,
+        b"secret-a",
+    ));
+    assert_eq!(ack.status, "staged");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    // Request B holds slot two with its own credential.
+    let peer = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer, "op-prepare-2", deadline);
+    let ack = fx.service.handle_credential(&CredentialDelivery::new(
+        "e-9:inv:9",
+        "inv-42",
+        &launch_digest,
+        b"secret-b",
+    ));
+    assert_eq!(ack.status, "staged");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    let dir_a = fx.state.request_path(REQUEST_ID);
+    let dir_b = fx.state.request_path("e-9:inv:9");
+    assert!(dir_a != dir_b, "each Invocation has its own request dir");
+    let auth_a = dir_a.join("runtime-auth");
+    let auth_b = dir_b.join("runtime-auth");
+    assert_eq!(std::fs::read(&auth_a).expect("a credential"), b"secret-a");
+    assert_eq!(std::fs::read(&auth_b).expect("b credential"), b"secret-b");
+    for (dir, marker) in [(&dir_a, "a"), (&dir_b, "b")] {
+        for name in ["workspace", "out"] {
+            std::fs::create_dir_all(dir.join(name)).expect("sibling dirs");
+            std::fs::write(dir.join(name).join(marker), marker).expect("marker");
+        }
+    }
+
+    // Stopping A proves its writer gone and frees only its slot; B's
+    // record, process observation, credential, and workspace stay.
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+    assert_eq!(
+        fx.state
+            .request("e-9:inv:9")
+            .expect("peer request")
+            .expect("peer record")
+            .state,
+        "started",
+        "stopping one overlapping Invocation never stops its sibling"
+    );
+    let observe = ExecutorCommandV1::new(
+        peer.clone(),
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&fx.service, &observe).expect("observe");
+    assert_eq!(
+        receipt.result["status"], "running",
+        "the sibling process is still live: {}",
+        receipt.result
+    );
+
+    // Reclaiming A's bodies removes only A's workspace/out/credential.
+    fx.state.reclaim_bodies(REQUEST_ID).expect("reclaim a");
+    assert!(!auth_a.exists(), "A's staged credential is reclaimed");
+    assert!(!dir_a.join("workspace").exists());
+    assert!(!dir_a.join("out").exists());
+    assert_eq!(
+        std::fs::read(&auth_b).expect("b credential intact"),
+        b"secret-b"
+    );
+    assert!(dir_b.join("workspace").join("b").is_file());
+    assert!(dir_b.join("out").join("b").is_file());
+    assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// The configured bound refuses zero at load (#696): a bound that
+/// admits no Invocation can never be honored — it fails closed in
+/// configuration, not at the first refused start.
+#[test]
+fn a_zero_concurrency_bound_refuses_at_load() {
+    let dir = test_dir("zero-bound");
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.max_concurrent_invocations = 0;
+    let err = config.validate().expect_err("zero bound refuses");
+    assert!(
+        err.to_string().contains("max_concurrent_invocations"),
+        "the refusal names the member: {err}"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -857,8 +3396,12 @@ fn restart_rekeys_incarnation_and_keeps_typed_evidence() {
     assert_eq!(receipt.result["status"], "prepared");
 
     // Reboot: a fresh service over the same state root mints a new
-    // incarnation. A new incarnation may not create a start for the
-    // bound request — typed refusal, never a liveness guess.
+    // incarnation. The settlement sweep (#758) closes the dead
+    // incarnation's `prepared` record — its start intent can never
+    // commit, so custody is provably absent — and the observe replays
+    // the durable `never_started` proof bound to the dead incarnation.
+    // A new incarnation may not create a start for the bound request
+    // either — typed refusal, never a liveness guess.
     let service2 =
         ExecutorService::boot_with_port(config, Arc::new(port.clone())).expect("service reboots");
     assert_ne!(service2.incarnation(), first_incarnation);
@@ -870,8 +3413,9 @@ fn restart_rekeys_incarnation_and_keeps_typed_evidence() {
     let command = ExecutorCommandV1::new(id, "op-observe", OperationKind::Observe, json!({}))
         .expect("command");
     let receipt = issue_command(&service2, &command).expect("receipt");
-    assert_eq!(receipt.result["status"], "unknown");
-    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "never_started");
+    assert_eq!(receipt.result["proof"]["incarnation_id"], first_incarnation);
 
     let id = ExecutorIdentity {
         bound_incarnation_id: first_incarnation,
@@ -1295,6 +3839,154 @@ fn a_dead_leader_still_enforces_the_deadline_on_surviving_descendants() {
     let record = fx.state.request(REQUEST_ID).expect("read").expect("record");
     assert_eq!(record.state, "stopped");
     assert!(fx.port.signals().iter().any(|s| s.pgid == Some(leader)));
+}
+
+/// A recorded group id is ours only while its owner slot carries the
+/// recorded leader's start: once the tree is gone the number can be
+/// recycled by an unrelated process, and a record persisted across a
+/// restart is exactly the arbitrarily stale shape the deadline sweep
+/// escalates — an unverified `kill(-pgid)` would reach the foreign
+/// family. The owner slot attributes the group instead: no signal is
+/// delivered, yet the stale record still earns its stop proof and
+/// frees the execution slot.
+#[test]
+fn the_sweep_never_signals_a_recycled_process_group() {
+    let fx = fixture("recycled-group");
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    // The recorded tree is gone and the leader's number was recycled
+    // by an unrelated process — now the group leader of a family the
+    // launch never spawned (`recycle_as` makes it its own pgid).
+    fx.port.exit_all(0);
+    let foreign_dir = fx._dir.join("foreign");
+    std::fs::create_dir_all(&foreign_dir).expect("foreign dir");
+    fx.port.recycle_as(leader, "foreign-daemon", &foreign_dir);
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // The sweep escalates the stale record: the recycled group is
+    // attributed foreign, no signal reaches it, and the record still
+    // proves stopped and releases the execution slot.
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let record = fx.state.request(REQUEST_ID).expect("read").expect("record");
+    assert_eq!(record.state, "stopped");
+    assert!(
+        fx.port
+            .signals()
+            .iter()
+            .all(|s| s.pid != Some(leader) && s.pgid != Some(leader)),
+        "a recycled process group is foreign — no signal may reach it: {:?}",
+        fx.port.signals()
+    );
+}
+
+/// A group enumeration that cannot be read cannot authorize the
+/// group signal: with the process table unreadable the sweep must
+/// not `kill(-pgid)` — the recorded leader is still covered by
+/// `signal_verified`, and the stop proof waits for a readable table
+/// (fail-closed on both counts). Once the table reads again the
+/// sweep converges and the record proves stopped.
+#[test]
+fn the_sweep_does_not_signal_a_group_it_cannot_enumerate() {
+    let fx = fixture("group-enumeration-fails");
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    fx.port
+        .set_group_members_error(Some("process table unreadable".into()));
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert!(
+        fx.port.signals().iter().all(|s| s.pgid != Some(leader)),
+        "an unreadable group enumeration must never authorize kill(-pgid): {:?}",
+        fx.port.signals()
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "no stop proof on an unreadable table — the sweep retries"
+    );
+
+    // Verified per-identity signals already killed the leader; once
+    // the enumeration reads again the sweep converges and the record
+    // proves stopped.
+    fx.port.set_group_members_error(None);
+    let receipt = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+}
+
+/// The KILL phase gates the group signal on the same attribution as
+/// TERM: with the group recycled and a recorded descendant still
+/// running past the grace, escalation reaches only re-verified
+/// identities — the foreign family is never signalled, and the
+/// survivor keeps the record unproven.
+#[test]
+fn the_kill_phase_never_signals_a_recycled_process_group() {
+    let fx = fixture("recycled-group-kill");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    // A post-snapshot descendant still runs (the stop-time snapshot
+    // merge records it) while the group id was recycled by a foreign
+    // leader: TERM and KILL may reach only the recorded identities.
+    let child = fx.port.adopt_child(leader);
+    fx.port.set_survives_signal(child, true);
+    fx.port.exit(leader, 0);
+    let foreign_dir = fx._dir.join("foreign");
+    std::fs::create_dir_all(&foreign_dir).expect("foreign dir");
+    fx.port.recycle_as(leader, "foreign-daemon", &foreign_dir);
+
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stop_requested");
+    assert!(
+        fx.port.signals().iter().all(|s| s.pgid != Some(leader)),
+        "the KILL phase must not signal a recycled group: {:?}",
+        fx.port.signals()
+    );
+    assert!(
+        fx.port.signals().iter().any(|s| s.pid == Some(child)),
+        "a recorded survivor is still covered per-identity"
+    );
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live recorded member defeats the stop proof"
+    );
 }
 
 #[test]
@@ -2659,11 +5351,11 @@ fn staged_credentials_are_removed_after_start_refusal_or_prepare_expiry() {
     );
 }
 
-/// A `prepared` record bound to a dead incarnation reaches the same
-/// removal point as a live-bound one: the incarnation filter must not
-/// strand its staged credential — a new incarnation cannot adopt a
-/// bound request, so after a restart the deadline sweep is the only
-/// removal path the file has.
+/// A `prepared` record bound to a dead incarnation can never launch —
+/// no incarnation may adopt a bound request — so the settlement sweep
+/// (#758) closes it to a `never_started` proof on the first pass and
+/// the staged credential's retention ends with that proof, the same
+/// removal point a live-bound record reaches at stop proof.
 #[test]
 fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential() {
     let dir = test_dir("cred-dead-incarnation");
@@ -2704,8 +5396,10 @@ fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential(
     drop(service_a);
 
     // The reboot mints a fresh incarnation; the record stays bound to
-    // the dead one. Before the bound deadline the file keeps the same
-    // retention a live-bound record has.
+    // the dead one — and the first command's settlement pass closes
+    // it: `prepared` can never produce a writer (its start intent can
+    // never commit), so the `never_started` proof lands and the staged
+    // credential's retention ends with it.
     let service_b = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port))
         .expect("service reboots");
     assert_ne!(service_b.incarnation(), incarnation_a);
@@ -2715,25 +5409,18 @@ fn a_prepared_record_bound_to_a_dead_incarnation_releases_its_staged_credential(
         OperationKind::Observe,
         json!({}),
     );
-    assert!(
-        staged.is_file(),
-        "a dead-incarnation prepared record keeps the same retention as a live-bound one until expiry"
-    );
-
-    // Past the bound deadline the record can never launch under any
-    // incarnation — the next sweep releases the staged credential.
-    while now_ms() <= deadline * 1000 {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let _ = issue(
-        &service_b,
-        "op-observe-2",
-        OperationKind::Observe,
-        json!({}),
+    let proof = service_fixture_state(&dir)
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("never_started proof");
+    assert_eq!(proof.manner, "never_started");
+    assert_eq!(
+        proof.incarnation_id, incarnation_a,
+        "the proof binds the dead incarnation the record is bound to"
     );
     assert!(
         !staged.exists(),
-        "a prepared record bound to a dead incarnation releases its staged credential at expiry"
+        "a prepared record bound to a dead incarnation releases its staged credential at settlement"
     );
 }
 
@@ -2872,7 +5559,7 @@ fn a_proven_stop_advances_the_record_and_frees_the_slot() {
 
     // The first Invocation exits; observe proves the stop. The proof
     // must advance the durable record — a stale `started` state would
-    // pin the single execution slot until collect/ack.
+    // pin its execution slot until collect/ack.
     fx.port.exit_all(0);
     let receipt =
         issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
@@ -2901,6 +5588,134 @@ fn a_proven_stop_advances_the_record_and_frees_the_slot() {
     let receipt = issue_command(&fx.service, &start2).expect("receipt");
     assert_eq!(receipt.result["status"], "started");
     assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// A `started` record bound to a dead incarnation must not hold the
+/// single execution slot past its sealed deadline: the sweep is the
+/// only removal path — every command to the orphaned record is refused
+/// `incarnation_mismatch`, so without enforcement the slot stays wedged
+/// until operator intervention (#758, production wedge behind #818).
+/// Before the deadline the conservative hold stands — the dead
+/// incarnation's writer may still be running inside its authorized
+/// interval.
+#[test]
+fn a_live_record_bound_to_a_dead_incarnation_releases_the_slot_at_expiry() {
+    let dir = test_dir("dead-incarnation-slot");
+    write_credentials(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service_a = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service boots");
+    let incarnation_a = service_a.incarnation().to_string();
+
+    // The first request starts under the first incarnation with a
+    // deadline that expires while the record is orphaned.
+    let deadline = now_seconds() + 3;
+    let config = launch_config(deadline);
+    let receipt = issue(
+        &service_a,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue(
+        &service_a,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+    drop(service_a);
+
+    // The reboot mints a fresh incarnation; the live record stays
+    // bound to the dead one. No command can inspect it — observe and
+    // request_stop never reach the runner's incarnation gate; the
+    // request-identity check refuses them first.
+    let service_b = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service reboots");
+    assert_ne!(service_b.incarnation(), incarnation_a);
+    let receipt =
+        issue(&service_b, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+
+    // A second request prepares under the live incarnation; its start
+    // is refused while the orphaned record sits inside its authorized
+    // deadline — the dead incarnation's writer may still be running.
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service_b)
+    };
+    let long_deadline = now_seconds() + 3600;
+    let config2 = launch_config(long_deadline);
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config2),
+    )
+    .expect("command");
+    let receipt = issue_command(&service_b, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let start2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service_b, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // Past the bound deadline the sweep enforces the orphaned record
+    // itself — the recorded identities are unauthorized runtime under
+    // any incarnation. The next handled command proves the stop,
+    // advances the record, and frees the slot.
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    port.push_plan(SpawnPlan::Resident);
+    let start2_retry = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2-retry",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service_b, &start2_retry).expect("receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the expired dead-incarnation record must not hold the slot"
+    );
+    let state = service_fixture_state(&dir);
+    let record = state.request(REQUEST_ID).expect("request").expect("record");
+    assert_eq!(record.state, "stopped");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("stop proof").is_some(),
+        "the sweep leaves a durable stop proof for the orphaned record"
+    );
 }
 
 #[cfg(unix)]
@@ -3072,6 +5887,2104 @@ fn an_unverifiable_group_member_is_never_a_silent_stopped() {
             .state,
         "started"
     );
+}
+
+// ---------------------------------------------------------------------
+// Dead-incarnation settlement sweep (#758)
+//
+// A binding whose `bound_incarnation_id` is not the serving
+// incarnation's is re-evaluated on every command: provable custody
+// closes to a durable `stopped` proof bound to the dead incarnation —
+// `never_started` for a `prepared` record, `exit` for a recorded
+// identity set inspected gone, `swept` for an unrecorded spawn whose
+// directory tree enumerates completely empty — and ambiguous custody
+// stays fail-closed forever.
+// ---------------------------------------------------------------------
+
+/// A scripted process table with the declaration probe every
+/// `prepare` drives.
+fn scripted_port() -> ScriptedProcessControl {
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    port
+}
+
+fn booted_service(config: &EndpointConfig, port: &ScriptedProcessControl) -> ExecutorService {
+    ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone())).expect("service")
+}
+
+/// The identity a coordinator resends for a dead-incarnation binding:
+/// the current request defaults bound to the recorded incarnation.
+fn dead_identity(service: &ExecutorService, incarnation: &str) -> ExecutorIdentity {
+    ExecutorIdentity {
+        bound_incarnation_id: incarnation.into(),
+        ..identity(service)
+    }
+}
+
+/// Age a record's start-intent write past the spawn-to-visible window
+/// so the custody enumeration — not the visibility bound — is the gate
+/// the test exercises. The sweep anchors the window on the binding's
+/// own durable write time (start intent commits before spawn).
+fn backdate_binding(state: &EndpointState, request_id: &str) {
+    let path = state.request_path(request_id).join("binding.json");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("binding file")
+        .set_modified(
+            std::time::SystemTime::now()
+                - std::time::Duration::from_secs(
+                    (workloop_exec::supervisor::UNIDENTIFIED_LAUNCH_ABSENT_SECONDS + 60) as u64,
+                ),
+        )
+        .expect("backdate binding");
+}
+
+/// Simulate a custody enumeration that already completed empty a
+/// full window ago: the durable `sweep_observed` marker the sweep
+/// writes on its first complete empty pass, aged past the bound, so
+/// a later empty pass is proof rather than a first observation.
+fn backdate_sweep_observation(state: &EndpointState, request_id: &str) {
+    let path = state.request_path(request_id).join("sweep_observed.json");
+    std::fs::File::create(&path)
+        .expect("observation marker")
+        .set_modified(
+            std::time::SystemTime::now()
+                - std::time::Duration::from_secs(
+                    (workloop_exec::supervisor::UNIDENTIFIED_LAUNCH_ABSENT_SECONDS + 60) as u64,
+                ),
+        )
+        .expect("backdate observation");
+}
+
+/// The incident shape: a recorded start whose spawn outcome never
+/// durably landed — `live_unknown`, no process record — on a
+/// incarnation that is now dead. The request's directory tree is the
+/// only working directory the launch could have spawned into; its
+/// complete empty enumeration proves nothing attributable survives,
+/// so the sweep closes the binding to a `swept` proof that frees the
+/// single execution slot.
+#[test]
+fn the_sweep_settles_a_dead_incarnations_unrecorded_start_and_frees_the_slot() {
+    let dir = test_dir("sweep-unrecorded");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    // The spawn ran but its outcome was never recorded — and the
+    // writer is gone before any incarnation can prove it.
+    port.exit_all(0);
+    // Past every sweep bound: the custody enumeration, not the
+    // visibility windows, is the gate under test.
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    assert_ne!(service2.incarnation(), first_incarnation);
+    // The first command on the new incarnation runs the sweep.
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(
+        receipt.result["proof"]["incarnation_id"], first_incarnation,
+        "the proof binds the incarnation that held the start — what the coordinator's terminal path releases"
+    );
+    let proof = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("swept proof");
+    assert_eq!(proof.manner, "swept");
+    assert_eq!(proof.incarnation_id, first_incarnation);
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    // The reclaimed slot admits the next request's start.
+    let config = launch_config(deadline);
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service2)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let start2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+}
+
+/// Contract §8: the settlement sweep runs *on boot* — dead-incarnation
+/// residue settles before the service answers any command, not only
+/// on the first `handle` or the serve ticker's next pass.
+#[test]
+fn the_sweep_settles_dead_incarnation_residue_at_boot() {
+    let dir = test_dir("sweep-at-boot");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    assert_ne!(service2.incarnation(), first_incarnation);
+    // No command has ever been issued to the new incarnation — the
+    // boot pass itself ran the sweep.
+    let proof = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("the boot-time sweep commits the swept proof");
+    assert_eq!(proof.manner, "swept");
+    assert_eq!(proof.incarnation_id, first_incarnation);
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// The spawn-to-visible half of the absence contract: a `live_unknown`
+/// record younger than the bounded window can still sit inside the
+/// fork-exec gap — argv and cwd not yet installed — so an empty
+/// enumeration at that age proves nothing. The sweep keeps the slot
+/// until the start-intent write outlives the bound; then the absence
+/// itself must stand for the same window — a first complete empty
+/// pass only stamps the durable observation, and a spawn delayed past
+/// the intent window (pre-spawn work is unbounded) can never read a
+/// young observation as absence.
+#[test]
+fn an_unrecorded_start_inside_the_visibility_window_keeps_the_slot() {
+    let dir = test_dir("sweep-visibility-window");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    // The dead spawn's writer — if any — is gone by the time the new
+    // incarnation scans; only the spawn's age is in question.
+    port.exit_all(0);
+
+    let service2 = booted_service(&config, &port);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+    // Inside the window the empty table cannot prove the spawn never
+    // became visible — no proof, the slot stays held.
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a spawn inside the visibility window can never prove absent"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // Once the start intent has outlived the bound, the enumeration
+    // runs — but the FIRST complete empty pass only stamps the
+    // observation: intent age cannot prove the spawn outlived the
+    // fork-exec gap, so the absence must stand for the window too.
+    backdate_binding(&state, REQUEST_ID);
+    let _ = observe("op-observe-2");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a first empty observation is not yet proof — the window bounds spawn age, not intent age"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // Once the observed absence has itself outlived the bound, the
+    // same empty enumeration proves and settles.
+    backdate_sweep_observation(&state, REQUEST_ID);
+    let receipt = observe("op-observe-3");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(port.spawn_calls(), 1);
+}
+
+/// The durable proof is the commit point for the terminal state: a
+/// `put_stop_proof` write that cannot land must leave the record in
+/// its settle-eligible state with its staged grants held — never a
+/// `stopped` record with no proof behind it, a shape no settle arm
+/// ever retries and `op_collect` can never authorize. Once the write
+/// lands again the next pass proves and converges.
+#[test]
+fn a_lost_stop_proof_write_holds_the_slot_until_the_prove_lands() {
+    let dir = test_dir("sweep-lost-proof-write");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let request_dir = state.request_path(REQUEST_ID);
+    // Only the proof commit fails — a directory at its path makes the
+    // atomic rename fail while every other record write still lands,
+    // isolating the proof write from the advance it must gate. Planted
+    // before the reboot: the boot-time sweep (contract §8) is the first
+    // pass and must fail closed on the unreadable path too.
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let service2 = booted_service(&config, &port);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
+        "the proof write could not land — none exists"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown",
+        "the slot stays held while the terminal evidence is unwritten"
+    );
+
+    // The write lands again: the next pass re-runs the prove, the
+    // proof commits, and the record converges to its terminal state.
+    std::fs::remove_dir(request_dir.join("stop_proof.json")).expect("unblock");
+    let receipt = observe("op-observe-2");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// The recorded-process half of the same commit-point contract: the
+/// `exit` proof's lost write keeps a `started` record — never
+/// `stopped` without the proof behind it.
+#[test]
+fn a_lost_exit_proof_write_keeps_the_record_started() {
+    let dir = test_dir("sweep-lost-exit-proof-write");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    port.exit_all(0);
+
+    let request_dir = state.request_path(REQUEST_ID);
+    // Planted before the reboot — the boot-time sweep's prove pass is
+    // the first commit attempt and must fail closed on it.
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let service2 = booted_service(&config, &port);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
+        "the exit proof write could not land — none exists"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "the record keeps its provable state until the proof commits"
+    );
+
+    std::fs::remove_dir(request_dir.join("stop_proof.json")).expect("unblock");
+    let receipt = observe("op-observe-2");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "exit");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// A proof no operation proved — the sweep's `swept` — must be bound
+/// to the first operation that adopts it through ANY path, including
+/// the unreceipted-op replay: resume answers `stopped` and binds the
+/// proof's `proving_operation_id` to the replayed operation, so a
+/// collect naming that operation's receipt authorizes instead of
+/// dying `collection_invalid` on an empty proving id.
+#[test]
+fn a_replayed_request_stop_binds_a_swept_proof_to_its_operation() {
+    let dir = test_dir("sweep-replayed-stop-adoption");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    // The incident's durable gap: the RequestStop operation committed
+    // under the dead incarnation's binding but its receipt never
+    // landed — the replay re-runs admission, not the effect.
+    let stop_command = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("command");
+    let op = OpRecord {
+        operation_id: "op-stop".into(),
+        operation_kind: OperationKind::RequestStop.as_str().into(),
+        command_body_b64: workloop_executor::auth::base64_nopad_encode(
+            &stop_command.to_canonical_bytes().expect("canonical"),
+        ),
+        command_digest: stop_command.command_digest.clone(),
+        receipt_body_b64: None,
+        receipt_digest: None,
+    };
+    state.put_operation(REQUEST_ID, &op).expect("seed op");
+
+    // The replay itself runs the sweep first: the record settles to a
+    // `swept` proof, then resume answers `stopped` — and binds the
+    // proof to the operation whose receipt the coordinator carries.
+    let receipt = issue_command(&service2, &stop_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    let proof = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("swept proof");
+    assert_eq!(
+        proof.proving_operation_id, "op-stop",
+        "the replayed stop adopts the unproven proof so its receipt can authorize collection"
+    );
+
+    // The receipt this replay stored authorizes the collection.
+    let request_dir = state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .expect("report");
+    let collect = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": receipt.receipt_digest}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &collect).expect("receipt");
+    assert_eq!(receipt.result["status"], "collected");
+}
+
+/// The `stopped` answer itself is backed by the committed proof:
+/// when the prove's `put_stop_proof` cannot land, observe must
+/// answer the transient `unavailable` and leave the record in its
+/// provable state — never store a `stopped` receipt no collect can
+/// authorize (the stored receipt replays byte-for-byte forever).
+#[test]
+fn a_lost_proof_commit_on_observe_answers_unavailable() {
+    let fx = fixture("observe-lost-proof-commit");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    fx.port.exit_all(0);
+
+    // Only the proof commit fails — the directory blocker breaks the
+    // atomic rename while the record advance could still land.
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "unavailable");
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
+        "the proof write could not land — none exists"
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "no `stopped` answer without committed evidence — the slot stays held"
+    );
+
+    // The write lands again: a fresh operation re-runs the prove and
+    // earns the real `stopped` answer.
+    std::fs::remove_dir(request_dir.join("stop_proof.json")).expect("unblock");
+    let receipt = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "exit");
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// The same commit-point gate on the request_stop dispatch: a proof
+/// commit that cannot land answers `unavailable` with the intent
+/// still `requested` and the record still provable — never `proven`
+/// intent plus a `stopped` record over missing evidence.
+#[test]
+fn a_lost_proof_commit_on_request_stop_holds_the_intent_and_slot() {
+    let fx = fixture("stop-lost-proof-commit");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    fx.port.exit_all(0);
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir(request_dir.join("stop_proof.json")).expect("blocker");
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "unavailable");
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).ok().flatten().is_none(),
+        "the proof write could not land — none exists"
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "the slot stays held while the terminal evidence is unwritten"
+    );
+    assert_eq!(
+        fx.state
+            .stop_intent(REQUEST_ID)
+            .expect("intent")
+            .expect("stop intent")
+            .state,
+        "requested",
+        "the intent is not marked proven over a proof that never committed"
+    );
+
+    std::fs::remove_dir(request_dir.join("stop_proof.json")).expect("unblock");
+    let receipt = issue(
+        &fx.service,
+        "op-stop-2",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// The replay half of the answer's commit point: a durable proof
+/// whose `proving_operation_id` is still unbound — the sweep's own
+/// write — must not earn a `stopped` answer while the adoption
+/// write cannot land; the replay answers the transient
+/// `unavailable`, and the same replay binds and answers `stopped`
+/// once writes land again.
+#[test]
+#[cfg(unix)]
+fn a_replayed_stop_on_an_unbound_proof_answers_unavailable_until_it_binds() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = test_dir("sweep-replayed-stop-unbound");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    // The unreceipted RequestStop is recorded before the sweep runs.
+    let stop_command = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("command");
+    let op = OpRecord {
+        operation_id: "op-stop".into(),
+        operation_kind: OperationKind::RequestStop.as_str().into(),
+        command_body_b64: workloop_executor::auth::base64_nopad_encode(
+            &stop_command.to_canonical_bytes().expect("canonical"),
+        ),
+        command_digest: stop_command.command_digest.clone(),
+        receipt_body_b64: None,
+        receipt_digest: None,
+    };
+    state.put_operation(REQUEST_ID, &op).expect("seed op");
+
+    // A command for a different request runs the sweep without any
+    // operation adopting the proof: `swept` lands unbound.
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service2)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&launch_config(deadline)),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &prepare2).expect("receipt");
+    assert_eq!(
+        state
+            .stop_proof(REQUEST_ID)
+            .expect("proof")
+            .expect("swept proof")
+            .proving_operation_id,
+        "",
+        "the sweep's proof is committed but proves no operation yet"
+    );
+
+    // The request dir refuses the adoption write — the replay must
+    // not answer `stopped` over a proof collect cannot authorize.
+    let request_dir = state.request_path(REQUEST_ID);
+    let original = std::fs::metadata(&request_dir).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_mode(0o500);
+    std::fs::set_permissions(&request_dir, read_only).unwrap();
+    let receipt = issue_command(&service2, &stop_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "unavailable");
+
+    // The op's `unknown` answer is durable like every receipt — the
+    // resend replays it; a fresh operation id runs the adoption anew,
+    // binds the proof, and earns the `stopped` collect authorizes.
+    std::fs::set_permissions(&request_dir, original).unwrap();
+    let receipt = issue_command(&service2, &stop_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    let stop2 = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-stop-2",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &stop2).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(
+        state
+            .stop_proof(REQUEST_ID)
+            .expect("proof")
+            .expect("swept proof")
+            .proving_operation_id,
+        "op-stop-2"
+    );
+}
+
+/// The slot holder the sweep must never touch: a live writer bound to
+/// the serving incarnation, recorded leader alive, inside its bound
+/// deadline. Re-running the sweep changes nothing — no proof, no
+/// signal, the record stays `started`.
+#[test]
+fn a_live_writer_within_its_deadline_is_never_swept() {
+    let fx = fixture("sweep-live-writer");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "running");
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live writer inside its bound deadline is never released"
+    );
+    assert!(
+        fx.port.signals().is_empty(),
+        "the sweep signals nothing on a live in-deadline writer"
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started"
+    );
+}
+
+/// The unrecorded-spawn arm's fail-closed side: the dead
+/// incarnation's start left a live writer whose argv still carries
+/// the launch signature — custody is attributable wherever its cwd
+/// sits, so the sweep writes no proof and the slot stays held. A
+/// signature scan that cannot prove completeness fails closed the
+/// same way.
+#[test]
+fn an_unrecorded_survivor_or_incomplete_scan_keeps_the_slot() {
+    let dir = test_dir("sweep-survivor");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    // The writer the endpoint never recorded is still alive —
+    // custody is uncertain, never absent.
+    backdate_binding(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    // First pass: the signature enumeration cannot prove
+    // completeness — a gap is never an absence.
+    port.fail_next_process_scan("process table read unavailable");
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "an incomplete custody enumeration never releases"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // Second pass: the complete enumeration matches the survivor's
+    // launch signature — ambiguous custody, still no proof.
+    let observe2 = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe2).expect("receipt");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live attributable process in the request tree never releases"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // The held slot still refuses a second writer.
+    let config = launch_config(deadline);
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service2)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let start2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(port.spawn_calls(), 1);
+}
+
+/// Why the signature scan exists: the dead incarnation's writer
+/// moved off its spawn directory — a chdir, or a contained tree
+/// whose cwd never spelled the host path — so the request's
+/// directory tree reports no occupant while the writer lives. The
+/// launch's argv still signs it: no proof, slot held.
+#[test]
+fn an_unrecorded_survivor_outside_the_request_tree_keeps_the_slot() {
+    let dir = test_dir("sweep-escaped-cwd");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    // The writer moved off the request tree — the directory
+    // enumeration can no longer attribute it, but its argv still
+    // carries the launch signature.
+    port.set_cwd(port.spawned()[0].pid, &std::env::temp_dir());
+    backdate_binding(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live writer that left its launch directory never releases"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+}
+
+/// Every enumeration member must complete before absence is proven:
+/// a failed signature scan and a failed directory scan are gaps,
+/// never answers — and each pass re-enumerates, so the binding
+/// settles once the whole custody picture comes back empty.
+#[test]
+fn an_incomplete_custody_enumeration_keeps_the_slot() {
+    let dir = test_dir("sweep-incomplete");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    // Pass 1 is the boot-time sweep itself (contract §8): queue the
+    // signature-scan failure for it — the pass returns before the
+    // directory scan, whose queued failure survives to pass 2.
+    port.fail_next_process_scan("process table read unavailable");
+    port.fail_next_directory_scan("directory enumeration unavailable");
+    let service2 = booted_service(&config, &port);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a signature scan that cannot complete never proves absence"
+    );
+    // Pass 2: signatures complete empty; the directory enumeration
+    // fails — still no custody picture, still no proof.
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a directory scan that cannot complete never proves absence"
+    );
+    // Pass 3: every enumeration completes empty — the sweep settles.
+    let receipt = observe("op-observe-2");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+}
+
+/// A contained launch's cwd never spells the host request dir —
+/// `/proc` reads the sandbox workspace root — so the host directory
+/// enumeration alone cannot see a contained survivor. Under a
+/// profile carrying a sandbox primitive the sweep enumerates the
+/// namespace spelling too; an occupant there keeps the slot until
+/// the tree is gone.
+#[test]
+fn a_contained_cwd_under_the_sandbox_root_keeps_the_slot() {
+    let dir = test_dir("sweep-namespace-cwd");
+    write_credentials(&dir);
+    let mut config = endpoint_config(&dir);
+    config.isolation_profile_id = workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID.into();
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let mut launch = launch_config(deadline);
+    launch["profile_id"] = json!(workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID);
+    let prepare = ExecutorCommandV1::new(
+        identity(&service),
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&launch),
+    )
+    .expect("command");
+    assert_eq!(
+        issue_command(&service, &prepare).expect("receipt").result["status"],
+        "prepared"
+    );
+    // The incident shape, fabricated: the dead incarnation's start
+    // outcome never durably landed — `live_unknown`, no process
+    // record — and the custody evidence its OWN bound configuration
+    // committed: a profile that could have launched contained, plus
+    // the argv shapes its launch could have exec'd. The serving
+    // profile below carries no sandbox primitive — evidence is the
+    // record's, never the serving incarnation's reconstruction.
+    let mut record = state.request(REQUEST_ID).expect("request").expect("record");
+    record.state = "live_unknown".into();
+    record.launch_signatures = Some(vec![
+        "fixture-worker run --request /workspace/request.json --out /workspace/out".into(),
+    ]);
+    record.launch_contained_possible = true;
+    state.put_request(&record).expect("record");
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+    // A live process whose cwd spells the sandbox workspace — a
+    // contained tree's namespace view the host-dir scan cannot see.
+    let contained = port.adopt_child_with(9999, "worker-sidecar");
+    port.set_cwd(contained, Path::new("/workspace"));
+
+    // The re-bound incarnation serves a profile WITHOUT a sandbox
+    // primitive — the committed record still obliges the namespace
+    // scan.
+    let service2 = booted_service(&endpoint_config(&dir), &port);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live process under the sandbox workspace is unexplained custody"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // Once the namespace occupant is gone the custody picture is
+    // complete — the sweep settles.
+    port.exit_all(0);
+    let receipt = observe("op-observe-2");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+}
+
+/// Custody evidence is the BOUND incarnation's, never the serving
+/// one's: a config-only re-bind between incarnations swaps
+/// `worker_argv`, so signatures rebuilt from serving config would
+/// sign a launch that never ran while missing the survivor the
+/// bound config actually spawned. The start-intent commit carries
+/// the bound signature set — the sweep reads the record and still
+/// attributes the escaped writer.
+#[test]
+fn a_config_rebind_keeps_custody_of_the_bound_launch() {
+    let dir = test_dir("sweep-config-rebind");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = start(&service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "unknown");
+    // The bound incarnation committed its launch signatures with the
+    // start intent.
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .launch_signatures
+            .as_ref()
+            .map(Vec::len),
+        Some(1),
+        "an uncontained fixture launch commits exactly one signature shape"
+    );
+    // The unrecorded writer moved off the request tree — only its
+    // argv signs it.
+    port.set_cwd(port.spawned()[0].pid, &std::env::temp_dir());
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    // The re-bound incarnation serves a DIFFERENT worker argv —
+    // signatures rebuilt from it would match nothing the old config
+    // spawned.
+    let mut rebound = endpoint_config(&dir);
+    rebound.worker_argv = vec!["rebound-worker".into()];
+    let service2 = booted_service(&rebound, &port);
+    let observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+    let _ = observe("op-observe");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "the bound launch's signature — not the serving config's — still attributes the survivor"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "live_unknown"
+    );
+
+    // Once the survivor exits the custody picture completes — the
+    // sweep settles.
+    port.exit_all(0);
+    let receipt = observe("op-observe-2");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+}
+
+/// A prove pass torn between proof commit and the release tail —
+/// durable `swept`/`exit`/`signaled` proof on disk, staged credential
+/// still in the request dir — leaves the grant behind while every
+/// later path replays the proof. The replays repair the same release
+/// tail `prove_stopped` runs: the sweep's existing-proof arm, then
+/// `observe` and `request_stop` on the settled record.
+#[test]
+fn a_torn_stop_proof_still_releases_the_staged_credential() {
+    let dir = test_dir("sweep-torn-proof");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let _ = start(&service, "op-start", deadline);
+    port.exit_all(0);
+
+    // The torn pass: the durable proof committed, the staged
+    // credential still on disk, the record never advanced.
+    let credential = state.request_path(REQUEST_ID).join("runtime-auth");
+    std::fs::write(&credential, b"staged-secret").expect("credential");
+    state
+        .put_stop_proof(
+            REQUEST_ID,
+            &StopProof {
+                manner: "swept".into(),
+                leader_identity_digest: String::new(),
+                snapshot_digest: String::new(),
+                incarnation_id: first_incarnation.clone(),
+                proven_at_unix_seconds: now_seconds(),
+                proving_operation_id: "op-prove".into(),
+                proof_digest: "d".repeat(64),
+            },
+        )
+        .expect("proof");
+
+    let service2 = booted_service(&config, &port);
+    let dead_observe = |op: &str| {
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command");
+        issue_command(&service2, &command).expect("receipt")
+    };
+    // The sweep's existing-proof arm repairs the staged grants and
+    // the record advance the torn pass lost.
+    let receipt = dead_observe("op-observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert!(
+        !credential.is_file(),
+        "the replay repairs the release tail a torn prove pass lost"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    // `observe` and `request_stop` on the settled record run the
+    // same repair on whatever residue reappears.
+    for (op, kind) in [
+        ("op-observe-2", OperationKind::Observe),
+        ("op-stop", OperationKind::RequestStop),
+    ] {
+        std::fs::write(&credential, b"staged-secret").expect("credential");
+        let command = ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            kind,
+            json!({}),
+        )
+        .expect("command");
+        let receipt = issue_command(&service2, &command).expect("receipt");
+        assert_eq!(receipt.result["status"], "stopped");
+        assert!(
+            !credential.is_file(),
+            "the {kind:?} replay releases a staged credential the proof already ended"
+        );
+    }
+}
+
+/// Boot reconciliation: every residue the dead incarnation left
+/// settles on the first pass — a `prepared` record is provably
+/// never-started (its start intent can never commit now), and a
+/// `started` record whose recorded leader and identity set inspected
+/// gone is proven terminated.
+#[test]
+fn stale_bindings_settle_on_boot() {
+    let dir = test_dir("sweep-boot");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    // Request A: started under the first incarnation, leader since gone.
+    let _ = prepare(&service, "op-prepare-a", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&service, "op-start-a", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    port.exit_all(0);
+
+    // Request B: staged but never started — `prepared` holds the
+    // reservation without any process question at all.
+    let lc = launch_config(deadline);
+    let b_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service)
+    };
+    let prepare_b = ExecutorCommandV1::new(
+        b_identity.clone(),
+        "op-prepare-b",
+        OperationKind::Prepare,
+        prepare_payload(&lc),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &prepare_b).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+
+    let service2 = booted_service(&config, &port);
+    // One command is enough — the sweep settles every foreign record
+    // before dispatching it.
+    let observe = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            request_id: "e-9:inv:9".into(),
+            invocation_id: "inv-42".into(),
+            request_digest: sha256_hex("taisan.test.request", b"other"),
+            ..dead_identity(&service2, &first_incarnation)
+        },
+        "op-observe-b",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+
+    let proof_a = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("exit proof");
+    assert_eq!(proof_a.manner, "exit");
+    assert_eq!(proof_a.incarnation_id, first_incarnation);
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    let proof_b = state
+        .stop_proof("e-9:inv:9")
+        .expect("proof")
+        .expect("never_started proof");
+    assert_eq!(proof_b.manner, "never_started");
+    assert_eq!(proof_b.incarnation_id, first_incarnation);
+    assert_eq!(
+        state
+            .request("e-9:inv:9")
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// A re-driven start for a `swept` binding converges to one answer:
+/// `unknown` naming `incarnation_mismatch` — spawn was dispatched, so
+/// the record can never claim never-started; the possibly-live answer
+/// routes the coordinator's resend to the probe that adopts the
+/// durable `swept` proof — whether the redelivery replays the
+/// recorded (unreceipted) operation or mints a fresh operation id.
+/// No second spawn, no second outcome.
+#[test]
+fn a_redelivered_start_on_a_swept_binding_replays_the_probe_answer() {
+    let dir = test_dir("sweep-redelivery");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let start_command = ExecutorCommandV1::new(
+        dead_identity(&service, &first_incarnation),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+
+    // Model the incident's durable gap: the start operation is
+    // recorded but its receipt never landed (`receipt_body: null`).
+    let mut op = state
+        .operation(REQUEST_ID, "op-start")
+        .expect("operation")
+        .expect("op record");
+    op.receipt_body_b64 = None;
+    op.receipt_digest = None;
+    state.put_operation(REQUEST_ID, &op).expect("clear receipt");
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    // Sweep the binding first (any command triggers it).
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    // The resend of the recorded start operation — an unreceipted
+    // replay re-runs admission, which names the settled verdict.
+    let receipt = issue_command(&service2, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    // A fresh operation id redriving the same start reaches the same
+    // answer through dispatch — one settled outcome either way.
+    let start_again = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-start-again",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start_again).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+}
+
+/// The recorded-process variant of the settled-redelivery answer:
+/// the sweep closes a dead incarnation's `started` record to an
+/// `exit` proof and leaves the durable ProcessRecord behind — the
+/// unreceipted replay answers `unknown` naming `incarnation_mismatch`
+/// (possibly-live, so the follow-on probe adopts the `exit` proof a
+/// ran writer earned), never `started` with a dead writer's identity
+/// and never `refused` — the writer ran.
+#[test]
+fn a_redelivered_start_on_a_process_settled_binding_replays_the_probe_answer() {
+    let dir = test_dir("sweep-redelivery-process");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let start_command = ExecutorCommandV1::new(
+        dead_identity(&service, &first_incarnation),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+    port.exit_all(0);
+
+    // Same durable gap: the start op is recorded, its receipt lost.
+    let mut op = state
+        .operation(REQUEST_ID, "op-start")
+        .expect("operation")
+        .expect("op record");
+    op.receipt_body_b64 = None;
+    op.receipt_digest = None;
+    state.put_operation(REQUEST_ID, &op).expect("clear receipt");
+
+    let service2 = booted_service(&config, &port);
+    // The sweep's recorded-process arm: leader inspected gone, every
+    // recorded identity stopped — `exit` proof, record `stopped`,
+    // and the ProcessRecord stays as evidence.
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+    assert!(
+        state.process(REQUEST_ID).expect("process").is_some(),
+        "the recorded-process settle leaves the durable ProcessRecord"
+    );
+
+    // The unreceipted replay reaches the settled verdict — never the
+    // stale process record's `started` answer, and never a
+    // never-started refusal for a writer that ran.
+    let receipt = issue_command(&service2, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
+}
+
+/// The settled verdict outlives the `stopped` record state: the
+/// durable proof is the settlement, and collect/acknowledge advance
+/// the record while the proof — and the ProcessRecord the `exit`
+/// settle kept as evidence — persist. A start replayed onto a
+/// `collected` or `acknowledged` dead-incarnation binding still
+/// answers `unknown` naming `incarnation_mismatch`, never `started`
+/// from the stale dead writer's record.
+#[test]
+fn a_settled_binding_replays_the_verdict_past_collect_and_acknowledge() {
+    let dir = test_dir("sweep-redelivery-settled");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let start_command = ExecutorCommandV1::new(
+        dead_identity(&service, &first_incarnation),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+    // The writer ran and produced its report before dying with the
+    // incarnation.
+    let request_dir = state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).expect("out dir");
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .expect("report");
+    port.exit_all(0);
+
+    // The incident's durable gap: the start op stands recorded, its
+    // receipt lost.
+    let mut op = state
+        .operation(REQUEST_ID, "op-start")
+        .expect("operation")
+        .expect("op record");
+    op.receipt_body_b64 = None;
+    op.receipt_digest = None;
+    state.put_operation(REQUEST_ID, &op).expect("clear receipt");
+
+    let service2 = booted_service(&config, &port);
+    // The sweep's recorded-process arm settles the binding — `exit`
+    // proof, record `stopped`, ProcessRecord retained.
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "exit");
+    let proof_receipt_digest = receipt.receipt_digest.clone();
+
+    // Drive the settled binding past `stopped`: collect, then
+    // acknowledge. Neither removes the proof or the ProcessRecord.
+    let collect = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof_receipt_digest}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &collect).expect("receipt");
+    assert_eq!(receipt.result["status"], "collected");
+    let collection_id = receipt.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let collection_digest = receipt.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The unreceipted replay on the `collected` binding answers the
+    // settled verdict, never the stale ProcessRecord's `started`.
+    let receipt = issue_command(&service2, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    let acknowledge = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &acknowledge).expect("receipt");
+    assert_eq!(receipt.result["status"], "acknowledged");
+
+    // The same verdict on the fully-settled `acknowledged` binding —
+    // both the unreceipted replay and a fresh-operation redelivery.
+    let receipt = issue_command(&service2, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+    let start_again = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-start-again",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start_again).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "acknowledged"
+    );
+
+    // A settled record whose proof no longer reads back still fails
+    // closed: `acknowledged` is a state only a proof could produce,
+    // so the replay answers the non-`never_started` verdict rather
+    // than falling through to the stale ProcessRecord's `started`.
+    // An unreceipted fresh operation drives the resume path —
+    // `start_command`'s own verdict is already a sealed receipt by
+    // now and would replay byte-for-byte without re-running the
+    // guard.
+    let start_corrupt = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-start-corrupt",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start_corrupt).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    let mut op = state
+        .operation(REQUEST_ID, "op-start-corrupt")
+        .expect("operation")
+        .expect("op record");
+    op.receipt_body_b64 = None;
+    op.receipt_digest = None;
+    state.put_operation(REQUEST_ID, &op).expect("clear receipt");
+    std::fs::write(request_dir.join("stop_proof.json"), b"{corrupt").expect("corrupt proof");
+    let receipt = issue_command(&service2, &start_corrupt).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
+}
+
+/// A torn settle can leave the record still `started` while its
+/// proof is durable — if that proof file then corrupts, sealed-state
+/// corruption is never a silent absence: the replay fails closed to
+/// the settled verdict instead of falling through to the retained
+/// ProcessRecord's `started` with the dead writer's identity. Both
+/// redelivery shapes — the unreceipted replay (resume → dispatch)
+/// and a fresh operation (start_command direct) — take the fence.
+#[test]
+fn a_live_record_with_a_corrupt_proof_still_answers_the_settled_verdict() {
+    let dir = test_dir("corrupt-proof-live-record");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    let start_command = ExecutorCommandV1::new(
+        dead_identity(&service, &first_incarnation),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+
+    // Unreceipt the start so the replay drives resume → dispatch.
+    let mut op = state
+        .operation(REQUEST_ID, "op-start")
+        .expect("operation")
+        .expect("op record");
+    op.receipt_body_b64 = None;
+    op.receipt_digest = None;
+    state.put_operation(REQUEST_ID, &op).expect("clear receipt");
+
+    // The torn-settle artifact: the proof file is corrupt while the
+    // record still reads `started` — the ProcessRecord is retained.
+    std::fs::write(
+        state.request_path(REQUEST_ID).join("stop_proof.json"),
+        b"{corrupt",
+    )
+    .expect("corrupt proof");
+
+    let service2 = booted_service(&config, &port);
+    let receipt = issue_command(&service2, &start_command).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    // The same verdict for a fresh operation id on the same binding.
+    let start_again = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-start-again",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start_again).expect("receipt");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns again");
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "the record is untouched — only the verdict is fenced"
+    );
+}
+
+/// The `never_started` half of the settled verdict: a recorded but
+/// unanswered start (its `limit_exceeded` busy answer is never
+/// sealed) on a binding the sweep settled as never-ran replays
+/// `refused:incarnation_mismatch` — the only answer the coordinator's
+/// resend path may adopt as never-started evidence, under both
+/// redelivery shapes.
+#[test]
+fn a_redelivered_start_on_a_never_started_binding_answers_the_settled_refusal() {
+    let dir = test_dir("sweep-redelivery-never-started");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    // The slot's live holder under the first incarnation.
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Resident);
+    assert_eq!(
+        start(&service, "op-start", deadline).result["status"],
+        "started"
+    );
+
+    // A second request prepares, then its recorded start meets the
+    // taken slot: `limit_exceeded` is never sealed, so the operation
+    // stands recorded and unanswered while the record stays
+    // `prepared` — provably never-ran.
+    let config2 = launch_config(deadline);
+    let other_digest = sha256_hex("taisan.test.request", b"other");
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: other_digest.clone(),
+        ..identity(&service)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config2),
+    )
+    .expect("command");
+    assert_eq!(
+        issue_command(&service, &prepare2).expect("receipt").result["status"],
+        "prepared"
+    );
+    let start2 = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &other_digest[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert!(
+        state
+            .operation("e-9:inv:9", "op-start-2")
+            .expect("op")
+            .expect("recorded")
+            .receipt_body_b64
+            .is_none(),
+        "the transient busy answer was never sealed"
+    );
+    port.exit_all(0);
+
+    let service2 = booted_service(&config, &port);
+    // The sweep closes both dead-incarnation records — the live
+    // holder to `exit`, the prepared binding to `never_started`.
+    let observe = ExecutorCommandV1::new(
+        dead_identity(&service2, &first_incarnation),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let _ = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(
+        state
+            .stop_proof("e-9:inv:9")
+            .expect("proof")
+            .expect("never_started proof")
+            .manner,
+        "never_started"
+    );
+
+    // The resend of the recorded (still unanswered) start operation —
+    // same bytes, dead binding — answers the never-started refusal.
+    let receipt = issue_command(&service2, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    // A fresh operation id redriving the same start reaches the same
+    // answer through dispatch.
+    let start2_again = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            bound_incarnation_id: first_incarnation,
+            request_id: "e-9:inv:9".into(),
+            invocation_id: "inv-42".into(),
+            request_digest: other_digest.clone(),
+            ..identity(&service2)
+        },
+        "op-start-2-again",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &other_digest[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start2_again).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "incarnation_mismatch");
+
+    assert_eq!(port.spawn_calls(), 1, "no redelivery ever spawns");
+}
+
+/// The incident's own consumer: after the sweep reclaims the slot a
+/// dead-incarnation verify binding held, a subsequent verify
+/// invocation prepares and dispatches the verifier normally.
+#[test]
+fn a_verify_invocation_dispatches_after_the_sweep_reclaims_the_slot() {
+    let dir = test_dir("sweep-verify");
+    write_credentials(&dir);
+    let (produced, bundle) = source_bundle(&dir, "source");
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let task_bytes = verify_task_body(VERIFY_ARTIFACT, "", &produced, argv_set.clone(), vec![]);
+    let ep_config = verify_endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&ep_config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let config = verify_launch_config(deadline);
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-prepare",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task_bytes, &bundle, &config),
+    )
+    .expect("prepare");
+    assert_eq!(receipt.result["status"], "prepared");
+
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let receipt = issue_verify(
+        &service,
+        &task_bytes,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("start");
+    assert_eq!(receipt.result["status"], "unknown");
+    port.exit_all(0);
+    backdate_binding(&state, VERIFY_ID);
+    backdate_sweep_observation(&state, VERIFY_ID);
+
+    let service2 = booted_service(&ep_config, &port);
+    // The dead-incarnation verify binding sweeps to `swept`.
+    let observe = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            bound_incarnation_id: first_incarnation.clone(),
+            ..verify_identity(&service2, &task_bytes)
+        },
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &observe).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    assert_eq!(receipt.result["proof"]["manner"], "swept");
+    assert_eq!(
+        state
+            .request(VERIFY_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+
+    // A subsequent verify invocation dispatches its verifier.
+    let task2_bytes = verify_task_body("inv-v2/patch", "", &produced, argv_set, vec![]);
+    let config2 = verify_launch_config(deadline);
+    let identity2 = ExecutorIdentity {
+        request_id: "verify/inv-v2/patch".into(),
+        invocation_id: "verify/inv-v2/patch".into(),
+        request_digest: sha256_hex("taisan.test.request", &task2_bytes),
+        ..verify_identity(&service2, &task2_bytes)
+    };
+    let prepare2 = ExecutorCommandV1::new(
+        identity2.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        verify_prepare_payload(&task2_bytes, &bundle, &config2),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+
+    port.push_plan(SpawnPlan::Resident);
+    let start2 = ExecutorCommandV1::new(
+        identity2,
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": receipt.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service2, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+    let commands = port.spawned_commands();
+    assert!(
+        commands
+            .last()
+            .is_some_and(|c| c.contains("taisan-verifier") && c.contains(" run ")),
+        "the verifier dispatched for the reclaimed slot: {commands:?}"
+    );
+}
+
+/// The sweep is idempotent: once a binding is settled, further passes
+/// change nothing — the durable proof replays, no record regresses,
+/// nothing signals or respawns.
+#[test]
+fn the_sweep_is_idempotent_across_passes() {
+    let dir = test_dir("sweep-idempotent");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = scripted_port();
+    let service = booted_service(&config, &port);
+    let first_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).expect("state");
+
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&service, "op-prepare", deadline);
+    port.push_plan(SpawnPlan::Unknown {
+        reason: "identity capture failed".into(),
+    });
+    let _ = start(&service, "op-start", deadline);
+    port.exit_all(0);
+    backdate_binding(&state, REQUEST_ID);
+    backdate_sweep_observation(&state, REQUEST_ID);
+
+    let service2 = booted_service(&config, &port);
+    let observe = |op: &str| {
+        ExecutorCommandV1::new(
+            dead_identity(&service2, &first_incarnation),
+            op,
+            OperationKind::Observe,
+            json!({}),
+        )
+        .expect("command")
+    };
+    let receipt = issue_command(&service2, &observe("op-observe")).expect("receipt");
+    assert_eq!(receipt.result["status"], "stopped");
+    let proof = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("swept proof");
+
+    // A second and third pass over the settled binding: identical
+    // durable state, identical answers.
+    let receipt2 = issue_command(&service2, &observe("op-observe-2")).expect("receipt");
+    assert_eq!(receipt2.result["status"], "stopped");
+    let receipt3 = issue_command(&service2, &observe("op-observe-3")).expect("receipt");
+    assert_eq!(receipt3.result["status"], "stopped");
+
+    let proof_again = state
+        .stop_proof(REQUEST_ID)
+        .expect("proof")
+        .expect("swept proof");
+    assert_eq!(
+        proof_again.proof_digest, proof.proof_digest,
+        "the durable proof is written once and replays"
+    );
+    assert_eq!(
+        state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "stopped"
+    );
+    assert_eq!(port.spawn_calls(), 1);
 }
 
 // ---------------------------------------------------------------------
@@ -5705,6 +10618,106 @@ fn a_real_relay_listen_failure_records_unavailable_not_fail() {
     assert_eq!(entry.detail, "relay: listen-failed");
     assert_eq!(entry.exit_code, Some(2));
     drop(blocker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #854: the endpoint verifier obeys the typed exit-code contract
+/// opt-in, strips the reserved marker before executing, and records
+/// exit 2/3 as distinct non-verdict outcomes while legacy argv keeps
+/// every nonzero exit as `fail`.
+#[test]
+fn a_typed_exit_contract_marker_is_stripped_and_exit_2_3_record_distinct_outcomes() {
+    use workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN;
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyResultV1,
+        VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{self, VerifyRun};
+
+    let dir = test_dir("typed-exit-contract");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let typed = |code: &str| {
+        vec![
+            VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("exit {code}"),
+        ]
+    };
+    let declared = vec![
+        typed("0"),
+        typed("1"),
+        typed("2"),
+        typed("3"),
+        typed("4"),
+        vec!["sh".to_string(), "-c".to_string(), "exit 2".to_string()],
+    ];
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        argv: declared.clone(),
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec![],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = VerifyRun {
+        task_path,
+        workspace,
+        out_dir: out_dir.clone(),
+        enforcement: "hygiene".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(verify_run::run(&params), 0);
+    let bytes = std::fs::read(out_dir.join("verification.json")).unwrap();
+    let result = VerifyResultV1::parse(&bytes, 64).expect("the evidence validates");
+    assert_eq!(result.status, "complete");
+    assert_eq!(
+        result
+            .results
+            .iter()
+            .map(|r| r.outcome.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "pass",
+            "fail",
+            "insufficient",
+            "infrastructure_error",
+            "inconclusive",
+            "fail",
+        ]
+    );
+    assert_eq!(
+        result
+            .results
+            .iter()
+            .map(|r| r.argv.clone())
+            .collect::<Vec<_>>(),
+        declared,
+        "evidence carries the declared argv verbatim, marker included"
+    );
+    assert_eq!(result.results[2].exit_code, Some(2));
+    assert_eq!(result.results[3].exit_code, Some(3));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

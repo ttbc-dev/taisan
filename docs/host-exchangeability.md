@@ -20,7 +20,7 @@ against the real GitHub adapter, not these fixtures.
 | --- | --- | --- | --- |
 | Host IDs | Globally unique change-request IDs (`cr-N`); display numbers per repository | Per-project IID (`!N`) as both identity and display number — the same `!1` on two repositories names different change requests; only the scoped pair is stable | Globally unique change-request IDs; display numbers per repository |
 | Remote head model | Head snapshotted at open; moves only by direct remote edit | Head derived from the source branch — a push to the branch moves the change-request head (`push_to_an_open_merge_requests_source_branch_surfaces_the_new_head`) | Head snapshotted at open |
-| Declared capabilities | Full baseline + discussion/ready writes (14) | Baseline minus `issue_read` (9) — a source-bound Work is rejected `unsupported_capability` | Reads + `push_ref` + `change_request_create` (7) |
+| Declared capabilities | Full baseline + discussion/ready writes (15) | Baseline minus `issue_read` (10) — a source-bound Work is rejected `unsupported_capability` | Reads + `push_ref` + `change_request_create` (7) |
 | Effect behavior | Absent source branch yields a synthesized head | Absent source branch is a `failed` receipt (`gitlab_fixture_open_without_source_branch_is_a_failed_receipt`) | Head-bound and discussion writes are `unsupported` receipts |
 | Host binding | Optional per-instance binding (`for_host`) | Always bound to one host instance; drains only its own intents | Single-instance model |
 
@@ -57,6 +57,7 @@ and no fixture is substituted. Suite runner: `run_suite` in
 | HC-OPT-06 `thread_reply` | covered — `thread_reply_applies_with_readback` | explicit unsupported — `thread_reply` refused | explicit unsupported — `thread_reply` refused | incomplete — spike not run |
 | HC-OPT-07 `thread_resolve` | covered — `thread_resolve_applies_with_readback` | explicit unsupported — `resolve_thread` refused | explicit unsupported — `resolve_thread` refused | incomplete — spike not run |
 | HC-READ-01 typed reads | covered — issue read is repository-scoped and revision-bound | explicit unsupported (`issue_read` undeclared) | explicit unsupported (`issue_read` undeclared) | incomplete — spike not run |
+| HC-READ-02 typed comment reads | covered — comment read is repository- and change-scoped | covered — same repository/change scoping | explicit unsupported (`comment_read` undeclared) | incomplete — spike not run |
 | HC-LIFE-03 rename/actor/restart | partial — restart via durable-store tests; rename and actor change uncovered | partial — same | partial — same | incomplete — spike not run |
 
 HC-CAP-02 measures a fixture's own explicit-unsupported behavior; a
@@ -129,16 +130,21 @@ constitutes, or may be read as, live evidence.
   absent from the `HostAction` vocabulary — structurally unsupported,
   not yet implementable (HC-CAP-03, covered by a fixture-independent
   type-level check on all fixtures).
-- Issue content reads are typed and covered by fixtures declaring
-  `issue_read` (HC-READ-01); comment and thread read-model operations
-  are not in the contract vocabulary, so that part of the row remains
+- `HC-READ-01` is covered by fixtures declaring `issue_read` and
+  explicit-unsupported on those that do not; `HC-READ-02` is covered on
+  `FixtureGithub` and `GitlabFixture` but explicit-unsupported on
+  `SparseHost` (`comment_read` undeclared), so the row carries no
+  `SparseHost` coverage. Thread read-model operations are not in the
+  contract vocabulary, so that part of the read model remains
   uncovered.
 - The optional-capability rows `HC-OPT-01`, `HC-OPT-03` and
   `HC-OPT-04` record an explicit-unsupported result on every fixture —
   the capabilities are declarable but the operations are absent from
   the `HostAction` vocabulary in this contract version.
 - The optional-capability rows `HC-OPT-02`, `HC-OPT-05`, `HC-OPT-06`
-  and `HC-OPT-07` are covered only on `FixtureGithub` — `GitlabFixture`
+  and `HC-OPT-07` are covered on `FixtureGithub` and on `adapter-real`
+  (the production `GitHubAdapter` over the modeled transport, #835) —
+  `GitlabFixture`
   and `SparseHost` do not declare `mark_ready`, `review_feedback`,
   `thread_reply` or `thread_resolve`, so those cells are the
   declared-set explicit-unsupported outcome and the rows carry no

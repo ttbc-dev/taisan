@@ -49,7 +49,10 @@ fn tmp(name: &str) -> PathBuf {
 ///   FAKE_WRITE      relative file path to create inside the workspace
 ///   FAKE_COMMIT     when set, run the real `produce-commit` helper
 ///                   (`<shim> produce-commit`) inside cwd
+///   FAKE_GIT_RM     path the runtime removes with `git rm`
 ///   FAKE_SYMLINK    target a planted `artifact.json` symlink points to
+///   FAKE_WRITE_MANIFEST  overwrite `artifact.json` with manifest-shaped
+///                        bytes (the tracked-content laundering probe)
 ///   FAKE_PROMPT_CAPTURE  file that receives the `-p` prompt text
 ///   FAKE_ARGV_CAPTURE  file that receives the runtime argv, one per line
 ///   FAKE_VERSION_ORPHAN  seconds a backgrounded --version descendant
@@ -81,9 +84,11 @@ if [ -n "$FAKE_CLOSE_PIPES_HANG" ]; then exec 1>&- 2>&-; sleep "$FAKE_CLOSE_PIPE
 if [ -n "$FAKE_HANG" ]; then sleep "$FAKE_HANG"; fi
 if [ -n "$FAKE_FLOOD" ]; then yes 'flood line' | head -c "$FAKE_FLOOD"; fi
 if [ -n "$FAKE_WRITE" ]; then printf 'fake output\n' > "$FAKE_WRITE"; fi
+if [ -n "$FAKE_WRITE_MANIFEST" ]; then printf '{{"format_version":"taisan.worker.artifact/1","worker":"fake","request_id":"x","invocation_id":"x","status":"success","reason":{{}},"claimed_head":null,"claimed_checks":[]}}\n' > artifact.json; fi
 if [ -n "$FAKE_COMMIT" ]; then
   "$FAKE_SHIM" produce-commit -m fake >/dev/null 2>&1
 fi
+if [ -n "$FAKE_GIT_RM" ]; then git rm -q "$FAKE_GIT_RM" 2>/dev/null || rm -f "$FAKE_GIT_RM"; fi
 if [ -n "$FAKE_SYMLINK" ]; then ln -sf "$FAKE_SYMLINK" artifact.json; fi
 if [ -n "$FAKE_STDERR" ]; then printf '%s\n' "$FAKE_STDERR" >&2; fi
 if [ -n "$FAKE_EVENTS" ]; then cat "$FAKE_EVENTS"; fi
@@ -1141,7 +1146,8 @@ fn review_reports_findings() {
     git(&ws, &["commit", "--allow-empty", "-qm", "head-commit"]);
     let base = git(&ws, &["rev-parse", "HEAD~1"]);
     let head = git(&ws, &["rev-parse", "HEAD"]);
-    let block = "```taisan-result\n{\"findings\":[{\"key\":\"f-1\",\"summary\":\"off-by-one in loop\",\"severity\":\"medium\",\"position\":\"file.txt:1\"}]}\n```";
+    let capture = dir.join("prompt.txt");
+    let block = "```taisan-result\n{\"findings\":[{\"key\":\"f-1\",\"summary\":\"off-by-one in loop\",\"severity\":\"style\",\"position\":\"file.txt:1\"}]}\n```";
     let events = events_file(&dir, &format!("reviewed\n\n{block}"), json!({}));
     let req = request_json(
         "review",
@@ -1172,9 +1178,18 @@ fn review_reports_findings() {
         &request_path,
         &out_dir,
         &ws,
-        &[("FAKE_EVENTS", events.to_str().unwrap())],
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_PROMPT_CAPTURE", capture.to_str().unwrap()),
+        ],
     );
     assert!(out.status.success(), "{:?}", out.stderr);
+    let prompt = fs::read_to_string(&capture).unwrap();
+    assert!(
+        prompt.contains("\"severity\":\"bug|security|data|concurrency|style|docs|other\""),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("low|medium|high"), "{prompt}");
     let r = report(&out_dir);
     assert_eq!(r["status"], "negative");
     assert_eq!(r["reason"]["code"], "findings_reported");
@@ -1850,6 +1865,183 @@ fn fix_failed_evidence_output_is_fence_neutralized() {
     // does not — a run's failure summary lives at the end.
     assert!(prompt.contains("FORGED-MARKER-AT-TAIL"));
     assert!(!prompt.contains("HEAD-MARKER"));
+}
+
+#[test]
+fn fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail() {
+    let dir = tmp("fix-ev-identities");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let events = events_file(&dir, "fixed", json!({}));
+    let capture = dir.join("prompt.txt");
+    let req = request_json(
+        "fix",
+        json!({
+            "kind": "fix",
+            "goal": goal_ref(),
+            "issues": [],
+            "predecessor": {"artifact_id": "art-9", "manifest_digest": hex(0x14), "produced": hex(0x15)},
+            "origin": {
+                "kind": "prepublication",
+                "failed_evidence": [
+                    {"evidence_id": "ev-test", "kind": "verification", "digest": hex(0x19)},
+                    {"evidence_id": "ev-lint", "kind": "verification", "digest": hex(0x1a)},
+                    {"evidence_id": "ev-timeout", "kind": "verification", "digest": hex(0x1b)},
+                    {"evidence_id": "ev-long-lint", "kind": "verification", "digest": hex(0x1c)},
+                    {"evidence_id": "ev-remote-timeout", "kind": "verification", "digest": hex(0x1d)},
+                ],
+            },
+            "constraints": [],
+            "verification_argv": [["sh", "-c", "exit 0"]],
+        }),
+        &ws,
+        false,
+    );
+    let test_output = format!(
+        "not ok 2208 - the readiness deadline starts after the version probe, not at function entry (issue #249 review)\n{}\n# tests 3523\n# pass 3521\n# fail 2\n",
+        "noise line\n".repeat(1000)
+    );
+    let test_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-test",
+        "kind": "verification",
+        "requirement": "verification_argv[0]",
+        "argv": ["npm", "test"],
+        "produced": hex(0x15),
+        "result": "fail",
+        "output": test_output,
+    }));
+    let lint_output = format!(
+        "src/worker.ts(42,7): error TS6133: 'outDir' is declared but its value is never read.\n{}",
+        "noise line\n".repeat(1000)
+    );
+    let lint_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-lint",
+        "kind": "verification",
+        "requirement": "verification_argv[1]",
+        "argv": ["npm", "run", "lint"],
+        "produced": hex(0x15),
+        "result": "fail",
+        "output": lint_output,
+    }));
+    let timeout_output = format!(
+        "runner exceeded 5s\nnot ok 1 - timed out local failure\n{}\n# fail 1\n",
+        "noise line\n".repeat(1000)
+    );
+    let timeout_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-timeout",
+        "kind": "verification",
+        "requirement": "verification_argv[2]",
+        "argv": ["npm", "test"],
+        "produced": hex(0x15),
+        "result": "inconclusive",
+        "output": timeout_output,
+    }));
+    let long_lint_path = format!("src/{}/{}", "deep/".repeat(60), "worker.ts");
+    let long_lint_output = format!(
+        "{long_lint_path}(42,7): error TS6133: 'outDir' is declared but its value is never read.\n{}",
+        "noise line\n".repeat(1000)
+    );
+    let long_lint_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-long-lint",
+        "kind": "verification",
+        "requirement": "verification_argv[3]",
+        "argv": ["npm", "run", "lint"],
+        "produced": hex(0x15),
+        "result": "fail",
+        "output": long_lint_output,
+    }));
+    let remote_timeout_output = format!(
+        "runner exceeded 30000ms\nnot ok 1 - remote timeout failure\n{}\n# fail 1\n",
+        "noise line\n".repeat(1000)
+    );
+    let remote_timeout_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-remote-timeout",
+        "kind": "verification",
+        "requirement": "verification_argv[4]",
+        "argv": ["npm", "test"],
+        "produced": hex(0x15),
+        "result": "inconclusive",
+        "output": remote_timeout_output,
+    }));
+    let (request_path, _, out_dir) = dispatch(
+        "fix-ev-identities",
+        &req,
+        &[
+            ("goal.md", "Repair it.\n"),
+            (
+                "evidence-0.json",
+                std::str::from_utf8(&test_evidence).unwrap(),
+            ),
+            (
+                "evidence-1.json",
+                std::str::from_utf8(&lint_evidence).unwrap(),
+            ),
+            (
+                "evidence-2.json",
+                std::str::from_utf8(&timeout_evidence).unwrap(),
+            ),
+            (
+                "evidence-3.json",
+                std::str::from_utf8(&long_lint_evidence).unwrap(),
+            ),
+            (
+                "evidence-4.json",
+                std::str::from_utf8(&remote_timeout_evidence).unwrap(),
+            ),
+        ],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_COMMIT", "1"),
+            ("FAKE_PROMPT_CAPTURE", capture.to_str().unwrap()),
+        ],
+    );
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let r = report(&out_dir);
+    assert_eq!(r["status"], "success");
+    let prompt = fs::read_to_string(&capture).unwrap();
+    assert!(
+        prompt.contains("not ok 2208 - the readiness deadline starts after the version probe"),
+        "failing test identity reaches the fix prompt: {prompt}"
+    );
+    assert!(prompt.contains("# fail 2"), "{prompt}");
+    assert!(prompt.contains("failure identities:"), "{prompt}");
+    assert!(
+        prompt.contains("src/worker.ts(42,7): error TS6133"),
+        "lint diagnostic reaches the fix prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("runner exceeded 5s"),
+        "the local synthetic diagnostic reaches the fix prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("runner exceeded 30000ms"),
+        "the endpoint timeout diagnostic reaches the fix prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("error TS6133"),
+        "a long diagnostic's marker survives bounding into the fix prompt: {prompt}"
+    );
 }
 
 #[test]
@@ -3072,18 +3264,20 @@ fn a_remote_invocation_produces_the_handoff_manifest() {
     );
     assert!(out.status.success(), "run failed: {:?}", out.stderr);
 
-    // The produced commit carries the manifest itself — the runtime's
-    // own commit is its parent, the launch's init head the grandparent.
+    // The produced commit sweeps the runtime's leftovers but never
+    // carries the manifest slot — and with nothing else left over
+    // the sweep leaves the index clean, so the produced head is the
+    // runtime's own commit (#788).
     let produced = git(&ws, &["rev-parse", "HEAD"]);
     assert_eq!(
-        git(&ws, &["rev-parse", "HEAD~2"]),
+        git(&ws, &["rev-parse", "HEAD~1"]),
         init_head,
-        "produced = runtime commit + manifest sweep"
+        "produced = the runtime commit; a slot-only sweep leaves no commit"
     );
     assert_eq!(
         git(&ws, &["ls-tree", "--name-only", "HEAD", "artifact.json"]),
-        "artifact.json",
-        "the produced commit carries the declared output"
+        "",
+        "a produced commit destined for publication carries no orchestrator evidence"
     );
     assert_eq!(
         git(&ws, &["ls-tree", "--name-only", "HEAD", "produced.txt"]),
@@ -3104,7 +3298,8 @@ fn a_remote_invocation_produces_the_handoff_manifest() {
     ));
 
     // `out/handoff.json` names the produced commit and the descriptor
-    // set the produced tree carries.
+    // set the collection carries; `out/artifact.json` holds the bound
+    // manifest bytes the descriptor names.
     let handoff: RemoteHandoffV1 = serde_json::from_slice(
         &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
     )
@@ -3125,6 +3320,12 @@ fn a_remote_invocation_produces_the_handoff_manifest() {
         sha256_hex("artifact-v1", &manifest_bytes)
     );
     assert_eq!(artifact.bytes, manifest_bytes.len() as u64);
+    let member_bytes =
+        fs::read(out_dir.join("artifact.json")).expect("out/artifact.json must exist");
+    assert_eq!(
+        member_bytes, manifest_bytes,
+        "the member binds the same bytes"
+    );
 }
 
 /// Under managed custody the declared `verification_argv` defers to
@@ -3184,12 +3385,13 @@ fn a_marked_invocation_defers_the_declared_checks() {
     );
 }
 
-/// Remote custody puts the produced commit's bound manifest in the
-/// tree, so a successor's checkout holds the *predecessor's* manifest
-/// as tracked bytes. That tracked file is superseded shim evidence,
-/// not repository content: the produced commit must carry this
-/// invocation's own bound manifest — a foreign manifest left in place
-/// could never become `Present` for the collection.
+/// A chain staged before the manifest moved to `out/artifact.json`
+/// (#788) may still hold the *predecessor's* manifest as tracked
+/// bytes. That tracked file is superseded shim evidence, not
+/// repository content: the workspace write supersedes it and the
+/// produced sweep drops the slot from the index, so the produced
+/// commit deletes the slot outright — a manifest-shaped
+/// `artifact.json` never reaches the published head again.
 #[test]
 fn a_remote_invocation_supersedes_a_predecessor_manifest() {
     let dir = tmp("remote-supersede");
@@ -3245,28 +3447,30 @@ fn a_remote_invocation_supersedes_a_predecessor_manifest() {
     );
     assert!(out.status.success(), "run failed: {:?}", out.stderr);
 
-    // The produced commit carries this invocation's bound manifest —
-    // never the predecessor's tracked bytes.
-    let produced_blob = git(&ws, &["show", "HEAD:artifact.json"]);
-    let produced_manifest: Value =
-        serde_json::from_str(&produced_blob).expect("produced artifact.json parses");
+    // The produced tip carries no manifest slot at all: the
+    // superseded predecessor file is deleted by the sweep, and this
+    // invocation's bound manifest lives in the workspace plus the
+    // out member — never the produced tree.
     assert_eq!(
-        produced_manifest["format_version"].as_str(),
-        Some("taisan.worker.artifact/1")
+        git(&ws, &["ls-tree", "--name-only", "HEAD", "artifact.json"]),
+        "",
+        "the produced tip drops the superseded slot"
     );
+    let workspace_manifest: Value =
+        serde_json::from_slice(&fs::read(ws.join("artifact.json")).expect("workspace manifest"))
+            .expect("workspace artifact.json parses");
     assert_eq!(
-        produced_manifest["invocation_id"].as_str(),
+        workspace_manifest["invocation_id"].as_str(),
         Some("inv-1"),
-        "the produced manifest binds this invocation: {produced_blob}"
+        "the workspace write superseded the predecessor bytes"
     );
-    assert_eq!(produced_manifest["request_id"].as_str(), Some("e-1:inv:1"),);
     assert_eq!(
         git(&ws, &["diff", "--name-status", "HEAD~2", "HEAD"]),
-        "M\tartifact.json\nA\trepair.txt",
-        "the produced delta is the runtime's repair plus the manifest supersede"
+        "D\tartifact.json\nA\trepair.txt",
+        "the produced delta is the runtime's repair plus the slot deletion"
     );
 
-    // The handoff descriptor digests the produced bytes.
+    // The handoff descriptor digests the collected member bytes.
     let handoff: RemoteHandoffV1 = serde_json::from_slice(
         &fs::read(out_dir.join("handoff.json")).expect("handoff.json must exist"),
     )
@@ -3280,6 +3484,11 @@ fn a_remote_invocation_supersedes_a_predecessor_manifest() {
     assert_eq!(
         artifact.claimed_sha256,
         sha256_hex("artifact-v1", &manifest_bytes)
+    );
+    assert_eq!(
+        fs::read(out_dir.join("artifact.json")).unwrap(),
+        manifest_bytes,
+        "the out member carries this invocation's bound manifest"
     );
 }
 
@@ -3332,6 +3541,140 @@ fn a_remote_invocation_never_rewrites_tracked_non_manifest_artifact() {
         git(&ws, &["show", "HEAD:artifact.json"]),
         "real repository content",
         "tracked non-manifest content is never rewritten"
+    );
+}
+
+/// The runtime cannot launder tracked content into the debris class:
+/// an overwrite of a tracked non-manifest `artifact.json` with
+/// manifest-shaped bytes mid-run keeps the slot in the produced
+/// commit — the committed HEAD blob, never the runtime-writable
+/// workspace file, decides the class — so the entry rides the delta
+/// as real work for the collection's `Unfulfillable` collision
+/// verdict instead of becoming a mechanical drop of "debris".
+#[test]
+fn a_remote_overwrite_of_tracked_content_stays_in_the_produced_commit() {
+    let dir = tmp("remote-laundered-slot");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    fs::write(ws.join("artifact.json"), "real repository content\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "upstream ships artifact.json"]);
+    let base = git(&ws, &["rev-parse", "HEAD"]);
+
+    let events = events_file(
+        &dir,
+        "worked\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) = dispatch("remote-laundered", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE_MANIFEST", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    assert_eq!(
+        git(&ws, &["diff", "--name-status", &base, "HEAD"]),
+        "M\tartifact.json",
+        "the runtime's overwrite stays — a `D` would be laundered evidence"
+    );
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        "{\"format_version\":\"taisan.worker.artifact/1\",\"worker\":\"fake\",\"request_id\":\"x\",\"invocation_id\":\"x\",\"status\":\"success\",\"reason\":{},\"claimed_head\":null,\"claimed_checks\":[]}",
+        "the produced slot entry is the runtime's own bytes, never a drop"
+    );
+}
+
+/// The runtime cannot launder tracked content into the debris class
+/// by *committing* its overwrite: post-run HEAD then carries
+/// manifest-shaped bytes at the slot, so a gate that re-reads HEAD
+/// would read debris, rewrite the slot, and have the sweep launder
+/// the overwrite into a silent `D` of tracked content. The custody
+/// classification is captured from the pre-run HEAD tree, so the
+/// committed overwrite stays in the produced commit as the runtime's
+/// own modification — and the collection's `Unfulfillable` collision
+/// verdict stands.
+#[test]
+fn a_committed_runtime_overwrite_never_strips_tracked_content() {
+    let dir = tmp("remote-committed-laundered-slot");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    fs::write(ws.join("artifact.json"), "real repository content\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "upstream ships artifact.json"]);
+    let base = git(&ws, &["rev-parse", "HEAD"]);
+
+    let events = events_file(
+        &dir,
+        "worked\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-committed-laundered", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_WRITE_MANIFEST", "1"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    assert_eq!(
+        git(&ws, &["diff", "--name-status", &base, "HEAD"]),
+        "M\tartifact.json\nA\tproduced.txt",
+        "the runtime's committed overwrite stays — a `D` would be laundered evidence"
+    );
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        "{\"format_version\":\"taisan.worker.artifact/1\",\"worker\":\"fake\",\"request_id\":\"x\",\"invocation_id\":\"x\",\"status\":\"success\",\"reason\":{},\"claimed_head\":null,\"claimed_checks\":[]}",
+        "the produced slot entry is the runtime's own bytes, never a drop"
+    );
+    // The shim's write gate skipped: the workspace file is the
+    // runtime's bytes, and the member binds those same bytes — the
+    // collection refuses `Unfulfillable` with the produced slot present.
+    let workspace_slot = fs::read(ws.join("artifact.json")).unwrap();
+    assert_eq!(
+        fs::read(out_dir.join("artifact.json")).unwrap(),
+        workspace_slot,
+        "the member binds the workspace bytes, which the collection refuses Unfulfillable"
     );
 }
 
@@ -3398,13 +3741,12 @@ fn a_local_invocation_never_supersedes_a_tracked_manifest() {
 }
 
 /// A managed repository may ignore `artifact.json`; the produced
-/// commit still must carry the declared manifest — the handoff's
-/// descriptor is checked against the produced blob, never the
-/// workspace file, so an ignored slot could never resolve. The sweep
-/// stages the slot by force: `.gitignore` decides repository content,
-/// never evidence.
+/// commit still must never carry it — the handoff's descriptor
+/// resolves against the collected `out/artifact.json` member, never
+/// the workspace file, so an ignored slot stays evidence-only:
+/// `.gitignore` decides repository content, never evidence (#788).
 #[test]
-fn a_remote_invocation_commits_an_ignored_manifest() {
+fn a_remote_invocation_never_commits_an_ignored_manifest() {
     let dir = tmp("remote-ignored-manifest");
     let fake = fake_runtime(&dir);
     let ws = workspace(&dir);
@@ -3445,14 +3787,20 @@ fn a_remote_invocation_commits_an_ignored_manifest() {
     );
     assert!(out.status.success(), "run failed: {:?}", out.stderr);
 
-    // The produced commit carries the ignored manifest — the
-    // descriptor the handoff declares resolves to this invocation's
-    // bound bytes, never Missing.
+    // The produced commit never carries the ignored slot — the
+    // descriptor the handoff declares resolves against the out
+    // member's bound bytes, never Missing.
     let manifest_bytes = fs::read(ws.join("artifact.json")).unwrap();
     assert_eq!(
-        git(&ws, &["show", "HEAD:artifact.json"]),
-        String::from_utf8_lossy(&manifest_bytes).trim_end(),
-        "the produced blob is the bound manifest despite .gitignore"
+        git(&ws, &["ls-tree", "--name-only", "HEAD", "artifact.json"]),
+        "",
+        "an ignored slot stays out of the produced tree"
+    );
+    let member_bytes =
+        fs::read(out_dir.join("artifact.json")).expect("out/artifact.json must exist");
+    assert_eq!(
+        member_bytes, manifest_bytes,
+        "the member binds the same bytes"
     );
     let produced_manifest: Value =
         serde_json::from_slice(&manifest_bytes).expect("manifest parses");
@@ -3477,9 +3825,86 @@ fn a_remote_invocation_commits_an_ignored_manifest() {
     );
 }
 
+/// A worker `git rm` of the manifest slot is never silently undone:
+/// the sweep's add cannot resurrect a deletion the runtime staged —
+/// the produced tip carries `D artifact.json`, and the out member
+/// still carries this invocation's bound manifest (#788).
+#[test]
+fn a_remote_invocation_honors_a_worker_removal_of_the_slot() {
+    let dir = tmp("remote-worker-rm-slot");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    // A legacy chain left the predecessor's manifest tracked.
+    fs::write(
+        ws.join("artifact.json"),
+        serde_json::to_string(&json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "other-worker",
+            "request_id": "e-0:inv:0",
+            "invocation_id": "inv-prev",
+            "status": "success",
+            "reason": {},
+            "claimed_head": null,
+            "claimed_checks": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "predecessor produced"]);
+
+    let events = events_file(
+        &dir,
+        "cleaned\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-worker-rm-slot", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_GIT_RM", "artifact.json"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    assert_eq!(
+        git(&ws, &["ls-tree", "--name-only", "HEAD", "artifact.json"]),
+        "",
+        "the worker's removal stands — the sweep never re-adds the slot"
+    );
+    // The workspace manifest is still written post-exit for the
+    // descriptor, and the out member binds it.
+    let manifest_bytes = fs::read(ws.join("artifact.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest_bytes).expect("manifest parses");
+    assert_eq!(manifest["invocation_id"].as_str(), Some("inv-1"));
+    assert_eq!(
+        fs::read(out_dir.join("artifact.json")).unwrap(),
+        manifest_bytes
+    );
+}
+
 /// The force-stage gate shares the descriptor's regular-file rule:
 /// a tracked symlink at `artifact.json` is repository content —
-/// never rewritten, never force-added as a regular blob, and never
+/// never rewritten, never staged as a regular blob, and never
 /// declared by the handoff. The produced commit keeps the link
 /// itself (mode 120000), so collection's per-artifact verdict is
 /// `Missing`, exactly like the local tracked-collision path.
@@ -3546,6 +3971,141 @@ fn a_remote_invocation_never_force_adds_a_symlinked_slot() {
         handoff.artifacts.iter().all(|a| a.path != "artifact.json"),
         "a non-regular slot is never declared: {:?}",
         handoff.artifacts
+    );
+}
+
+/// A committed symlink whose *link-target text* parses as
+/// `taisan.worker.artifact/1` is still repository content: git stores
+/// the target path as the blob body, and the debris probe classifies
+/// by the tree entry's mode — never by what `cat-file blob` would
+/// return. The produced sweep keeps the link, so the slot rides the
+/// produced delta toward the `Unfulfillable` collision verdict.
+#[test]
+fn a_manifest_target_symlinked_slot_is_never_debris() {
+    let dir = tmp("remote-manifest-link");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    std::os::unix::fs::symlink(
+        "{\"format_version\":\"taisan.worker.artifact/1\"}",
+        ws.join("artifact.json"),
+    )
+    .unwrap();
+    git(&ws, &["add", "-A"]);
+    git(
+        &ws,
+        &["commit", "-qm", "repo ships a manifest-target symlink"],
+    );
+
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-manifest-link", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit still carries the symlink — manifest-shaped
+    // link-target text never classifies the entry as debris.
+    let entry = git(&ws, &["ls-tree", "HEAD", "artifact.json"]);
+    assert!(
+        entry.starts_with("120000"),
+        "artifact.json stays a link in the produced tree: {entry}"
+    );
+}
+
+/// A committed gitlink at `artifact.json` — an unfetched submodule
+/// pin — is repository content too: presence at HEAD is a tree-entry
+/// question (`ls-tree`), not object resolution (`cat-file -e` fails
+/// on an unfetched gitlink). The strip gate must never mechanically
+/// delete the pinned entry from the produced commit.
+#[test]
+fn a_gitlinked_slot_is_never_dropped_from_the_produced_commit() {
+    let dir = tmp("remote-gitlink-slot");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    // A gitlink names a commit object that need not exist locally.
+    git(
+        &ws,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,4b825dc642cb6eb9a060e54bf8d69288fbee4904,artifact.json",
+        ],
+    );
+    git(
+        &ws,
+        &["commit", "-qm", "repo pins an artifact.json submodule"],
+    );
+    // The submodule dir stands in the worktree (uninitialized, so its
+    // commit is unfetched) — otherwise any `git add -A` stages the
+    // deletion itself and the strip gate never sees the slot staged.
+    fs::create_dir(ws.join("artifact.json")).unwrap();
+
+    let events = events_file(
+        &dir,
+        "implemented\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-gitlink-slot", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    // The produced commit still carries the gitlink — an unfetched
+    // submodule pin is repository content, never sweep debris.
+    let entry = git(&ws, &["ls-tree", "HEAD", "artifact.json"]);
+    assert!(
+        entry.starts_with("160000"),
+        "artifact.json stays a gitlink in the produced tree: {entry}"
     );
 }
 

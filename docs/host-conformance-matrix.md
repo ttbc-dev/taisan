@@ -28,6 +28,11 @@ The suite parameterizes over two axes:
   repositories never collide, but they are separate codebases with
   their own remote semantics and write-history encodings (which the
   shared suite never pattern-matches).
+  The production `GitHubAdapter` is registered as `adapter-real`,
+  driven over the in-memory `GitHubApi` transport double: its rows
+  exercise the real adapter code — reconcile-before-write, guarded
+  writes, read-back receipts — with the transport still modeled, so
+  they are adapter-level evidence, never a live-GitHub claim.
   A row is covered for a fixture only by running the unchanged scenario
   against it.
 - **Declared capability set.** Each scenario lists the capabilities it
@@ -68,12 +73,12 @@ explicitly — never a silent skip and never an assumed success.
 | Row | Capability | Required semantics when declared | Result on registered fixtures |
 | --- | --- | --- | --- |
 | HC-OPT-01 | `approve` | Record an eligible actor's approval for the exact revision, with independent evidence; not a comment. | explicit unsupported — operation `approve_change` is absent from `HostAction`. |
-| HC-OPT-02 | `mark_ready` (`ready`) | Establish and observe non-draft state bound to an exact head; the applied receipt reports the ready state and head a fresh read observes. | covered on `FixtureGithub` (`ready_marking_applies_with_fresh_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
+| HC-OPT-02 | `mark_ready` (`ready`) | Establish and observe non-draft state bound to an exact head; the applied receipt reports the ready state and head a fresh read observes. | covered on `FixtureGithub` and `adapter-real` (`ready_marking_applies_with_fresh_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
 | HC-OPT-03 | `request_changes` | Record the actor's host-native change-requesting decision with target revision and evidence; ordinary criticism is not an implementation. | explicit unsupported — operation `request_changes` is absent from `HostAction`. |
 | HC-OPT-04 | `inline_comment` | Post one comment at a validated position in the exact immutable diff snapshot; ambiguous positions are rejected, not moved. | explicit unsupported — operation `post_inline_comment` is absent from `HostAction`. |
-| HC-OPT-05 | `review_feedback` | Publish one head-bound review feedback record; not an approval or merge-policy decision. | covered on `FixtureGithub` (`review_feedback_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
-| HC-OPT-06 | `thread_reply` | Post one marked reply preserving the exact thread identity and action receipt. | covered on `FixtureGithub` (`thread_reply_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
-| HC-OPT-07 | `thread_resolve` | Resolve the identified thread bound to the head its findings were examined at, and observe the effect; a reply is not resolution. | covered on `FixtureGithub` (`thread_resolve_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
+| HC-OPT-05 | `review_feedback` | Publish one head-bound review feedback record; not an approval or merge-policy decision. | covered on `FixtureGithub` and `adapter-real` (`review_feedback_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
+| HC-OPT-06 | `thread_reply` | Post one marked reply preserving the exact thread identity and action receipt. | covered on `FixtureGithub` and `adapter-real` (`thread_reply_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
+| HC-OPT-07 | `thread_resolve` | Resolve the identified thread bound to the head its findings were examined at, and observe the effect; a reply is not resolution. | covered on `FixtureGithub` and `adapter-real` (`thread_resolve_applies_with_readback`); explicit unsupported on `GitlabFixture` and `SparseHost`. |
 
 ## Identity, snapshots, and binding
 
@@ -90,7 +95,8 @@ explicitly — never a silent skip and never an assumed success.
 | HC-DELIV-01 | Duplicate delivery of the same fact is inert: no second write, no second intent. | `repeated_artifact_evidence_does_not_queue_a_second_publish` (fixture adapter). |
 | HC-LIFE-01 | Cancellation defers terminal settlement until outstanding outbox effects reconcile — nothing is settled over an unresolved write. | `cancel_defers_terminal_settlement_until_the_outbox_reconciles` (fixture adapter). |
 | HC-LIFE-02 | Budget failure likewise waits for the outstanding outbox effect. | `budget_failure_waits_for_the_outstanding_outbox_effect` (fixture adapter). |
-| HC-READ-01 | Issue content read is scoped by repository and issue identity and preserves the observed source revision and content digest; the same display number on another repository is a different issue. Comments and thread reads are not yet in the typed vocabulary. | `issue_reads_are_scoped_and_revision_bound` (fixtures declaring `issue_read`); a fixture without `issue_read` asserts admission rejection `unsupported_capability`; comment/thread reads remain uncovered and tracked by the read-model issues. |
+| HC-READ-01 | Issue content read is scoped by repository and issue identity and preserves the observed source revision and content digest; the same display number on another repository is a different issue. Thread reads are not yet in the typed vocabulary. | `issue_reads_are_scoped_and_revision_bound` (fixtures declaring `issue_read`); a fixture without `issue_read` asserts admission rejection `unsupported_capability`; thread reads remain uncovered and tracked by the read-model issues. |
+| HC-READ-02 | Issue-comment read is scoped by repository and change-request identity; a sibling change request on the same repository and the same change-request id on another repository each keep their own comment stream, and each row keeps the host-reported comment identity, stored body, and author. | `comment_reads_are_scoped_by_repository_and_change` (fixtures declaring `comment_read`); a fixture without `comment_read` reports the row's explicit unsupported outcome naming `comment_read`. |
 | HC-LIFE-03 | Host-side rename, actor changes, and restart reconciliation. | Partial: restart durability is exercised by the durable-store tests; rename and mid-Work actor changes are uncovered — tracked by later conformance issues. |
 
 ## What this slice does not claim

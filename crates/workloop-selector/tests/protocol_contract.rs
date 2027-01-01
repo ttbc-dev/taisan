@@ -35,6 +35,7 @@ struct Parts {
     excluded: Vec<IssueRef>,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    additional_verification_argv: Vec<Vec<String>>,
     verification_writable_paths: Vec<String>,
     required_permissions: Vec<String>,
 }
@@ -46,6 +47,7 @@ impl Parts {
             excluded: vec![],
             task_constraints: vec!["constraint-a".to_string()],
             verification_argv: vec!["true".to_string()],
+            additional_verification_argv: vec![],
             verification_writable_paths: vec![],
             required_permissions: vec!["perm-a".to_string()],
         }
@@ -63,6 +65,7 @@ impl Parts {
             deadline_unix_ms: NOW_MS + 60_000,
             task_constraints: &self.task_constraints,
             verification_argv: &self.verification_argv,
+            additional_verification_argv: &self.additional_verification_argv,
             verification_writable_paths: &self.verification_writable_paths,
             required_permissions: &self.required_permissions,
         }
@@ -89,6 +92,7 @@ fn task(intent: &str) -> TaskInput {
         intent: intent.to_string(),
         constraints: vec!["constraint-a".to_string()],
         verification_argv: vec!["true".to_string()],
+        additional_verification_argv: vec![],
         verification_writable_paths: vec![],
     }
 }
@@ -1076,4 +1080,233 @@ fn validate_response_failure_via_mutated_success_envelope() {
     v.as_object_mut().unwrap().remove("capabilities");
     let reply = protocol::validate_response(v.to_string().as_bytes(), &req).unwrap();
     assert!(matches!(reply, SelectorReply::Failure { .. }));
+}
+
+// --- #855 additional verification commands ----------------------------------
+
+/// Owned task with the declared primary + additional commands.
+fn task_with_additional(intent: &str, additional: Vec<Vec<String>>) -> TaskInput {
+    TaskInput {
+        intent: intent.to_string(),
+        constraints: vec!["constraint-a".to_string()],
+        verification_argv: vec!["npm".into(), "run".into(), "lint".into()],
+        additional_verification_argv: additional,
+        verification_writable_paths: vec![],
+    }
+}
+
+fn proposal_with_task(issue_ref: IssueRef, task: TaskInput) -> Proposal {
+    let source = SourceBinding {
+        issue: issue_ref,
+        revision: "rev-1".to_string(),
+        content_digest: "digest-1".to_string(),
+    };
+    let permissions = vec!["perm-a".to_string()];
+    let sources = vec![source];
+    Proposal {
+        key: proposal_key("test-sel", 1, 7, &sources, &task, &permissions),
+        selector: workloop_core::identity::AdapterId::new("test-sel").unwrap(),
+        selector_version: 1,
+        policy_revision: 7,
+        sources,
+        task,
+        required_permissions: permissions,
+        provenance: Provenance::default(),
+    }
+}
+
+/// #855: the member is absent from pre-change request bytes and joins
+/// identity only when declared.
+#[test]
+fn additional_verification_argv_emit_only_when_declared() {
+    let parts = Parts::new();
+    let req = protocol::prepare_request(&parts.spec(4), NOW_MS).unwrap();
+    let text = String::from_utf8(req.bytes.clone()).unwrap();
+    assert!(
+        !text.contains("additional_verification_argv"),
+        "an empty tail omits the member: {text}"
+    );
+    let parsed = protocol::parse_request(&req.bytes).expect("own request parses");
+    assert!(parsed.additional_verification_argv.is_empty());
+
+    // Identical task without the member keeps the pre-change key.
+    let empty = task_with_additional("fix", vec![]);
+    let before = proposal_key(
+        "test-sel",
+        1,
+        7,
+        &[SourceBinding {
+            issue: issue("1"),
+            revision: "rev-1".into(),
+            content_digest: "digest-1".into(),
+        }],
+        &empty,
+        &["perm-a".to_string()],
+    );
+
+    let mut parts = Parts::new();
+    parts.verification_argv = vec!["npm".into(), "run".into(), "lint".into()];
+    parts.additional_verification_argv = vec![
+        vec!["npm".into(), "test".into()],
+        vec!["npm".into(), "run".into(), "verify:shadow-read-only".into()],
+    ];
+    let req = protocol::prepare_request(&parts.spec(4), NOW_MS).unwrap();
+    let text = String::from_utf8(req.bytes.clone()).unwrap();
+    assert!(text.contains("additional_verification_argv"), "{text}");
+    let parsed = protocol::parse_request(&req.bytes).expect("own request parses");
+    assert_eq!(
+        parsed.additional_verification_argv,
+        vec![
+            vec!["npm".to_string(), "test".to_string()],
+            vec![
+                "npm".to_string(),
+                "run".to_string(),
+                "verify:shadow-read-only".to_string()
+            ],
+        ]
+    );
+
+    let declared = task_with_additional(
+        "fix",
+        vec![
+            vec!["npm".into(), "test".into()],
+            vec!["npm".into(), "run".into(), "verify:shadow-read-only".into()],
+        ],
+    );
+    let after = proposal_key(
+        "test-sel",
+        1,
+        7,
+        &[SourceBinding {
+            issue: issue("1"),
+            revision: "rev-1".into(),
+            content_digest: "digest-1".into(),
+        }],
+        &declared,
+        &["perm-a".to_string()],
+    );
+    assert_ne!(before, after, "declared tail must join proposal identity");
+}
+
+/// #855: response echo is mandatory when declared and must reject any
+/// drop, rewrite, addition, or reorder.
+#[test]
+fn additional_verification_argv_echo_is_strict() {
+    let mut parts = Parts::new();
+    parts.verification_argv = vec!["npm".into(), "run".into(), "lint".into()];
+    parts.additional_verification_argv = vec![
+        vec!["npm".into(), "test".into()],
+        vec!["npm".into(), "run".into(), "verify:shadow-read-only".into()],
+    ];
+    let req = protocol::prepare_request(&parts.spec(4), NOW_MS).unwrap();
+    let declared = task_with_additional(
+        "fix",
+        vec![
+            vec!["npm".into(), "test".into()],
+            vec!["npm".into(), "run".into(), "verify:shadow-read-only".into()],
+        ],
+    );
+    let proposal = proposal_with_task(issue("1"), declared.clone());
+    let bytes = response_bytes("req-1", std::slice::from_ref(&proposal));
+    assert!(matches!(
+        protocol::validate_response(&bytes, &req),
+        Ok(SelectorReply::Success { .. })
+    ));
+    let response_json = response_json("req-1", &[proposal]);
+    assert_eq!(
+        response_json["candidates"][0]["task"]["additional_verification_argv"],
+        serde_json::json!([["npm", "test"], ["npm", "run", "verify:shadow-read-only"]])
+    );
+
+    // Dropped member fails the echo rule.
+    let mut dropped = response_json.clone();
+    remove_key_at(
+        &mut dropped,
+        &["candidates", "0", "task", "additional_verification_argv"],
+    );
+    assert_eq!(
+        contract_rule(validate(&dropped, &req)),
+        "additional_verification_argv"
+    );
+    // Reordered commands fail too.
+    let mut reordered = response_json.clone();
+    reordered["candidates"][0]["task"]["additional_verification_argv"] =
+        serde_json::json!([["npm", "run", "verify:shadow-read-only"], ["npm", "test"]]);
+    assert_eq!(
+        contract_rule(validate(&reordered, &req)),
+        "additional_verification_argv"
+    );
+    // Added member when the request declared none fails.
+    let mut plain_parts = Parts::new();
+    plain_parts.verification_argv = vec!["npm".into(), "run".into(), "lint".into()];
+    let plain_req = protocol::prepare_request(&plain_parts.spec(4), NOW_MS).unwrap();
+    let added = response_json_for(
+        &plain_req,
+        task_with_additional("fix", vec![vec!["npm".into(), "test".into()]]),
+    );
+    assert_eq!(
+        contract_rule(validate(&added, &plain_req)),
+        "additional_verification_argv"
+    );
+    // A malformed member refuses on shape before equality.
+    let mut malformed = response_json;
+    malformed["candidates"][0]["task"]["additional_verification_argv"] = serde_json::json!([[]]);
+    assert_eq!(
+        contract_rule(validate(&malformed, &req)),
+        "additional_verification_argv"
+    );
+}
+
+fn response_json_for(req: &ValidatedRequest, task: TaskInput) -> serde_json::Value {
+    assert_eq!(task.verification_argv, req.verification_argv);
+    let proposal = proposal_with_task(issue("1"), task);
+    response_json(&req.request_id, &[proposal])
+}
+
+/// #855: bounds and the primary-required rule refuse on both ends.
+#[test]
+fn additional_verification_argv_bounds_and_primary_rule() {
+    // Empty primary with a nonempty tail refuses.
+    let mut parts = Parts::new();
+    parts.verification_argv = vec![];
+    parts.additional_verification_argv = vec![vec!["npm".into(), "test".into()]];
+    assert_eq!(
+        contract_rule(protocol::prepare_request(&parts.spec(4), NOW_MS)),
+        "additional_verification_argv"
+    );
+
+    // Too many commands.
+    let mut parts = Parts::new();
+    parts.verification_argv = vec!["true".into()];
+    parts.additional_verification_argv =
+        vec![vec!["true".into()]; protocol::MAX_ADDITIONAL_VERIFICATION_COMMANDS + 1];
+    assert_eq!(
+        contract_rule(protocol::prepare_request(&parts.spec(4), NOW_MS)),
+        "additional_verification_argv"
+    );
+
+    // Empty inner command.
+    let mut parts = Parts::new();
+    parts.verification_argv = vec!["true".into()];
+    parts.additional_verification_argv = vec![vec![]];
+    assert_eq!(
+        contract_rule(protocol::prepare_request(&parts.spec(4), NOW_MS)),
+        "additional_verification_argv"
+    );
+
+    // Oversized inner item / total.
+    let mut parts = Parts::new();
+    parts.verification_argv = vec!["true".into()];
+    parts.additional_verification_argv = vec![vec!["x".repeat(protocol::MAX_ARGV_ITEM_BYTES + 1)]];
+    assert_eq!(
+        contract_rule(protocol::prepare_request(&parts.spec(4), NOW_MS)),
+        "additional_verification_argv"
+    );
+    let mut parts = Parts::new();
+    parts.verification_argv = vec!["true".into()];
+    parts.additional_verification_argv = vec![vec!["x".repeat(protocol::MAX_ARGV_ITEM_BYTES); 5]];
+    assert_eq!(
+        contract_rule(protocol::prepare_request(&parts.spec(4), NOW_MS)),
+        "additional_verification_argv"
+    );
 }

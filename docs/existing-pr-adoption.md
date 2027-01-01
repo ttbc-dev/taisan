@@ -136,6 +136,19 @@ recorded bound pauses the Execution for an operator decision rather than
 dispatching one further repair. Head movement observed at any point
 invalidates prior conclusions exactly as it does for managed Work.
 
+## Recovery after operator cancellation
+
+An operator `cancel` is a durable Work-level terminal intent: the
+automatic review-arm reconciler and coverage scan never reopen it, its
+open review arms close with a recorded reason, and its late Executions
+cannot infer the Work back to live (review-arming.md §4.1, lifecycle.md).
+For an already-open change request the authorized recovery is a fresh
+`adopt` naming the same change with its exact currently observed head and
+base: the acceptance commit creates a new Work and re-binds the durable
+`change_bindings` row to it, while the cancelled Work, its arms, and its
+history stay retained. `submit` remains the path for new work on a new
+branch; there is no in-place reopen of a cancelled Work.
+
 ## Manual intervention for an unadoptable PR
 
 Admission is deliberately narrow; each refusal names the operator path:

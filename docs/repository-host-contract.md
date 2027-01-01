@@ -39,7 +39,7 @@ The following capabilities extend that baseline. Each has one defined effect, ra
 | `checks_read` | Return named check identities, conclusions, source availability, and the exact change-request revision examined. Missing/unavailable required checks never become passing checks. |
 | `review_findings_read` | Return findings and their review target/source, preserving old-head evidence and source availability. Empty findings are meaningful only with an available source. |
 | `inline_comment` | Post one comment at a validated location in the specified immutable diff snapshot, including source head, comparison base, and target revision. Ambiguous/outdated positions are rejected, never moved to a different line silently. |
-| `review_feedback` | Publish one head-bound review feedback record. It is not an approval or a host merge-policy decision. |
+| `review_feedback` | Publish one head-bound review feedback record (optionally carrying inline comments attached to that same review). It is not an approval or a host merge-policy decision. |
 | `approve` | Record an eligible actor's approval for the specified change request and exact revision, with independently observable evidence. Core separately evaluates reviewer independence and required approval policy. |
 | `request_changes` | Record the requested actor's host-native change-requesting decision with target revision and evidence. Posting ordinary criticism is not an implementation of this capability. |
 | `thread_reply` | Post one marked reply to the specified change-request thread, preserving the exact thread identity and action receipt. |

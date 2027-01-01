@@ -1166,6 +1166,35 @@ pub fn verify_receipt(
     }
 }
 
+/// The `limit_scope` member value a `refused`/`limit_exceeded` start
+/// answer carries when it names the endpoint's bounded execution-slot
+/// pool (#696, contract §4) — the only scope that is transient
+/// backpressure rather than a durable verdict.
+pub const EXECUTION_SLOTS_LIMIT_SCOPE: &str = "execution_slots";
+
+/// The one classification every ledger shares for a start-leg
+/// `refused`/`limit_exceeded` result: `limit_scope` naming
+/// [`EXECUTION_SLOTS_LIMIT_SCOPE`], or the member absent — the shape a
+/// pre-#696 endpoint minted, when slot saturation was the only
+/// start-leg `limit_exceeded` — is the transient busy answer; any
+/// other scope is a different bound's durable verdict (contract §4).
+/// Endpoint storage/replay, coordinator classification, and the
+/// durable store's supersede/clear gates all delegate here so the
+/// rule cannot drift between layers.
+pub fn result_is_slot_saturation(result: &serde_json::Value) -> bool {
+    result.get("status").and_then(|s| s.as_str()) == Some("refused")
+        && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+        && result
+            .get("limit_scope")
+            .map(|v| v.as_str() == Some(EXECUTION_SLOTS_LIMIT_SCOPE))
+            .unwrap_or(true)
+}
+
+/// [`result_is_slot_saturation`] over a receipt's result.
+pub fn receipt_is_slot_saturation(receipt: &ExecutorReceiptV1) -> bool {
+    result_is_slot_saturation(&receipt.result)
+}
+
 // ---------------------------------------------------------------------
 // Remote handoff manifest — `taisan.remote.handoff/1` (contract §6,
 // docs/handoff-manifest-custody.md)
@@ -1356,9 +1385,10 @@ pub const MAX_VERIFY_TASK_BYTES: u64 = 256 * 1024;
 /// Canonical body bound for collected verification evidence — one
 /// documented bound rule, producer and consumer alike: the endpoint
 /// verifier bounds the body it writes to this limit (retained
-/// `output_tail` windows are the slack, trimmed to fit), and the
-/// collection parses with it. The negotiated `output_cap` bounds each
-/// command's capture, never the collected body.
+/// `output_tail` excerpts — failure identities plus trailing window —
+/// are the slack, trimmed to fit), and the collection parses with it.
+/// The negotiated `output_cap` bounds each command's capture, never
+/// the collected body.
 pub const MAX_VERIFY_RESULT_BYTES: u64 = 1024 * 1024;
 /// The declared command set bound — one slot per requirement.
 pub const MAX_VERIFY_COMMANDS: usize = 64;
@@ -1538,6 +1568,17 @@ impl VerifyTaskV1 {
                     )));
                 }
             }
+            // The typed exit-code contract marker is an argv element
+            // the runner strips before execution — it is not a
+            // program on its own.
+            if argv.first().map(String::as_str)
+                == Some(crate::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN)
+                && argv.len() < 2
+            {
+                return Err(invalid(
+                    "typed exit-contract marker must be followed by the command".into(),
+                ));
+            }
         }
         if self.environment.profile_id.is_empty() {
             return Err(invalid("environment.profile_id is absent".into()));
@@ -1632,14 +1673,21 @@ pub struct VerifyCommandEvidence {
     /// The declared argv verbatim — bound-checked against the digest
     /// and the coordinator's own command set.
     pub argv: Vec<String>,
-    /// `pass` | `fail` | `inconclusive` | `unavailable` — the closed
-    /// outcome set. `unavailable` names an operational failure on the
-    /// endpoint: the machinery could not run the command (spawn
-    /// failure, typed pre-launch refusal, or relay-reported
-    /// infrastructure fault). It is honest non-evidence, never a
-    /// verdict — the collector records it under the typed
-    /// operational marker, and a forged `unavailable` can only
-    /// *downgrade* a slot, never fabricate a proof (#602 Stage C).
+    /// `pass` | `fail` | `inconclusive` | `insufficient` |
+    /// `infrastructure_error` | `unavailable` — the closed outcome
+    /// set. `insufficient`/`infrastructure_error` are the typed
+    /// exit-code contract classes (#854: exit 2/3 of a command that
+    /// opted in via the reserved leading argv element); they are
+    /// non-verdicts — never a violation and never proof — that hold
+    /// no finality over their binding, so a post-repair
+    /// re-verification's verdict supersedes them.
+    /// `unavailable` names an operational failure on the endpoint:
+    /// the machinery could not run the command (spawn failure, typed
+    /// pre-launch refusal, or relay-reported infrastructure fault). It
+    /// is honest non-evidence, never a verdict — the collector records
+    /// it under the typed operational marker, and a forged
+    /// `unavailable` can only *downgrade* a slot, never fabricate a
+    /// proof (#602 Stage C).
     pub outcome: String,
     /// Bounded refusal/timeout detail — never carries host content
     /// the command could not produce.
@@ -1655,8 +1703,10 @@ pub struct VerifyCommandEvidence {
     pub output_bytes: u64,
     /// `item_content_digest` over `output_tail`'s captured bytes.
     pub output_digest: String,
-    /// The bounded captured tail — the same trailing-window rule the
-    /// local runner records.
+    /// The bounded captured excerpt — failure identities extracted
+    /// from a bounded prefix of the log (within the negotiated
+    /// per-command output cap and an 8 MiB ceiling) ahead of the
+    /// retained trailing window (#913).
     pub output_tail: String,
 }
 
@@ -1773,7 +1823,12 @@ impl VerifyResultV1 {
             }
             if !matches!(
                 entry.outcome.as_str(),
-                "pass" | "fail" | "inconclusive" | "unavailable"
+                "pass"
+                    | "fail"
+                    | "inconclusive"
+                    | "insufficient"
+                    | "infrastructure_error"
+                    | "unavailable"
             ) {
                 return Err(invalid(format!(
                     "outcome {:?} is outside the closed set",
@@ -2265,12 +2320,17 @@ impl VerificationRunRecord {
 
     /// Whether a `refused` run's recorded detail proves the remote
     /// run never started — a `bound`/`prepared` deadline miss with no
-    /// start operation ever minted is coordinator-side slowness,
+    /// start operation ever minted, or a prepared deadline refusal
+    /// whose last start attempt received the endpoint's verified
+    /// `refused:limit_exceeded` transient admission answer (admitted
+    /// no writer) — is coordinator-side slowness/backpressure,
     /// transient and retry-eligible: it never consumes the
-    /// `MAX_VERIFY_ATTEMPTS` budget (#726). The durable flag is what
-    /// current mints write; a row minted before the flag existed is
-    /// recognized by the deadline-elapsed note plus a start ordinal
-    /// never spent (`op_counts.start`) — a spent start leaves the
+    /// `MAX_VERIFY_ATTEMPTS` budget (#726, #891). The durable flag is
+    /// what current mints write; durable `start_admission_refused`
+    /// proves the verified limit_exceeded case even on rows minted
+    /// before the flag existed, and a pre-flag row is also recognized
+    /// by the deadline-elapsed note plus a start ordinal never spent
+    /// (`op_counts.start`) — any other spent start leaves the
     /// endpoint's hold unknown, so that refusal keeps its attempt.
     /// Anything unparseable fails closed to attempt-consuming.
     pub fn refused_before_remote_start(&self) -> bool {
@@ -2286,6 +2346,13 @@ impl VerificationRunRecord {
         };
         if detail
             .get("refused_before_remote_start")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if detail
+            .get("start_admission_refused")
             .and_then(|b| b.as_bool())
             .unwrap_or(false)
         {
@@ -3267,6 +3334,57 @@ mod tests {
         }
     }
 
+    // -- slot-saturation classification (contract §4) -----------------
+
+    #[test]
+    fn slot_saturation_scopes_the_transient_busy_answer() {
+        let command = command();
+        for (result, expected) in [
+            // The pre-#696 shape — no `limit_scope` member — is the
+            // legacy transient busy answer.
+            (
+                serde_json::json!({"status": "refused", "reason": "limit_exceeded"}),
+                true,
+            ),
+            (
+                serde_json::json!({
+                    "status": "refused",
+                    "reason": "limit_exceeded",
+                    "limit_scope": "execution_slots",
+                }),
+                true,
+            ),
+            // Any other bound's `limit_exceeded` is a durable verdict.
+            (
+                serde_json::json!({
+                    "status": "refused",
+                    "reason": "limit_exceeded",
+                    "limit_scope": "verify_task_bytes",
+                }),
+                false,
+            ),
+            (
+                serde_json::json!({"status": "refused", "reason": "capability_missing"}),
+                false,
+            ),
+            (serde_json::json!({"status": "started"}), false),
+        ] {
+            assert_eq!(
+                result_is_slot_saturation(&result),
+                expected,
+                "{result} misclassified"
+            );
+            let receipt = receipt_for(&command, result.clone());
+            assert_eq!(receipt_is_slot_saturation(&receipt), expected);
+        }
+        // A non-string `limit_scope` is not the resendable bound.
+        assert!(!result_is_slot_saturation(&serde_json::json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": 7
+        })));
+    }
+
     // -- handshake --------------------------------------------------
 
     #[test]
@@ -3660,5 +3778,99 @@ mod tests {
             S::Collected,
             S::Collecting
         ));
+    }
+
+    #[test]
+    fn verify_result_accepts_typed_exit_contract_outcomes_and_rejects_unknown() {
+        let argv = vec![vec![
+            crate::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "npm".to_string(),
+            "run".to_string(),
+            "verify:shadow-read-only".to_string(),
+        ]];
+        let command_set_digest = verify_command_set_digest(&argv).unwrap();
+        let environment = VerifyEnvironmentReport {
+            profile_id: "profile-1".into(),
+            enforcement: "hygiene".into(),
+            egress_hosts: vec![],
+            toolchain_digest: None,
+            cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
+        };
+        let environment_digest = verify_environment_digest(
+            &environment,
+            "inv-1/patch",
+            &"b".repeat(40),
+            &command_set_digest,
+            "verify/inv-1/patch",
+        )
+        .unwrap();
+        let evidence = |outcome: &str, exit_code: Option<i64>| VerifyCommandEvidence {
+            argv_digest: verify_argv_digest(&argv[0]).unwrap(),
+            argv: argv[0].clone(),
+            outcome: outcome.into(),
+            detail: String::new(),
+            exit_code,
+            signal: None,
+            elapsed_ms: 1,
+            output_bytes: 2,
+            output_digest: item_content_digest(b"ok"),
+            output_tail: "ok".into(),
+        };
+        for (outcome, exit_code) in [
+            ("insufficient", Some(2)),
+            ("infrastructure_error", Some(3)),
+            ("pass", Some(0)),
+            ("fail", Some(1)),
+        ] {
+            let results = vec![evidence(outcome, exit_code)];
+            let result = VerifyResultV1 {
+                format_version: VERIFY_RESULT_V1_FORMAT.into(),
+                verification_id: "verify/inv-1/patch".into(),
+                artifact_id: "inv-1/patch".into(),
+                repository: HandoffRepository {
+                    host: "local".into(),
+                    repository: "inv-1/patch".into(),
+                },
+                produced_commit: "b".repeat(40),
+                command_set_digest: command_set_digest.clone(),
+                environment: environment.clone(),
+                environment_digest: environment_digest.clone(),
+                status: "complete".into(),
+                refusal_reason: None,
+                result_set_digest: verify_result_set_digest(&results).unwrap(),
+                results,
+            };
+            let bytes = result.to_canonical_bytes().unwrap();
+            let parsed = VerifyResultV1::parse(&bytes, 64).unwrap();
+            assert_eq!(parsed.results[0].outcome, outcome);
+            assert_eq!(
+                parsed.results[0].argv[0],
+                crate::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN,
+                "the declared argv stays verbatim including the marker"
+            );
+        }
+        // An outcome outside the closed set is a parse refusal, never
+        // a silently coerced class.
+        let results = vec![evidence("insufficient_typo", Some(2))];
+        let result = VerifyResultV1 {
+            format_version: VERIFY_RESULT_V1_FORMAT.into(),
+            verification_id: "verify/inv-1/patch".into(),
+            artifact_id: "inv-1/patch".into(),
+            repository: HandoffRepository {
+                host: "local".into(),
+                repository: "inv-1/patch".into(),
+            },
+            produced_commit: "b".repeat(40),
+            command_set_digest,
+            environment,
+            environment_digest,
+            status: "complete".into(),
+            refusal_reason: None,
+            result_set_digest: verify_result_set_digest(&results).unwrap(),
+            results,
+        };
+        assert!(VerifyResultV1::parse(&result.to_canonical_bytes().unwrap(), 64).is_err());
     }
 }

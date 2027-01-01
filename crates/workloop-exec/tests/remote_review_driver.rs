@@ -183,6 +183,7 @@ fn bound_endpoint() -> BoundEndpoint {
         coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
         allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
         limits: limits(),
+        max_concurrent_invocations: 1,
     }
 }
 
@@ -287,6 +288,7 @@ fn remote_supervisor_bounded(
         remote_verify: None,
     })
     .with_v2_dispatch(V2Dispatch {
+        workspace_root: None,
         bodies: rig.bodies.clone(),
         sources: vec![RepositorySource {
             repository: repo(),

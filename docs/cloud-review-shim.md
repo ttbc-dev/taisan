@@ -78,7 +78,12 @@ remotely — the capture is built from the supervisor-bound checkout
     deadline, `cwctl review-pilot cancel` is attempted best-effort and
     the report is `limit_reached/deadline_reached`.
 11. `cwctl review-pilot collect` → `status.json` + `verdict.json` →
-    `report/2`.
+    `report/2`. On a `failed`/`cancelled` terminal the collect still
+    runs best-effort and whatever evidence survived classifies through
+    the same provenance layer (table below) — a collect that exits
+    non-zero after leaving partial artifacts classifies those too
+    (an auth/refused result is still possible); only absent or
+    unusable evidence reports `provider_unavailable` as before.
 
 ## Request ↔ cloud-request mapping
 
@@ -110,17 +115,23 @@ remotely — the capture is built from the supervisor-bound checkout
 | --- | --- |
 | verdict `completed`, findings present | `negative` / `findings_reported` |
 | verdict `completed`, no findings | `success` / `completed` |
-| verdict `inconclusive`/`failed`, cloud `failed`/`cancelled`, or any submission/transport/collection error | `unavailable` / `provider_unavailable` |
+| cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` carrying auth-class provenance — a declared `error_class`/`failure.class` kind (on the documents or on error-typed `attempts/*/events.jsonl` events), an auth marker in `status.detail`/`verdict.note`, or auth evidence in those events' error-bearing members | `unavailable` / `auth_unavailable` |
+| cloud `failed`/`cancelled` or verdict `inconclusive`/`failed` the remote declares non-retryable (`failure.retryable: false` on either document) or a contract-class kind (`invalid_judge_output`, `fetch_bounds`, …, on the documents or on error-typed events) — an explicit `retryable: true` on either document suppresses this contract-class kind inference and keeps the transient class (auth-class provenance is never suppressed) | `refused` / `provider_refused` |
+| any other verdict `inconclusive`/`failed`, cloud `failed`/`cancelled`, or any submission/transport/collection error | `unavailable` / `provider_unavailable` |
 | admission refusal / capacity-full on submit | `refused` / `provider_refused` |
 | missing/unreadable staged credential, auth-classified tool failure | `unavailable` / `auth_unavailable` |
 | stale review target (live refs ≠ bound), non-PR node id, missing bindings | `unavailable` / `missing_required_input` |
-| request deadline or cloud `timed_out` | `limit_reached` / `deadline_reached` |
+| request deadline (including a collect that exhausts it on a terminal path) or cloud `timed_out` — including a retained `outcome: "timed_out"` status document on a `failed`/`cancelled` terminal | `limit_reached` / `deadline_reached` |
 | non-review role with no `--delegate` configured | `failed` / `unsupported_role` |
 
 Only `disposition == "finding"` verdict members map to `findings[]`:
 `key = path:line:category` (bounded 256), `summary = claim` (bounded
 4096), `severity = category`, `position = path:line`.
-`inconclusive` candidates are logged, never claimed.
+`inconclusive` candidates are logged, never claimed. The member's
+`disposition` value passes through to the report member verbatim
+(#787) — a `finding` claim becomes the sealed occurrence's
+producer-decidability mark the auto-disposition gate consumes; the
+closed member grammar judges any out-of-vocabulary spelling at parse.
 
 ## Endpoint configuration (Track B)
 
@@ -256,13 +267,77 @@ needs local state — `--state-root` defaults under `/tmp`.
 
 ## describe
 
-`describe` probes `cwctl --version` under a 10 s bound (fail-closed —
-no fabricated declaration), then, when `--delegate` is configured,
-unions the delegate's declared `roles`/`capabilities`/
-`protocol_versions` into its own so the endpoint keeps serving
-non-review roles. A failed delegate probe degrades to a review-only
-declaration; launches for other roles then fail closed at the binding
-check.
+`describe` separates **capability** (what the adapter can do) from
+**readiness** (whether it can be executed right now):
+
+- capability: `describe` probes `cwctl --version` (fail-closed — no
+  fabricated declaration), then, when `--delegate` is configured, unions
+  the delegate's declared `roles`/`capabilities`/`protocol_versions`
+  into its own so the endpoint keeps serving non-review roles. With no
+  `--delegate` configured, review-only is the genuine capability.
+- readiness: a configured delegate that does not answer is
+  `adapter.declaration_unavailable` (non-zero exit, stderr note) — never
+  a review-only success. The refusal carries a class token:
+  `probe_timeout` for a bound-elapsed/wedged sub-probe (transient
+  environmental readiness, eligible for bounded retry/backoff) versus
+  `declaration_failed` for a non-zero exit, invalid/role-less JSON, or
+  spawn failure (deterministic configuration/declaration failure).
+  A transient degraded probe therefore cannot become a stored binding
+  that later mismatches the healthy declaration (#870/#810).
+
+The cloud-review shim (`workloop-core` `describe_budget`) gives the
+`cwctl --version` probe its own bounded wait (3 s; production healthy
+probes answered in ~0.19 s under six-slot load) and gives each delegate
+`describe` attempt its own 14 s window: the full 10 s inner sub-probe
+budget plus the 3.5 s bounded post-deadline teardown budget and 0.5 s of
+spawn/scheduling slack so a timed-out delegate shim can finish its
+teardown and report its own classified `probe_timeout` before the
+parent kills it as an opaque timeout, and so a cold Node/runtime start
+is not cut short by the earlier cwctl probe. Delegate retry backoff
+doubles per attempt across the bounded schedule (200 ms then 400 ms,
+with at most three total attempts); timeout attempts are additionally
+capped at two. When the first attempt is itself a timeout, its retry
+waits 200 ms; when a fast declaration failure precedes a timeout, the
+next retry uses the next schedule slot (400 ms) and the 0.5 s scheduling
+slack in the total wait budget still lets it grant a full attempt
+window. All attempt waits and backoff (600 ms total schedule plus 0.5 s
+scheduling slack; 29.1 s total wait budget) stay inside one total
+delegate wait budget; that wait budget charges only attempt waits and
+backoff, never the post-deadline teardown wall-clock, so a prior
+teardown cannot shrink the next attempt's advertised window and a retry
+never replenishes the wait budget. Every retry — whether or not a
+timeout preceded it — must fit a full 14 s attempt window in both the
+remaining wait and wall budgets. The
+endpoint's outer bound is sized to cover the whole retry-sequence worst
+case (total waits plus one bounded teardown per timed-out attempt) plus
+the endpoint retry budget and margin (#862/#810), so a slow cold-start
+delegate is reported by the shim instead of the endpoint killing the
+whole `describe` as an opaque timeout, and a wedged delegate still
+exhausts its bounded attempts instead of hanging a dispatch pass. The
+timeout bound is not a flat bound increase: the attempt window follows
+the measured cold-start envelope plus bounded teardown and every refusal
+distinguishes the retryable timeout class from a declaration failure.
+
+Admission↔launch mismatch has no degraded-probe path into a stored
+binding: every `describe` is a fresh probe (no declaration cache), a
+configured delegate that cannot answer at either point refuses
+explicitly as `adapter.declaration_unavailable` (never a stored reduced
+binding), and probe failures are retried with bounded backoff at the
+shim and at the endpoint (`workloop-exec`'s bounded describe attempts,
+#580/#862/#810). A declaration cache keyed only by binary identity is
+deliberately not used: file identity cannot prove that a delegate's
+loaded scripts/modules/config still declare the same capability surface,
+so stale reuse could hide a genuine capability change (#870); the fresh
+probe plus stored-binding validation stays the freshness authority. An
+unanswered admission probe abandons that request before any binding is
+recorded, so the repaired configuration binds a fresh request; a launch
+re-probe of a stored binding treats an unanswered probe as unavailable,
+not as a capability shrink. A timeout retry is also a fresh probe: if
+the retry observes a genuinely changed capability, that new declaration
+is returned and the endpoint's per-field binding check still fails
+closed as a configuration repair — a transient timeout is never
+converted into a different normal capability declaration that bypasses
+the binding check.
 
 ## Local development / testing
 

@@ -242,6 +242,7 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, object: &str, source_keys:
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 })
                 .collect(),
         },
