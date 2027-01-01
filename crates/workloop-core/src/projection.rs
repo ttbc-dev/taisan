@@ -176,6 +176,7 @@ pub struct WorkDetailView {
     /// finding counts, recurring vs new finding keys, fix-account
     /// usage, and heads covered so far. `None` when the Work has no
     /// sealed round on the current target.
+    #[serde(default)]
     pub review_convergence: Option<ReviewConvergence>,
     /// Judgments already recorded on the latest round's occurrence ids,
     /// each entry `occurrence_id:choice@actor` — the actor names who

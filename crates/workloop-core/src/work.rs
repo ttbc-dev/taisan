@@ -1766,12 +1766,10 @@ pub fn review_convergence(
         prior_keys.extend(occurrences.iter().map(|o| o.source_key.clone()));
     }
     // The Work's attention-carrying Execution owns the round budget —
-    // the same row the pause gate and the projections read.
-    let execution = if let Some(active) = tx.active_execution(&work.id)? {
-        Some(active)
-    } else {
-        tx.executions_for_work(&work.id)?.into_iter().last()
-    };
+    // the same row the pause gate and the projections read, including
+    // the durable Work terminal-intent authority `current_execution`
+    // applies (#910).
+    let execution = crate::projection::current_execution(tx, &work.id)?;
     let (review_rounds_used, max_review_rounds) = match &execution {
         Some(e) => (Some(e.review_rounds_used), Some(e.budget.max_review_rounds)),
         None => (None, None),
