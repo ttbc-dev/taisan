@@ -12651,6 +12651,61 @@ fn settle_after_writer_gone(
             // names nothing mechanical keeps the operator pause.
             match settle_artifact_verdict(tx, execution)? {
                 Some(SettleArtifactVerdict::Unfulfillable { reason }) => {
+                    // The producing writer's accepted terminal report is
+                    // the request-level outcome and outranks the secondary
+                    // artifact collision, exactly like `assess_completion`:
+                    // a v2 report still pending is waited for (never
+                    // wedged, the deferred-report sweep records it), and a
+                    // recorded failure/unavailable settles under its own
+                    // class instead of masking it with
+                    // `artifact_unfulfillable` (#826).
+                    let writer = tx
+                        .invocations_for_execution(&execution.id)?
+                        .into_iter()
+                        .rev()
+                        .find(|i| {
+                            matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                                && i.state == InvocationState::Done
+                        });
+                    if let Some(writer) = writer {
+                        match terminal_report_outcome(tx, &execution.id, &writer)? {
+                            Some(TerminalReport::Failure { code, detail }) => {
+                                if defer_terminal_while_outstanding(
+                                    tx,
+                                    &execution.work_id,
+                                    &execution.id,
+                                    code,
+                                )? {
+                                    return Ok(());
+                                }
+                                return fail_terminal(
+                                    tx,
+                                    execution,
+                                    code,
+                                    &detail,
+                                    now_unix_seconds,
+                                );
+                            }
+                            Some(TerminalReport::RepairPause {
+                                classification,
+                                detail,
+                            }) => {
+                                pause_for_repair(
+                                    tx,
+                                    execution,
+                                    classification,
+                                    &detail,
+                                    vec![RepairPrerequisite::OperatorDecision],
+                                    now_unix_seconds,
+                                )?;
+                                return Ok(());
+                            }
+                            None => {}
+                        }
+                        if producer_report_pending(tx, &execution.id, &writer)? {
+                            return Ok(());
+                        }
+                    }
                     if defer_terminal_while_outstanding(
                         tx,
                         &execution.work_id,
