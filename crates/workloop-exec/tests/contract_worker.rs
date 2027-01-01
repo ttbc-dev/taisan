@@ -431,6 +431,53 @@ fn contract_worker_local_manifest_write_gates_on_the_declared_file_slot() {
     );
 }
 
+/// Non-producing run modes validate no declared `--file` path: an
+/// escaping spelling is ignored like the contract worker's, and the
+/// report is still written rather than exiting before it.
+#[test]
+fn fixture_worker_nonproducing_run_ignores_an_escaping_file() {
+    let port = PosixProcessControl;
+    for (tag, request) in [
+        (
+            "fixture-nonprod-exit",
+            r#"{"request_id":"r","invocation_id":"i"}"#,
+        ),
+        (
+            "fixture-nonprod-readonly",
+            r#"{"request_id":"r","invocation_id":"i","workspace":{"read_only":true}}"#,
+        ),
+    ] {
+        let ws = tmp_root(tag);
+        let out = ws.join("out");
+        let request_path = ws.join("request.json");
+        std::fs::write(&request_path, request).unwrap();
+        let mode = if tag.ends_with("exit") {
+            "exit-no-artifact"
+        } else {
+            "clean-exit"
+        };
+        let args = [
+            mode,
+            "run",
+            "--file",
+            "../escape.txt",
+            "--request",
+            request_path.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        let leader = spawn(&fixture_bin(), &args, &ws);
+        wait_for(
+            || matches!(port.inspect(&leader), ProcessEvidence::Stopped { .. }),
+            "exit",
+        );
+        assert!(
+            out.join("report.json").is_file(),
+            "{tag}: non-producing run mode must still write its report"
+        );
+    }
+}
+
 /// The fixed-name heartbeat takes the same write boundary: a
 /// committed `heartbeat.log` symlink is a host write — refused.
 #[test]

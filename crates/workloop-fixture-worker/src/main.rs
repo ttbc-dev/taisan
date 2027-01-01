@@ -475,20 +475,21 @@ fn run_request(args: &Args, ws: &Path) {
         }
     }
     let remote = remote_invocation();
-    let manifest_file = declared_file(&args.file).unwrap_or_else(|_| {
-        eprintln!("--file {}: must stay inside the workspace", args.file);
-        std::process::exit(2);
-    });
-    // Refuse a non-default `--file` under remote custody before any
-    // workspace write: the reserved `artifact.json` slot is the only
-    // one the collection binds.
-    if remote
-        && behavior == "clean-exit"
-        && !read_only
-        && Path::new(&manifest_file) != Path::new("artifact.json")
-    {
-        eprintln!("--file {manifest_file}: remote custody binds the reserved artifact.json slot");
-        std::process::exit(2);
+    let producing = behavior == "clean-exit" && !read_only;
+    let manifest_file = declared_file(&args.file);
+    // Refuse a declared-file shape the producing branch cannot honor
+    // before any workspace write — under remote custody the reserved
+    // `artifact.json` slot is the only one collection binds. Other run
+    // modes validate nothing, matching the contract worker.
+    if producing {
+        let file = manifest_file.as_ref().unwrap_or_else(|_| {
+            eprintln!("--file {}: must stay inside the workspace", args.file);
+            std::process::exit(2);
+        });
+        if remote && Path::new(file) != Path::new("artifact.json") {
+            eprintln!("--file {file}: remote custody binds the reserved artifact.json slot");
+            std::process::exit(2);
+        }
     }
     // The slot's custody classification is fixed before the fixture
     // touches the workspace: the runtime (and the post-run sweep) can
@@ -497,10 +498,10 @@ fn run_request(args: &Args, ws: &Path) {
     // always reads the reserved `artifact.json` slot; the manifest
     // write gate reads the file it actually writes.
     let reserved_slot_before = slot_custody_at_head(ws, "artifact.json");
-    let manifest_slot_before = if manifest_file == "artifact.json" {
-        reserved_slot_before
-    } else {
-        slot_custody_at_head(ws, &manifest_file)
+    let manifest_slot_before = match &manifest_file {
+        Ok(file) if file == "artifact.json" => reserved_slot_before,
+        Ok(file) => slot_custody_at_head(ws, file),
+        Err(()) => reserved_slot_before,
     };
     // A producing run leaves real workspace content — `produced.txt`
     // bound to this invocation — so the produced commit carries a
@@ -538,8 +539,9 @@ fn run_request(args: &Args, ws: &Path) {
     // different declared file could never satisfy the descriptor and
     // would strand orchestrator evidence in the produced commit, so
     // it is refused outright in the producing branch.
-    if remote && behavior == "clean-exit" && !read_only {
-        let slot = ws.join(&manifest_file);
+    if remote && producing {
+        let file = manifest_file.as_ref().expect("producing file validated");
+        let slot = ws.join(file);
         if !matches!(manifest_slot_before, SlotCustody::Content) {
             write_artifact(&slot, &bound_manifest(&request));
         }
@@ -547,8 +549,9 @@ fn run_request(args: &Args, ws: &Path) {
     if (args.git_commit || remote) && !read_only {
         git_commit_produced(ws, remote, reserved_slot_before);
     }
-    if !remote && behavior == "clean-exit" && !read_only {
-        let slot = ws.join(&manifest_file);
+    if !remote && producing {
+        let file = manifest_file.as_ref().expect("producing file validated");
+        let slot = ws.join(file);
         if !matches!(manifest_slot_before, SlotCustody::Content) {
             write_artifact(&slot, &bound_manifest(&request));
         }
