@@ -1771,17 +1771,26 @@ fn resolve_bound_work(
 }
 
 /// Whether the change could still be the lane's own, awaiting the open
-/// receipt that commits its binding: its source branch names the lane
-/// convention, or an `open_change_request` intent for that branch is
-/// still outstanding. Anything else in a managed repository is
-/// positively unowned — the adopted-Work path.
+/// receipt that commits its binding: its source branch names this
+/// installation's namespaced lane convention, or an
+/// `open_change_request` intent for that branch is still outstanding.
+/// Anything else in a managed repository is positively unowned — the
+/// adopted-Work path. After #470 a lane publish is namespaced as
+/// `work/<install-id>/<work-id>` by the store's durable identity, so
+/// another installation's `work/` branch in a shared repository is
+/// foreign, never proof-pending for this installation.
 fn lane_publish_plausible(tx: &mut dyn TxView, arm: &ReviewArm) -> Result<bool, StoreError> {
     let Some(branch) = &arm.source_branch else {
         // No branch evidence: a lane-produced change cannot be ruled
         // out — proof-pending, never a premature adoption.
         return Ok(true);
     };
-    if branch.starts_with("work/") {
+    let install = tx.store_id()?;
+    if let Some(rest) = branch.strip_prefix("work/")
+        && let Some((namespace, work_id)) = rest.split_once('/')
+        && namespace == install.as_str()
+        && work_id_shape(work_id)
+    {
         return Ok(true);
     }
     for intent in tx.action_intents()? {
@@ -1796,6 +1805,26 @@ fn lane_publish_plausible(tx: &mut dyn TxView, arm: &ReviewArm) -> Result<bool, 
         }
     }
     Ok(false)
+}
+
+/// Whether `s` is a Work id the store mints — `alloc_id("w")`, `w-`
+/// followed by a decimal counter. The counter starts at 1 and
+/// formats an i64, so a minted id is canonical positive decimal:
+/// `w-0`, leading-zero spellings like `w-01`, and digit strings
+/// beyond the i64 counter range are never minted. The namespaced
+/// convention proves lane ownership only for a publish ref this
+/// installation could have minted: a `work/<install-id>/feature`
+/// branch that copies the namespace but names no Work is foreign and
+/// takes the adoption path (#470). Mirrors the sanitizer's
+/// `workIDShape`.
+fn work_id_shape(s: &str) -> bool {
+    let Some(digits) = s.strip_prefix("w-") else {
+        return false;
+    };
+    !digits.is_empty()
+        && !digits.starts_with('0')
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<i64>().is_ok()
 }
 
 /// Whether the gate would still defer this arm on

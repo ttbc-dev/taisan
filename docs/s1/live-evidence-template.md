@@ -100,7 +100,7 @@ Copy from `installation.json`; credential values never appear —
 
 | Field | Value |
 | --- | --- |
-| Source branch | `work/w-…` |
+| Source branch | `work/<install-id>/w-…` |
 | Pull request | `shimpeiws/coding-worker-smoke#<PR>` — state (must be open, never merged) |
 | H1 head | `<sha>` |
 | H2 head (if fix round ran) | `<sha>` |

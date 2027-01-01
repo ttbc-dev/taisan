@@ -21,7 +21,7 @@ use crate::failure_signature::{
 use crate::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef,
     HostActorRef, HostBinding, HostCapability, HostInstanceId, IssueRef, RepositoryRef,
-    RoleBinding, SourceGate, SourceSnapshot, canonical_host_instance,
+    RoleBinding, SourceGate, SourceSnapshot, StoreId, canonical_host_instance,
 };
 use crate::mergeability::{
     ConflictDisposition, ConflictEpisode, ConflictEscalation, ConflictFixRequest,
@@ -850,25 +850,368 @@ fn check_work(
     Ok(Ok(work))
 }
 
-/// The `{workspace, (repository, branch)}` pair a Work's Executions reserve.
-/// The branch reservation binds the Work's recorded repository — the
-/// binding, not a caller-supplied path.
-pub fn work_resources(work: &Work) -> Vec<WriteResource> {
-    vec![
+/// The remote publish branch a Work pushes: the adopted binding's own
+/// source branch, else `work/<install-id>/<work-id>` — the store's
+/// durable installation identity (`store_id`, the same identity the
+/// evidence layer binds as `installation_id` and request validation
+/// binds as `request.store_id`) namespaces the ref so two
+/// installations sharing one repository never mint the same branch
+/// (#470). The same Work in the same store derives the same name on
+/// every retry — the namespace is durable identity, not a fresh value.
+pub fn publish_branch(work: &Work, install: &StoreId) -> String {
+    work.change_binding
+        .as_ref()
+        .map(|b| b.source_branch.clone())
+        .unwrap_or_else(|| format!("work/{}/{}", install.as_str(), work.id.0))
+}
+
+/// The ref the newest live `push_ref` intent targets. An in-flight
+/// publish keeps its recorded ref across a namespace change — the
+/// change request must name the ref actually pushed, and a republish
+/// lands where the Work already publishes. Only `pending`/`unknown`/
+/// `applied` intents are live: a `failed`, `unsupported`, or `retired`
+/// push never landed and cannot pin the next mint — a dead
+/// pre-namespace push on `work/<work-id>` must not re-issue the
+/// colliding ref after the namespace change (#470).
+fn recorded_push_branch<'a>(work_intents: &[&'a HostActionIntent]) -> Option<&'a str> {
+    work_intents
+        .iter()
+        .rfind(|i| {
+            matches!(i.action, HostAction::PushRef { .. })
+                && matches!(
+                    i.status,
+                    HostActionStatus::Pending
+                        | HostActionStatus::Applied
+                        | HostActionStatus::Unknown { .. }
+                )
+        })
+        .and_then(|i| match &i.action {
+            HostAction::PushRef { branch, .. } => Some(branch.as_str()),
+            _ => None,
+        })
+}
+
+/// The publish ref an Execution of the Work already reserves when no
+/// `push_ref` intent was ever recorded. A pre-namespace in-flight
+/// Execution claims the legacy `work/<work-id>` ref before its first
+/// publish is minted; the held reservation is the recorded claim, so
+/// the mint keeps the ref the Execution actually covers — retargeting
+/// would demand a reservation it does not hold at the workspace gate
+/// and write a ref no reservation covers (#470). Any recorded
+/// `push_ref` history — even dead — disqualifies the hold: a reserved
+/// ref whose push already failed stays burned, and the mint moves on.
+fn held_publish_branch(tx: &dyn ReadView, work: &Work) -> Result<Option<String>, StoreError> {
+    let executions = tx.executions_for_work(&work.id)?;
+    let mut held: Vec<String> = tx
+        .reservations()?
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.holder,
+                ReservationHolder::Execution { execution_id }
+                    if executions.iter().any(|e| e.id == *execution_id)
+            )
+        })
+        .filter_map(|r| match &r.resource {
+            WriteResource::Branch { repository, branch }
+                if repository == &work.binding.repository =>
+            {
+                Some(branch.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    // Deterministic under repeated derivation: several distinct held
+    // branch claims cannot arise under the single-active-Execution
+    // rule, and the smallest wins if they ever did.
+    held.sort();
+    held.dedup();
+    Ok(held.into_iter().next())
+}
+
+/// Whether the republish mint may proceed over the minted ref's
+/// reservation key.
+enum PublishClaim {
+    /// The minted ref's claim is held by this Execution — already, or
+    /// by the retarget that just ran.
+    Covered,
+    /// A live reservation this Execution does not own claims the
+    /// minted ref — the claim that blocks the mint.
+    Conflict(ResourceReservation),
+}
+
+/// The live reservation a different holder owns on `minted`, if any —
+/// read-only. The mint checks this before the capability gate so a
+/// capability-refused mint still reports a live foreign conflict as
+/// the queued deferral the dispatch recheck applies, while mutating
+/// nothing (#470). A claim this Execution itself holds is already-held,
+/// not a conflict; an expired claim forfeits exclusion under its own
+/// holder — the same forfeiture the dispatch recheck applies.
+fn minted_claim_conflict(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution_id: &ExecutionId,
+    minted: &str,
+    now_unix_seconds: i64,
+) -> Result<Option<ResourceReservation>, StoreError> {
+    let resource = WriteResource::Branch {
+        repository: work.binding.repository.clone(),
+        branch: minted.to_string(),
+    };
+    Ok(match tx.reservation(&resource.key())? {
+        // A claim this Execution itself holds is already-held, not a
+        // conflict — the same rule the dispatch recheck applies.
+        Some(existing)
+            if matches!(
+                &existing.holder,
+                ReservationHolder::Execution { execution_id: holder }
+                    if holder == execution_id
+            ) =>
+        {
+            None
+        }
+        Some(existing) if !is_expired(&existing, now_unix_seconds) => Some(existing),
+        _ => None,
+    })
+}
+
+/// Drop a stale `resource_conflict` deferral once the republish mint
+/// finds no live foreign claim on its minted ref (#470 review). The
+/// waiting-lane conflict path records the deferral as a diagnostic;
+/// once the blocking claim releases or forfeits, that diagnostic must
+/// not outlive the condition it explained. Other deferral reasons stay
+/// untouched.
+fn clear_resource_conflict_deferral(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+) -> Result<(), StoreError> {
+    let stale = tx
+        .deferrals()?
+        .iter()
+        .any(|d| d.execution_id == execution.id && d.reason == "resource_conflict");
+    if stale {
+        tx.apply(&Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        })?;
+    }
+    Ok(())
+}
+
+/// Move the Work's held publish-lane claim to `minted` when the mint
+/// has moved off it — all-or-nothing. A pre-namespace in-flight
+/// Execution holds the legacy `work/<work-id>` reservation in the
+/// durable store; once a dead `push_ref` disqualifies the hold and the
+/// mint escapes to the namespaced ref, the claim must move in the same
+/// transaction that records the republish intent — otherwise the
+/// publish writes a ref no reservation covers and the burned ref stays
+/// claimed (#470). Only Execution-held Branch rows on the bound
+/// repository move — an external claim is its owner's record.
+///
+/// The move never drops a held claim it cannot replace: the
+/// reservation always covers the ref actually written, so when a live
+/// reservation this Execution does not own already claims the minted
+/// key, nothing moves and the caller records no intent — the
+/// foreign-held ref is excluded to every managed writer, not only the
+/// claim's own holder. An expired claim forfeits exclusion under its
+/// own holder — the same forfeiture the dispatch recheck applies.
+fn retarget_publish_reservation(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    minted: &str,
+    now_unix_seconds: i64,
+) -> Result<PublishClaim, StoreError> {
+    let resource = WriteResource::Branch {
+        repository: work.binding.repository.clone(),
+        branch: minted.to_string(),
+    };
+    if let Some(existing) =
+        minted_claim_conflict(tx, work, &execution.id, minted, now_unix_seconds)?
+    {
+        return Ok(PublishClaim::Conflict(existing));
+    }
+    match tx.reservation(&resource.key())? {
+        // A claim this Execution itself holds is already-held — keep
+        // the row.
+        Some(existing)
+            if matches!(
+                &existing.holder,
+                ReservationHolder::Execution { execution_id } if *execution_id == execution.id
+            ) => {}
+        // An expired claim forfeits; remove it under its own holder
+        // before ours records.
+        Some(expired) => {
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![resource.key()],
+                holder: expired.holder.clone(),
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: resource.key(),
+                    resource: resource.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: execution.id.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            })?;
+        }
+        None => {
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: resource.key(),
+                    resource: resource.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: execution.id.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            })?;
+        }
+    }
+    let executions = tx.executions_for_work(&work.id)?;
+    let stale: Vec<ResourceReservation> = tx
+        .reservations()?
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                &r.holder,
+                ReservationHolder::Execution { execution_id }
+                    if executions.iter().any(|e| e.id == *execution_id)
+            )
+        })
+        .filter(|r| match &r.resource {
+            WriteResource::Branch { repository, branch }
+                if repository == &work.binding.repository =>
+            {
+                branch != minted
+            }
+            _ => false,
+        })
+        .collect();
+    for r in &stale {
+        tx.apply(&Effect::DeleteReservations {
+            resource_keys: vec![r.resource_key.clone()],
+            holder: r.holder.clone(),
+        })?;
+    }
+    Ok(PublishClaim::Covered)
+}
+
+/// Whether the launch gate's demand on `resource` is covered by the
+/// legacy claim the Execution still holds — the #470 migration shape.
+/// A pre-namespace in-flight Execution was admitted reserving
+/// `work/<work-id>`; a dead `push_ref` on that ref burned it, and the
+/// mint now derives the namespaced `work/<install-id>/<work-id>` ref.
+/// The claim moves in the transaction that records the republish
+/// intent ([`retarget_publish_reservation`]) — the ref actually
+/// written is covered at write time — so a launch-time gate must
+/// accept the still-held legacy claim as covering the namespaced
+/// demand instead of demanding a key no seam before the publish
+/// chain could ever reserve: a saved request's preparation runs
+/// before any republish mint, and refusing there would strand the
+/// upgraded in-flight Execution in an operator-repair pause (#470).
+/// True only for the Work's own legacy ref, held unexpired by this
+/// Execution on the bound repository, when the demanded branch is
+/// exactly the namespaced derivation the mint moved to and no live
+/// foreign reservation claims that demanded ref — a live foreign
+/// claim is a conflict the shortcut must not paper over. Every other
+/// shape fails closed as before.
+pub fn legacy_hold_covers(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution_id: &ExecutionId,
+    resource: &WriteResource,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    let WriteResource::Branch {
+        repository,
+        branch: demanded,
+    } = resource
+    else {
+        return Ok(false);
+    };
+    if repository != &work.binding.repository || work.change_binding.is_some() {
+        return Ok(false);
+    }
+    let legacy = format!("work/{}", work.id.0);
+    if demanded == &legacy || demanded != &publish_branch(work, &tx.store_id()?) {
+        return Ok(false);
+    }
+    let legacy_resource = WriteResource::Branch {
+        repository: work.binding.repository.clone(),
+        branch: legacy,
+    };
+    let legacy_held = match tx.reservation(&legacy_resource.key())? {
+        Some(r) => {
+            matches!(
+                &r.holder,
+                ReservationHolder::Execution { execution_id: holder } if holder == execution_id
+            ) && !r
+                .expires_at_unix_seconds
+                .is_some_and(|e| e <= now_unix_seconds)
+        }
+        None => false,
+    };
+    if !legacy_held {
+        return Ok(false);
+    }
+    // The migration shortcut covers the namespaced demand only while
+    // no live foreign claim excludes that ref: a conflicting holder
+    // refuses the launch as `ReservationConflict`, never launches
+    // over a claim the republish mint would refuse (#470).
+    Ok(minted_claim_conflict(tx, work, execution_id, demanded, now_unix_seconds)?.is_none())
+}
+
+/// The branch the next publish-chain intent targets: the adopted
+/// binding's source branch, else the ref the newest live recorded
+/// `push_ref` intent already targets, else — before any publish was
+/// ever recorded — the ref a live Execution already reserves, else
+/// the namespaced derivation of [`publish_branch`].
+fn mint_publish_branch(
+    tx: &dyn ReadView,
+    work: &Work,
+    work_intents: &[&HostActionIntent],
+) -> Result<String, StoreError> {
+    if work.change_binding.is_none() {
+        if let Some(branch) = recorded_push_branch(work_intents) {
+            return Ok(branch.to_string());
+        }
+        if !work_intents
+            .iter()
+            .any(|i| matches!(i.action, HostAction::PushRef { .. }))
+            && let Some(branch) = held_publish_branch(tx, work)?
+        {
+            return Ok(branch);
+        }
+    }
+    Ok(publish_branch(work, &tx.store_id()?))
+}
+
+/// The `{workspace, (repository, branch)}` pair a Work's Executions
+/// reserve. The branch reservation binds the Work's recorded
+/// repository — the binding, not a caller-supplied path — and names
+/// the ref the publish chain would mint next, so the claim covers the
+/// ref actually written: an adopted Work's reservation is the change's
+/// own source branch (#382); every other Work reserves the newest
+/// live recorded `push_ref` target when one exists — an in-flight
+/// publish is never retargeted mid-flight and a failed or retired
+/// push never pins — else, while no publish was ever recorded, the
+/// ref a live Execution already reserves, else the namespaced
+/// `work/<install-id>/<id>` derivation (#470).
+pub fn work_resources(tx: &dyn ReadView, work: &Work) -> Result<Vec<WriteResource>, StoreError> {
+    let intents = tx.action_intents()?;
+    let work_intents: Vec<&HostActionIntent> =
+        intents.iter().filter(|i| i.work_id == work.id).collect();
+    Ok(vec![
         WriteResource::Workspace {
             workspace_id: format!("ws-{}", work.id.0),
         },
         WriteResource::Branch {
             repository: work.binding.repository.clone(),
-            // An adopted Work's writer reservation is the change's own
-            // source branch — republish lands there (#382).
-            branch: work
-                .change_binding
-                .as_ref()
-                .map(|b| b.source_branch.clone())
-                .unwrap_or_else(|| format!("work/{}", work.id.0)),
+            branch: mint_publish_branch(tx, work, &work_intents)?,
         },
-    ]
+    ])
 }
 
 /// The latest head observed for the Work's change request, ordered by
@@ -3221,7 +3564,7 @@ fn decide_retry(
         }
     }
     // Acceptance-time reservation pre-check; dispatch rechecks atomically.
-    let resources = work_resources(&work);
+    let resources = work_resources(&*tx, &work)?;
     for res in &resources {
         if let Some(existing) = tx.reservation(&res.key())?
             && !is_expired(&existing, now_unix_seconds)
@@ -5298,6 +5641,49 @@ fn decide_cancel(
     ) {
         let command_id = CommandId(tx.alloc_id("cmd")?);
         let seq = tx.alloc_seq()?;
+        // A recorded cancel whose stop preconditions are already proven
+        // by durable rows settles here without waiting for another fact
+        // (#566): the wedged lane frees its slot while the endpoint is
+        // unreachable, and every unproven shape keeps the stopping path.
+        if execution.desired_action == Some(DesiredAction::Cancel)
+            && cancel_settle_ready(tx, &work, &execution)?
+        {
+            let mut next_work = work.clone();
+            next_work.version += 1;
+            if next_work.terminal_intent.is_none() {
+                next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+                next_work.terminal_intent_seq = Some(seq);
+            }
+            let bump = Effect::UpdateWork {
+                work: next_work.clone(),
+                expected: work.version,
+            };
+            let release_claims = Effect::ReleaseIssueClaims {
+                work_id: work_id.clone(),
+            };
+            crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
+            let retire = retire_pending_intent_effects(tx, work_id)?;
+            let effects = cancel_settle_effects(
+                tx,
+                bump,
+                release_claims,
+                retire,
+                &execution,
+                seq,
+                "cancelled; writer stop already proven",
+                now_unix_seconds,
+            )?;
+            return Ok((
+                CommandDecision::Accepted {
+                    command_id,
+                    work_id: Some(work_id.clone()),
+                    work_version: Some(next_work.version),
+                    effect: CommandEffect::StateChanged,
+                    committed_at: seq,
+                },
+                effects,
+            ));
+        }
         if work.terminal_intent.is_none() {
             let mut next_work = work.clone();
             next_work.version += 1;
@@ -5478,6 +5864,31 @@ fn decide_cancel(
             )?);
             Ok(accept(effects, next_work.version))
         }
+        ExecutionState::Waiting if execution.desired_action == Some(DesiredAction::Fail) => {
+            // A failure already in flight keeps its cause: the
+            // desired=fail record is never overwritten by a cancel.
+            let mut effects = vec![bump];
+            effects.extend(retire);
+            Ok(accept(effects, next_work.version))
+        }
+        // `waiting` settles `cancelled` directly when no writer, launch, or
+        // external effect can still act (lifecycle.md): the records a stop
+        // proof would consult are already durable, so the settle needs no
+        // endpoint — a wedged `waiting`/`reconciliation` lane frees its slot
+        // even with the remote side unreachable (#566).
+        ExecutionState::Waiting if cancel_settle_ready(tx, &work, &execution)? => {
+            let effects = cancel_settle_effects(
+                tx,
+                bump,
+                release_claims,
+                retire,
+                &execution,
+                seq,
+                "cancelled while waiting; writer and effects already settled",
+                now_unix_seconds,
+            )?;
+            Ok(accept(effects, next_work.version))
+        }
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
             let mut next = execution.clone();
             next.state = ExecutionState::Stopping;
@@ -5493,11 +5904,26 @@ fn decide_cancel(
             Ok(accept(effects, next_work.version))
         }
         ExecutionState::Uncertain => {
-            if matches!(
+            if cancel_settle_ready(tx, &work, &execution)? {
+                // The fresh cancel is already satisfied by durable records;
+                // settle without waiting for another fact (#566).
+                let effects = cancel_settle_effects(
+                    tx,
+                    bump,
+                    release_claims,
+                    retire,
+                    &execution,
+                    seq,
+                    "cancelled; writer and effects already settled",
+                    now_unix_seconds,
+                )?;
+                Ok(accept(effects, next_work.version))
+            } else if matches!(
                 execution.desired_action,
                 Some(DesiredAction::Cancel) | Some(DesiredAction::Fail)
             ) {
-                // Desired fail/cancel already in progress: accepted no-op.
+                // Desired fail/cancel already in progress and still
+                // unproven: accepted no-op.
                 Ok(accept(vec![], work.version))
             } else {
                 let mut next = execution.clone();
@@ -5547,6 +5973,328 @@ fn decide_cancel(
             Ok(accept(vec![], work.version))
         }
     }
+}
+
+/// Whether a cancel's settle preconditions are already durable: every
+/// recorded Invocation is a resolved writer — none can still act — no
+/// delivery-bound host effect is outstanding, no publication/signal
+/// obligation blocks terminal settlement, and every owned child the
+/// lane owes is accounted. All tests read committed rows only, so the
+/// check needs no endpoint, transport, or process fact: that is what
+/// lets it free a wedged lane while the remote side is unreachable
+/// (#566).
+fn cancel_settle_ready(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+) -> Result<bool, StoreError> {
+    // A lane with no request and no Invocation row was never dispatched:
+    // the writerless stop path (`settle_writerless_stop`) owns that
+    // shape, so a bare cancel keeps its documented stopping transition
+    // rather than settling an empty lane here.
+    if tx.requests_for_execution(&execution.id)?.is_empty()
+        && tx.invocations_for_execution(&execution.id)?.is_empty()
+    {
+        return Ok(false);
+    }
+    if !writers_proven_gone(tx, execution)? {
+        return Ok(false);
+    }
+    if in_flight_dispatch(tx, execution)? {
+        return Ok(false);
+    }
+    if !crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty() {
+        return Ok(false);
+    }
+    if !crate::publication::settle_blocking_publications(tx, work)?.is_empty()
+        || !crate::signal::settle_blocking_signals(tx, work)?.is_empty()
+    {
+        return Ok(false);
+    }
+    settle_children_accounted(tx, execution)
+}
+
+/// Whether a recorded request can still land a live writer: it has no
+/// Invocation yet but already carries remote dispatch state — a worker
+/// request body, an executor binding, or an issued operation. The
+/// remote consume commit (Invocation + consumed mark) lands only after
+/// the `started` receipt, so this window is durable-visible and a
+/// settle inside it would release the slot under a writer about to
+/// exist (#566). Only unconsumed requests count: a consumed request is
+/// terminally refused or gated — its recorded markers are history,
+/// never a launch still owed.
+fn in_flight_dispatch(tx: &mut dyn TxView, execution: &Execution) -> Result<bool, StoreError> {
+    for request in tx.pending_requests()? {
+        if request.execution_id != execution.id {
+            continue;
+        }
+        if tx.worker_request_body(&request.request_id)?.is_some()
+            || tx.executor_binding(&request.request_id)?.is_some()
+            || !tx
+                .executor_operations_for_request(&request.request_id)?
+                .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    // A consumed request whose remote `start` was already issued but
+    // never committed its Invocation can still leave a live remote
+    // writer: that marker is not history. Other consumed markers (a
+    // refused dispatch binding) are history and never hold the slot.
+    for request in tx.requests_for_execution(&execution.id)? {
+        if tx.invocation_for_request(&request.request_id)?.is_some() {
+            continue;
+        }
+        if tx
+            .executor_operations_for_request(&request.request_id)?
+            .iter()
+            .any(|o| o.operation_kind == crate::executor::OperationKind::Start)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the durable record proves no writer can still act: every
+/// recorded Invocation is resolved AND carries stop proof. A resolved
+/// record is not stop proof on its own (the same rule `drive_stops`
+/// applies): an unverified `Exited` report resolves the Invocation while
+/// a local process may still run, so a local writer with recorded
+/// identities needs the durable-intent → signal → inspect loop — not a
+/// direct settle — before the release. A remote-bound writer's proof is
+/// the bound terminal receipt its resolution already required, and a
+/// local writer that never recorded an identity never ran.
+fn writers_proven_gone(tx: &mut dyn TxView, execution: &Execution) -> Result<bool, StoreError> {
+    for invocation in tx.invocations_for_execution(&execution.id)? {
+        if invocation.state.is_unresolved_writer() {
+            return Ok(false);
+        }
+        if tx.executor_binding(&invocation.request_id)?.is_none()
+            && (invocation.process_identity.is_some() || !invocation.descendants.is_empty())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether every child the Execution still owes a terminal commit is
+/// accounted: a `Done` writer's declared artifacts each carry a durable
+/// handoff row in a closed state — `invalid`, or `acknowledged` *with*
+/// its declared verification evidence recorded. The `stopping` lane is
+/// what keeps the Execution nonterminal so the handoff drive (export,
+/// declared verification, claim check) can close the row — a `cancel`
+/// that settled directly would orphan that owed work, which only runs
+/// while the Execution stays nonterminal (#566). `acknowledged` alone
+/// is not closed: the row commits in that state *before* the drive's
+/// verification pass records anything (remote collection inserts it
+/// there directly), so the owed checks are tested separately. Only
+/// recorded rows count for a remote-bound writer — an uncollected
+/// remote artifact mints none — while a missing local row is the
+/// pending window between finish and the drive, never absence: a local
+/// writer's owed rows exist whether the dispatch was v1 or v2, and
+/// blocking only falls back to the `stopping` path the lane settles
+/// through anyway, so it can never wedge what a live coordinator can
+/// drive.
+fn settle_children_accounted(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+) -> Result<bool, StoreError> {
+    for invocation in tx.invocations_for_execution(&execution.id)? {
+        if invocation.state != InvocationState::Done || invocation.required_artifacts.is_empty() {
+            continue;
+        }
+        let body = tx.worker_request_body(&invocation.request_id)?;
+        let remote = tx.executor_binding(&invocation.request_id)?.is_some();
+        for required in &invocation.required_artifacts {
+            let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
+            match tx.artifact_handoff(&artifact_id)? {
+                Some(row) if row.state == HandoffState::Invalid => {}
+                Some(row) if row.state == HandoffState::Acknowledged => {
+                    if !verification_accounted(tx, execution, &invocation, body.as_ref(), &row)? {
+                        return Ok(false);
+                    }
+                }
+                Some(_) => return Ok(false),
+                None if !remote => return Ok(false),
+                None => {}
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether every declared verification command an `acknowledged`
+/// handoff row owes already carries covering terminal evidence — the
+/// same argv/produced match `run_verifications` applies before it
+/// counts a requirement settled. A remote-pending marker and an
+/// `Inconclusive` run are owed work, not evidence: both block, since a
+/// live executor could still land the run the marker names and only a
+/// nonterminal Execution seeds the drive that collects it.
+fn verification_accounted(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    invocation: &Invocation,
+    body: Option<&crate::worker_v2::WorkerRequestBody>,
+    row: &ArtifactHandoff,
+) -> Result<bool, StoreError> {
+    // The declared argv is the immutable v2 request body's when one is
+    // recorded, else the bound spec revision's — the same pair the
+    // handoff drive seeds from. A body that fails its integrity check
+    // or does not parse is corrupt durable state, never an empty
+    // declaration.
+    let declared = match body {
+        Some(body) => {
+            if !body.verifies() {
+                return Ok(false);
+            }
+            let Ok(request) = WorkerRequestV2::parse(&body.canonical_body) else {
+                return Ok(false);
+            };
+            request.verification_argv().to_vec()
+        }
+        None => {
+            let Some(request) = tx.request(&invocation.request_id)? else {
+                return Ok(false);
+            };
+            let Some(spec) = tx.spec(&execution.work_id, Some(request.spec_revision))? else {
+                return Ok(false);
+            };
+            spec.payload.verification_argv.clone()
+        }
+    };
+    let results = tx.verification_results(&row.artifact_id)?;
+    for (i, argv) in declared.iter().enumerate() {
+        if argv.is_empty() {
+            continue;
+        }
+        let requirement = format!("verification_argv[{i}]");
+        let covered = results.iter().any(|r| {
+            r.requirement == requirement
+                && r.argv == *argv
+                && Some(&r.produced) == row.produced.as_ref()
+                && (r.result.is_terminal()
+                    || crate::domain::is_conflict_bound_marker(&r.environment_digest))
+        });
+        if !covered {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The terminal `cancelled` commit for an Execution whose settle
+/// preconditions are already durable — the same shape
+/// `settle_after_writer_gone` emits on a fresh proof (cancelled outcome,
+/// slot released, reservations and issue claims released), plus the
+/// `fail_terminal` invariant that a terminal Execution is never a
+/// deferred one (#566).
+#[allow(clippy::too_many_arguments)]
+fn cancel_settle_effects(
+    tx: &mut dyn TxView,
+    bump: Effect,
+    release_claims: Effect,
+    retire: Vec<Effect>,
+    execution: &Execution,
+    seq: i64,
+    detail: &str,
+    now_unix_seconds: i64,
+) -> Result<Vec<Effect>, StoreError> {
+    let mut next = execution.clone();
+    next.state = ExecutionState::Cancelled;
+    next.waiting_reason = None;
+    next.paused_waiting_reason = None;
+    next.terminal_code = Some("cancelled".into());
+    next.desired_action = None;
+    next.stop_cause = None;
+    next.uncertain_since_unix_seconds = None;
+    next.outcome = Some(Outcome {
+        state: ExecutionState::Cancelled,
+        code: Some("cancelled".into()),
+        detail: Some(detail.into()),
+        evidence_refs: vec![],
+        recorded_seq: seq,
+    });
+    let mut effects = vec![
+        bump,
+        release_claims,
+        Effect::UpdateExecution {
+            execution: next,
+            expected_state: execution.state.clone(),
+        },
+        Effect::ReleaseSlot {
+            execution_id: execution.id.clone(),
+        },
+        Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        },
+        Effect::DeleteReservations {
+            resource_keys: resources_keys_of(tx, execution)?,
+            holder: ReservationHolder::Execution {
+                execution_id: execution.id.clone(),
+            },
+        },
+    ];
+    effects.extend(retire);
+    effects.extend(settle_wait_effects(
+        tx,
+        &execution.work_id,
+        Some(&execution.id),
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?);
+    Ok(effects)
+}
+
+/// The artifact verdict the producing writer's durable record already
+/// carries, for `settle_after_writer_gone`'s `continue` arm. The
+/// finish reports artifact facts before the terminal process fact, so
+/// a writer proven gone in this settle already carries its artifact
+/// evidence. The producing-Invocation binding is the same
+/// `assess_completion` applies: a fact under a superseded writer is
+/// stale evidence that never owes this lane a settlement (#566).
+enum SettleArtifactVerdict {
+    /// A required slot can never hold the producing Invocation's bound
+    /// evidence — the same structural refusal `assess_completion`
+    /// settles as `artifact_unfulfillable`.
+    Unfulfillable { reason: String },
+    /// A required artifact's latest fact is `missing`/`corrupt` —
+    /// recoverable within the bounded policy, not a reason to
+    /// escalate the stopped lane to an operator decision.
+    Recoverable,
+}
+
+fn settle_artifact_verdict(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+) -> Result<Option<SettleArtifactVerdict>, StoreError> {
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    let Some(producing) = invocations.iter().rposition(|i| {
+        matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+            && i.state == InvocationState::Done
+    }) else {
+        return Ok(None);
+    };
+    let writer = &invocations[producing];
+    if let Some(reason) = unfulfillable_artifact(tx, &execution.id, writer)? {
+        return Ok(Some(SettleArtifactVerdict::Unfulfillable { reason }));
+    }
+    let observations = tx.observations_for_execution(&execution.id)?;
+    Ok(writer
+        .required_artifacts
+        .iter()
+        .any(|required| {
+            matches!(
+                latest_artifact_fact(&observations, writer, &required.kind),
+                Some(
+                    ArtifactFact::Missing
+                        | ArtifactFact::Corrupt { .. }
+                        | ArtifactFact::ManifestDebris { .. }
+                )
+            )
+        })
+        .then_some(SettleArtifactVerdict::Recoverable))
 }
 
 /// The recorded operator answer to an `automatic_time_exhausted` halt
@@ -6876,7 +7624,7 @@ fn restore_paused_waiting(
             now_unix_seconds,
         );
     }
-    let resources = work_resources(&work);
+    let resources = work_resources(&*tx, &work)?;
     for res in &resources {
         match tx.reservation(&res.key())? {
             Some(existing)
@@ -7617,7 +8365,7 @@ fn admit_queued_role_with_review_credit(
     // Atomic recheck: another writer may have claimed since acceptance. A
     // reservation this Execution itself holds (a paused/resumed Execution
     // retains its claims) is already-held, not a conflict.
-    let resources = work_resources(&work);
+    let resources = work_resources(&*tx, &work)?;
     for res in &resources {
         if let Some(existing) = tx.reservation(&res.key())? {
             if matches!(
@@ -8002,14 +8750,10 @@ fn unpublished_produced_hold(
     produced_object: &str,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
-    let branch = work
-        .change_binding
-        .as_ref()
-        .map(|b| b.source_branch.clone())
-        .unwrap_or_else(|| format!("work/{}", work.id.0));
     let intents = tx.action_intents()?;
     let work_intents: Vec<&HostActionIntent> =
         intents.iter().filter(|i| i.work_id == work.id).collect();
+    let branch = mint_publish_branch(&*tx, work, &work_intents)?;
     let produced =
         CommitRevision::new(work.binding.repository.clone(), produced_object.to_string())
             .map_err(|e| StoreError::Internal { detail: e })?;
@@ -8214,8 +8958,15 @@ fn unpublished_produced_hold(
             }],
         );
     }
-    match mint_republish_push(tx, work, &work_intents, produced_object, execution)? {
-        Some(action_id) => park(
+    match mint_republish_push(
+        tx,
+        work,
+        &work_intents,
+        produced_object,
+        execution,
+        now_unix_seconds,
+    )? {
+        RepublishMint::Minted(action_id) => park(
             tx,
             format!(
                 "produced commit {produced_object} never reached the accepted head; \
@@ -8224,7 +8975,7 @@ fn unpublished_produced_hold(
             ),
             vec![RepairPrerequisite::EffectResolution { action_id }],
         ),
-        None => park(
+        RepublishMint::Unauthorized => park(
             tx,
             format!(
                 "produced commit {produced_object} is unpublished and push_ref is not \
@@ -8235,6 +8986,18 @@ fn unpublished_produced_hold(
                 capability: HostCapability::PushRef,
             }],
         ),
+        RepublishMint::ClaimConflict(existing) => {
+            // The dispatch recheck's own hold: a foreign claim on the
+            // minted ref leaves the Execution queued on a named
+            // diagnostic rather than parking on the wrong prerequisite
+            // or minting a push no reservation covers (#470).
+            tx.apply(&Effect::RecordDeferral {
+                execution_id: execution.id.clone(),
+                reason: "resource_conflict".into(),
+                diagnostic: serde_json::to_string(&existing).unwrap_or_default(),
+            })?;
+            Ok(None)
+        }
     }
 }
 
@@ -8478,6 +9241,14 @@ fn pause_for_repair_continuation(
                 execution: next,
                 expected_state: execution.state.clone(),
             })?;
+            // A pause supersedes an earlier wait explanation (e.g. a
+            // waiting-lane resource conflict): leaving it on the row
+            // would surface a stale deferral through the capacity Query
+            // while the recorded pause reason owns the stall (#470
+            // review).
+            tx.apply(&Effect::ClearDeferral {
+                execution_id: execution.id.clone(),
+            })?;
         }
         ExecutionState::Uncertain => {
             let mut next = execution.clone();
@@ -8510,6 +9281,9 @@ fn pause_for_repair_continuation(
             tx.apply(&Effect::UpdateExecution {
                 execution: next,
                 expected_state: ExecutionState::Uncertain,
+            })?;
+            tx.apply(&Effect::ClearDeferral {
+                execution_id: execution.id.clone(),
             })?;
         }
         // Stopping with another recorded desire, paused, and terminal
@@ -9531,13 +10305,24 @@ fn assess(
                         Some(DesiredAction::Cancel)
                             | Some(DesiredAction::Fail)
                             | Some(DesiredAction::Pause)
+                            | Some(DesiredAction::Continue)
                     ));
             if stop_pending {
-                let writers_unresolved = tx
-                    .invocations_for_execution(&execution.id)?
-                    .iter()
-                    .any(|i| i.state.is_unresolved_writer());
-                if !writers_unresolved {
+                let proved = if execution.state == ExecutionState::Uncertain
+                    && execution.desired_action == Some(DesiredAction::Continue)
+                {
+                    // The Continue settle is new here: require the same
+                    // durable writer stop proof the cancel path applies
+                    // (`writers_proven_gone`), never resolve a local
+                    // writer with recorded identities on `Done` alone
+                    // (#566).
+                    writers_proven_gone(tx, &execution)?
+                } else {
+                    !tx.invocations_for_execution(&execution.id)?
+                        .iter()
+                        .any(|i| i.state.is_unresolved_writer())
+                };
+                if proved {
                     settle_after_writer_gone(tx, config, &execution, now_unix_seconds)?;
                 }
             }
@@ -12320,6 +13105,112 @@ fn settle_after_writer_gone(
             true
         }
         DesiredAction::Continue => {
+            // The finish reports artifact facts before the terminal
+            // process fact, so a writer proven gone in this settle
+            // already carries its artifact verdicts — recorded while
+            // the lane was `uncertain`, where `assess_artifact` cannot
+            // transition on them. `continue` resolves to what the
+            // durable record owes: a structurally refused slot settles
+            // `failed` exactly like the waiting-completion path, and
+            // `missing`/`corrupt` evidence owes bounded artifact
+            // recovery — the same landing `assess_artifact` commits
+            // when the fact arrives outside the uncertainty — never
+            // the `recoverable_stop` pause. Only a lane whose record
+            // names nothing mechanical keeps the operator pause.
+            match settle_artifact_verdict(tx, execution)? {
+                Some(SettleArtifactVerdict::Unfulfillable { reason }) => {
+                    // The producing writer's accepted terminal report is
+                    // the request-level outcome and outranks the secondary
+                    // artifact collision, exactly like `assess_completion`:
+                    // a v2 report still pending is waited for (never
+                    // wedged, the deferred-report sweep records it), and a
+                    // recorded failure/unavailable settles under its own
+                    // class instead of masking it with
+                    // `artifact_unfulfillable` (#826).
+                    let writer = tx
+                        .invocations_for_execution(&execution.id)?
+                        .into_iter()
+                        .rev()
+                        .find(|i| {
+                            matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                                && i.state == InvocationState::Done
+                        });
+                    if let Some(writer) = writer {
+                        match terminal_report_outcome(tx, &execution.id, &writer)? {
+                            Some(TerminalReport::Failure { code, detail }) => {
+                                if defer_terminal_while_outstanding(
+                                    tx,
+                                    &execution.work_id,
+                                    &execution.id,
+                                    code,
+                                )? {
+                                    return Ok(());
+                                }
+                                return fail_terminal(
+                                    tx,
+                                    execution,
+                                    code,
+                                    &detail,
+                                    now_unix_seconds,
+                                );
+                            }
+                            Some(TerminalReport::RepairPause {
+                                classification,
+                                detail,
+                            }) => {
+                                pause_for_repair(
+                                    tx,
+                                    execution,
+                                    classification,
+                                    &detail,
+                                    vec![RepairPrerequisite::OperatorDecision],
+                                    now_unix_seconds,
+                                )?;
+                                return Ok(());
+                            }
+                            None => {}
+                        }
+                        if producer_report_pending(tx, &execution.id, &writer)? {
+                            return Ok(());
+                        }
+                    }
+                    if defer_terminal_while_outstanding(
+                        tx,
+                        &execution.work_id,
+                        &execution.id,
+                        "artifact_unfulfillable",
+                    )? {
+                        return Ok(());
+                    }
+                    return fail_terminal(
+                        tx,
+                        execution,
+                        "artifact_unfulfillable",
+                        &reason,
+                        now_unix_seconds,
+                    );
+                }
+                Some(SettleArtifactVerdict::Recoverable) => {
+                    // `waiting` keeps the slot and the reservation, so
+                    // this settle returns before either release below.
+                    let mut next = execution.clone();
+                    next.state = ExecutionState::Waiting;
+                    next.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+                    if next.recovery_deadline_unix_seconds.is_none() {
+                        next.recovery_deadline_unix_seconds = Some(
+                            now_unix_seconds + execution.budget.artifact_recovery_seconds as i64,
+                        );
+                    }
+                    next.desired_action = None;
+                    next.stop_cause = None;
+                    next.uncertain_since_unix_seconds = None;
+                    return tx.apply(&Effect::UpdateExecution {
+                        execution: next,
+                        expected_state: execution.state.clone(),
+                    });
+                }
+                None => {}
+            }
             next.state = ExecutionState::Paused;
             next.pause_reason = Some("recoverable_stop".into());
             next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
@@ -12359,6 +13250,12 @@ fn settle_after_writer_gone(
     tx.apply(&Effect::UpdateExecution {
         execution: next,
         expected_state: execution.state.clone(),
+    })?;
+    // A settled `paused` or terminal Execution owns no waiting-lane
+    // deferral: a stale resource-conflict explanation must not outlive
+    // the stop that superseded it (#470 review).
+    tx.apply(&Effect::ClearDeferral {
+        execution_id: execution.id.clone(),
     })?;
     if cancel_settled && let Some(mut work) = tx.work(&execution.work_id)? {
         if work.terminal_intent.is_none() {
@@ -16018,12 +16915,8 @@ fn maybe_publish(
     // acknowledged handoff names (or, with no handoff rows, the
     // recorded artifact token non-git worlds publish). An adopted
     // Work republishes on the change's own source branch — never the
-    // synthetic `work/<id>` ref (#382).
-    let branch = work
-        .change_binding
-        .as_ref()
-        .map(|b| b.source_branch.clone())
-        .unwrap_or_else(|| format!("work/{}", work.id.0));
+    // namespaced `work/<install-id>/<id>` ref (#382, #470).
+    let branch = mint_publish_branch(&*tx, &work, &work_intents)?;
     // The stage is satisfied only by an applied push that published the
     // *current* produced revision — a fix Invocation's new produced
     // commit re-arms the stage so the branch republishes.
@@ -16119,8 +17012,28 @@ fn maybe_publish(
                 _ => {}
             }
         }
-        return mint_republish_push(tx, &work, &work_intents, &produced_object, execution)
-            .map(|_| ());
+        return match mint_republish_push(
+            tx,
+            &work,
+            &work_intents,
+            &produced_object,
+            execution,
+            now_unix_seconds,
+        )? {
+            RepublishMint::Minted(_) | RepublishMint::Unauthorized => Ok(()),
+            RepublishMint::ClaimConflict(existing) => {
+                // The dispatch recheck's convention on the waiting
+                // lane: the publish holds on the claim that blocks it,
+                // diagnosable, instead of writing a ref no reservation
+                // covers (#470).
+                tx.apply(&Effect::RecordDeferral {
+                    execution_id: execution.id.clone(),
+                    reason: "resource_conflict".into(),
+                    diagnostic: serde_json::to_string(&existing).unwrap_or_default(),
+                })?;
+                Ok(())
+            }
+        };
     }
     // An adopted Work's change request already exists — publication is
     // the pushed head on the source branch; no open stage is owed (#382).
@@ -16237,6 +17150,10 @@ pub(crate) fn record_intent(
         // never record an unauthorized intent.
         return Ok(None);
     }
+    let clears_deferral = matches!(
+        &action,
+        HostAction::PushRef { .. } | HostAction::OpenChangeRequest { .. }
+    );
     let actor = work
         .binding
         .actor_for(role)
@@ -16273,27 +17190,76 @@ pub(crate) fn record_intent(
             expected_state: execution.state.clone(),
         })?;
     }
+    // Recording a publish-stage intent supersedes only the resolved
+    // waiting-lane `resource_conflict` diagnostic an earlier
+    // conflict/backoff pass left on the Execution (#470 review).
+    // Signal/comment/publication intents and unrelated queue or
+    // target-observation diagnostics are never erased while their
+    // condition is unresolved.
+    if clears_deferral {
+        clear_resource_conflict_deferral(tx, execution)?;
+    }
     Ok(Some(action_id))
+}
+
+/// The republish mint's outcome: the recorded intent's action id, or
+/// why no intent recorded.
+enum RepublishMint {
+    /// `push_ref` was authorized — the intent is recorded.
+    Minted(String),
+    /// The capability report does not authorize `push_ref`.
+    Unauthorized,
+    /// A live reservation this Execution does not own claims the
+    /// minted ref — no intent recorded and no held claim moved, so the
+    /// reservation still covers the ref actually written (#470).
+    ClaimConflict(ResourceReservation),
 }
 
 /// Mint the republish `push_ref` intent for `produced_object` — the
 /// stage-1 mechanics the publish chain drives: the branch is the
-/// adopted binding's source branch or `work/<id>`, and the guard's
-/// expected prior is the freshest remote position observed for it.
-/// Returns the recorded intent's action id, or `None` when the
-/// capability report does not authorize `push_ref`.
+/// adopted binding's source branch or `work/<install-id>/<id>` (#470),
+/// and the guard's expected prior is the freshest remote position
+/// observed for it. The capability gate runs before any reservation
+/// mutation, so a refused mint records nothing and leaves every claim
+/// untouched (no insert, retarget, or delete); a live reservation the
+/// Execution does not own on the minted ref also holds the mint — no
+/// intent records and no held claim moves (#470).
 fn mint_republish_push(
     tx: &mut dyn TxView,
     work: &Work,
     work_intents: &[&HostActionIntent],
     produced_object: &str,
     execution: &Execution,
-) -> Result<Option<String>, StoreError> {
-    let branch = work
-        .change_binding
-        .as_ref()
-        .map(|b| b.source_branch.clone())
-        .unwrap_or_else(|| format!("work/{}", work.id.0));
+    now_unix_seconds: i64,
+) -> Result<RepublishMint, StoreError> {
+    let branch = mint_publish_branch(&*tx, work, work_intents)?;
+    // A live foreign claim holds the mint as the queued deferral the
+    // dispatch recheck applies — checked read-only before the
+    // capability gate so the conflict priority is unchanged and no
+    // reservation moves on either refused path (#470).
+    if let Some(existing) =
+        minted_claim_conflict(tx, work, &execution.id, &branch, now_unix_seconds)?
+    {
+        return Ok(RepublishMint::ClaimConflict(existing));
+    }
+    // The retarget accompanies the recorded republish intent, never a
+    // capability-refused or terminal-Work mint: a queued Execution
+    // parking on the Capability prerequisite — or a Work whose terminal
+    // intent refuses the intent — must not acquire (or move/delete) a
+    // reservation without an admitted intent (#470). The resolved
+    // `resource_conflict` deferral clears only once `record_intent`
+    // commits the intent below.
+    if work.terminal_intent.is_some() {
+        return Ok(RepublishMint::Unauthorized);
+    }
+    if !capability_held(tx, &work.binding.repository.host, &HostCapability::PushRef)? {
+        return Ok(RepublishMint::Unauthorized);
+    }
+    if let PublishClaim::Conflict(existing) =
+        retarget_publish_reservation(tx, work, execution, &branch, now_unix_seconds)?
+    {
+        return Ok(RepublishMint::ClaimConflict(existing));
+    }
     let produced =
         CommitRevision::new(work.binding.repository.clone(), produced_object.to_string())
             .map_err(|e| StoreError::Internal { detail: e })?;
@@ -16362,16 +17328,21 @@ fn mint_republish_push(
         BranchPosition::At(revision) => Some(revision),
         BranchPosition::Absent | BranchPosition::Unknown => None,
     };
-    record_intent(
-        tx,
-        work,
-        ActorRole::Publication,
-        HostAction::PushRef {
-            branch,
-            produced,
-            expected_prior,
+    Ok(
+        match record_intent(
+            tx,
+            work,
+            ActorRole::Publication,
+            HostAction::PushRef {
+                branch,
+                produced,
+                expected_prior,
+            },
+            execution,
+        )? {
+            Some(action_id) => RepublishMint::Minted(action_id),
+            None => RepublishMint::Unauthorized,
         },
-        execution,
     )
 }
 

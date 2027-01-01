@@ -4557,7 +4557,7 @@ fn fail_execution(store: &SqliteStore, execution_id: &ExecutionId, code: &str) {
             let mut execution = tx.execution(execution_id)?.expect("execution exists");
             let expected_state = execution.state.clone();
             let work = tx.work(&execution.work_id)?.expect("execution has a work");
-            let resource_keys: Vec<String> = workloop_core::work::work_resources(&work)
+            let resource_keys: Vec<String> = workloop_core::work::work_resources(tx, &work)?
                 .iter()
                 .map(WriteResource::key)
                 .collect();

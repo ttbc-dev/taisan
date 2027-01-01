@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -863,5 +864,159 @@ func TestProducedShaValidation(t *testing.T) {
 		"--produced-sha", strings.Repeat("z", 40)})
 	if err == nil || !strings.Contains(err.Error(), "40-hex") {
 		t.Fatalf("sanitize --produced-sha non-hex: got %v, want 40-hex refusal", err)
+	}
+}
+
+// Both minted publish-ref generations are adopted: the legacy
+// `work/w-<digits>` and the namespaced `work/<install-id>/w-<digits>`
+// where the install-id slot may carry the same `.`/`_`/`-` charset the
+// scenario's store_id gate admits after an alphanumeric lead.
+func TestPublishRefShapeAcceptedShapes(t *testing.T) {
+	for _, head := range []string{
+		"work/w-1",
+		"work/w-145",
+		"work/w-9223372036854775807",
+		"work/store-abc123/w-1",
+		"work/store.abc_1/w-42",
+		"work/A0/w-7",
+	} {
+		if !publishRefShape(head) {
+			t.Fatalf("publishRefShape(%q) = false, want true", head)
+		}
+	}
+}
+
+// The namespaced publish ref `work/<install-id>/<work-id>` (#470) is a
+// volatile branch name all the same — sanitize must tokenize both
+// generations of the publish-ref shape, and a pull create whose head
+// is not a publish branch still fails the fixture.
+func TestSanitizeNamespacedWorkBranch(t *testing.T) {
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{
+			{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(`{"head":"work/store-abc123/w-1","base":"main","title":"t","body":"## Intent\n\nwork: w-1"}`),
+				},
+				Response: recordedResponse{
+					Status: 201,
+					Body:   []byte(`{"node_id":"PR_1","number":9,"state":"open","head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"work/store-abc123/w-1"},"base":{"ref":"main"}}`),
+				},
+			},
+			{
+				Request:  recordedRequest{Method: "GET", Target: "/repos/example/smoke/git/ref/heads/work/store-abc123/w-1"},
+				Response: recordedResponse{Status: 200, Body: []byte(`{"ref":"refs/heads/work/store-abc123/w-1","object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"commit"}}`)},
+			},
+			{
+				Request:  recordedRequest{Method: "GET", Target: "/repos/example/smoke/pulls?head=owner%3Awork%2Fstore-abc123%2Fw-1"},
+				Response: recordedResponse{Status: 200, Body: []byte(`[]`)},
+			},
+		},
+	}
+	out, err := sanitize(raw, detectProducedSHAs(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := out.Interactions[0]
+	if !strings.Contains(string(create.Request.Body), `{work_branch}`) ||
+		!strings.Contains(string(create.Response.Body), `"ref":"{work_branch}"`) {
+		t.Fatalf("namespaced head not tokenized: %s / %s",
+			create.Request.Body, create.Response.Body)
+	}
+	if !strings.Contains(string(create.Request.Body), `work: {work_id}`) {
+		t.Fatalf("namespaced work id not rebound: %s", create.Request.Body)
+	}
+	if got := out.Interactions[1].Request.Target; !strings.Contains(got, "heads/{work_branch}") {
+		t.Fatalf("ref target not rebound: %s", got)
+	}
+	if got := out.Interactions[2].Request.Target; !strings.Contains(got, "{work_branch_url}") {
+		t.Fatalf("escaped head not rebound: %s", got)
+	}
+	for _, e := range out.Interactions {
+		if strings.Contains(
+			e.Request.Target+string(e.Request.Body)+string(e.Response.Body),
+			"store-abc123") {
+			t.Fatalf("captured install id survived: %+v", e)
+		}
+	}
+}
+
+// A pull create whose head is not a publish branch cannot be rebound
+// at replay — the fixture fails instead of producing an unusable
+// recording.
+func TestSanitizeNonPublishHeadRefused(t *testing.T) {
+	raw := recording{
+		Version:    1,
+		Repository: "example/smoke",
+		Interactions: []interaction{{
+			Request: recordedRequest{
+				Method: "POST", Target: "/repos/example/smoke/pulls",
+				Body: []byte(`{"head":"feat-not-a-work","base":"main","title":"t"}`),
+			},
+			Response: recordedResponse{
+				Status: 201,
+				Body:   []byte(`{"node_id":"PR_1","number":9,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"feat-not-a-work"},"base":{"ref":"main"}}`),
+			},
+		}},
+	}
+	if _, err := sanitize(raw, detectProducedSHAs(raw)); err == nil ||
+		!strings.Contains(err.Error(), "no pull-request create head branch") {
+		t.Fatalf("got %v, want missing-owned-branch error", err)
+	}
+}
+
+// A `work/*` head that is not a publish-ref shape is not the run's
+// own branch: the work-id component always carries the `w-` prefix,
+// so a foreign `work/` ref must fail the fixture the same way a
+// non-`work/` head does.
+func TestSanitizeNonPublishWorkPrefixedHeadRefused(t *testing.T) {
+	for _, head := range []string{
+		"work/not-a-work",
+		"work/store-abc123/x-1",
+		"work//w-1",
+		"work/a/b/w-1",
+		"work/",
+		// git-ref-invalid install-id slots: a `..` sequence, a
+		// leading dot, a trailing dot, a `.lock` suffix.
+		"work/../w-1",
+		"work/.hidden/w-1",
+		"work/foo.lock/w-1",
+		"work/a..b/w-1",
+		"work/store./w-1",
+		"work/a./w-1",
+		// a foreign `w-*` work id — the store mints `w-<digits>` only.
+		"work/w-any",
+		"work/store-abc123/w-1x",
+		// non-minted work-id spellings: the store's alloc_id("w")
+		// counter starts at 1 and formats an i64, so `w-0`, leading
+		// zeros, and digits beyond the counter range are never minted.
+		"work/w-0",
+		"work/w-00",
+		"work/w-01",
+		"work/store-abc123/w-01",
+		"work/w-0000000000000000000001",
+		"work/store-abc123/w-99999999999999999999",
+		"work/w-",
+	} {
+		raw := recording{
+			Version:    1,
+			Repository: "example/smoke",
+			Interactions: []interaction{{
+				Request: recordedRequest{
+					Method: "POST", Target: "/repos/example/smoke/pulls",
+					Body: []byte(fmt.Sprintf(`{"head":%q,"base":"main","title":"t"}`, head)),
+				},
+				Response: recordedResponse{
+					Status: 201,
+					Body:   []byte(`{"node_id":"PR_1","number":9,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"main"},"base":{"ref":"main"}}`),
+				},
+			}},
+		}
+		if _, err := sanitize(raw, detectProducedSHAs(raw)); err == nil ||
+			!strings.Contains(err.Error(), "no pull-request create head branch") {
+			t.Fatalf("head %q: got %v, want missing-owned-branch error", head, err)
+		}
 	}
 }
