@@ -314,6 +314,12 @@ the endpoint retry budget and margin (#862/#810), so a slow cold-start
 delegate is reported by the shim instead of the endpoint killing the
 whole `describe` as an opaque timeout, and a wedged delegate still
 exhausts its bounded attempts instead of hanging a dispatch pass. The
+endpoint retry budget reserves its own per-attempt spawn/scheduling
+overhead (`DESCRIBE_PROBE_ATTEMPT_OVERHEAD_MILLIS`) for every bounded
+attempt, separate from the shim's 0.5 s delegate-attempt slack, so a
+fast failing probe still exhausts all three bounded attempts under
+parallel load instead of stopping early when a spawn is descheduled
+(#422 Canary flake). The
 timeout bound is not a flat bound increase: the attempt window follows
 the measured cold-start envelope plus bounded teardown and every refusal
 distinguishes the retryable timeout class from a declaration failure.

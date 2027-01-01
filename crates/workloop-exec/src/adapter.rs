@@ -209,7 +209,11 @@ const DESCRIBE_STDERR_DETAIL_BYTES: usize = 200;
 /// bounded teardown + margin), so a fresh shim is never launched with
 /// more inner budget than the endpoint will let it report and then
 /// killed as an opaque whole-describe timeout (#862 FIND-004/FIND-006);
-/// a slow failing attempt exhausts as its own specific failure. An attempt that elapsed the bound leaves nothing for a
+/// a slow failing attempt exhausts as its own specific failure. The
+/// outer bound reserves a per-attempt spawn/scheduling allowance
+/// (`DESCRIBE_PROBE_ATTEMPT_OVERHEAD_MILLIS`) for every attempt, so
+/// parallel-load probe overhead cannot starve a fast failing probe
+/// out of its bounded retries (#422 Canary flake). An attempt that elapsed the bound leaves nothing for a
 /// retry to spend, so aggregate probe runtime stays `timeout` — plus
 /// at most the port's one bounded post-signal reap
 /// (`PROBE_BOUND_REAP_GRACE`, the `Bounded` arm's teardown) — and a
@@ -1094,9 +1098,13 @@ mod tests {
     /// deadline the endpoint then kills as an opaque timeout.
     #[test]
     fn a_slow_failure_is_not_retried_into_an_opaque_timeout() {
+        // Consume past the retry budget (delays + per-attempt overhead)
+        // so the remaining outer bound no longer covers a full shim
+        // attempt plus the endpoint margin.
         let port = SlowFailure {
             calls: std::cell::Cell::new(0),
-            delay: Duration::from_secs(3),
+            delay: workloop_core::describe_budget::DESCRIBE_RETRY_BUDGET
+                + Duration::from_millis(100),
         };
         let started = Instant::now();
         let why = observe_worker_declaration(
@@ -1148,6 +1156,36 @@ mod tests {
         );
         assert!(why.contains("describe exited non-zero (exit 1)"), "{why}");
         assert!(!why.contains("did not answer within"), "{why}");
+    }
+
+    /// #422 Canary flake: fresh probe spawns under parallel test load
+    /// can each consume hundreds of milliseconds before the child runs.
+    /// The per-attempt overhead reservation must keep all three bounded
+    /// attempts admissible, so an unanswered declaration still reports
+    /// `3 describe attempts exhausted` instead of stopping at 2/3 when
+    /// host scheduling is slow.
+    #[test]
+    fn parallel_spawn_overhead_still_exhausts_the_bounded_attempts() {
+        let port = SlowFailure {
+            calls: std::cell::Cell::new(0),
+            delay: Duration::from_millis(350),
+        };
+        let why = observe_worker_declaration(
+            &port,
+            &["worker".into()],
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+        )
+        .expect_err("an adapter that never answers is not selectable");
+        assert_eq!(
+            port.calls.get(),
+            DESCRIBE_PROBE_ATTEMPTS,
+            "parallel-load spawn overhead must not starve the bounded retries: {why}"
+        );
+        assert!(
+            why.contains("3 describe attempts exhausted"),
+            "the refusal names all bounded attempts spent: {why}"
+        );
     }
 
     /// #580: a probe that does not answer on the first attempt is
