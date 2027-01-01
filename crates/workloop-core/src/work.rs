@@ -16597,7 +16597,7 @@ pub(crate) fn record_intent(
     // must not erase unrelated queue or target-observation diagnostics
     // while their condition is unresolved.
     if matches!(
-        action,
+        &action,
         HostAction::PushRef { .. } | HostAction::OpenChangeRequest { .. }
     ) {
         tx.apply(&Effect::ClearDeferral {
