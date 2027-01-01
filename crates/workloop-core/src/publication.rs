@@ -1427,10 +1427,30 @@ fn prior_finding_state(
         if publication.state != PublicationState::Delivered || publication.head == target.head {
             continue;
         }
+        // A degraded body-only delivery stored `inline_comments`
+        // locally while the remote review carries them folded into its
+        // body (no inline threads exist): treat those prior findings as
+        // body-only so closure emits an `outdated: true` marker instead
+        // of minting an inline thread action that cannot find a thread.
+        let delivered_degraded = match &publication.action_id {
+            Some(action_id) => tx.action_intents()?.iter().any(|intent| {
+                &intent.action_id == action_id
+                    && intent.effects.iter().any(|effect| {
+                        matches!(
+                            effect,
+                            crate::observation::NormalizedEffectFact::ReviewPublished {
+                                comments_degraded: true,
+                                ..
+                            }
+                        )
+                    })
+            }),
+            None => false,
+        };
         let mut marker_bodies: Vec<(String, bool)> = publication
             .inline_comments
             .iter()
-            .map(|comment| (comment.body.clone(), true))
+            .map(|comment| (comment.body.clone(), !delivered_degraded))
             .collect();
         marker_bodies.push((publication.body.clone(), false));
         // A delivered publication's lifecycle closures are durable

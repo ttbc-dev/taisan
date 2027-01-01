@@ -274,6 +274,37 @@ fn deliver(
     );
 }
 
+fn deliver_degraded(
+    store: &SqliteStore,
+    work: &WorkId,
+    row: &workloop_core::publication::ReviewPublication,
+) {
+    let action_id = row.action_id.clone().expect("publication vehicle minted");
+    let degraded_body =
+        workloop_core::publication::degraded_review_body(&row.body, &row.inline_comments);
+    let body_digest = sha256_hex(
+        "review-v1",
+        &canonical_json(&serde_json::json!({ "body": degraded_body })),
+    );
+    emit(
+        store,
+        work,
+        ObservationFact::HostActionResult {
+            action_id,
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: change(),
+                review_id: format!("rv-degraded-{}", row.publication_id),
+                head: row.head.clone(),
+                body_digest,
+                comments_digest: None,
+                comments_degraded: true,
+            }],
+        },
+    );
+}
+
 fn lifecycle_actions(store: &SqliteStore) -> Vec<HostActionIntent> {
     store
         .transact(|tx| tx.action_intents())
@@ -692,4 +723,48 @@ fn verified_fixed_action_is_not_minted_without_the_thread_reply_capability() {
         .expect("head-2 row");
     assert_eq!(next.reconciled_counts.verified_fixed, 1);
     assert!(lifecycle_actions(&store).is_empty());
+}
+
+#[test]
+fn a_degraded_body_only_delivery_closes_as_body_only_not_as_a_thread_action() {
+    let store = store();
+    let (work, _) = submit(&store, "vf-degraded");
+    grant_capabilities(&store);
+    seal(
+        &store,
+        &work,
+        "head-1",
+        vec![occurrence("f-1", Some("src/lib.rs:10"))],
+    );
+    let prior = publications(&store, &work).remove(0);
+    assert_eq!(prior.inline_comments.len(), 1);
+    deliver_degraded(&store, &work, &prior);
+    assert_eq!(
+        publications(&store, &work)[0].state,
+        PublicationState::Delivered
+    );
+    emit_diff(
+        &store,
+        &work,
+        "head-1",
+        "head-2",
+        "src/lib.rs",
+        "@@ -8,5 +8,4 @@\n line8\n line9\n-line10 old\n line11\n line12\n",
+    );
+    seal(&store, &work, "head-2", vec![]);
+    let rows = publications(&store, &work);
+    let next = rows
+        .iter()
+        .find(|row| row.head == rev("head-2"))
+        .expect("head-2 row");
+    assert_eq!(next.reconciled_counts.verified_fixed, 1);
+    let [target] = &next.lifecycle.verified_fixed[..] else {
+        panic!("one verified-fixed target");
+    };
+    assert!(!target.inline, "a degraded delivery has no inline thread");
+    assert!(
+        lifecycle_actions(&store).is_empty(),
+        "no thread lifecycle action is minted for a body-only prior"
+    );
+    assert!(next.body.contains("verified_fixed_body_only"));
 }

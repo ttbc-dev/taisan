@@ -8687,3 +8687,93 @@ fn verified_fixed_reply_refusal_after_resolution_records_the_resolution_effect()
     assert!(thread.resolved, "the resolution really landed");
     assert_eq!(thread.comments.len(), 1, "no reply landed");
 }
+
+/// #936 — the webhook-triggered review-state read (no poll head) still
+/// records bounded prior→current diff evidence before the review facts
+/// seal, so verified-fixed reconciliation is not starved on that path.
+#[test]
+fn review_webhook_diff_evidence_is_recorded_against_the_fresh_pull_head() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, opened_head) = push_and_open(&mut adapter, &store, &config, "vf-webhook");
+    let prior_body = "prior review body";
+    let publication = workloop_core::publication::ReviewPublication {
+        publication_id: "pub-prior-webhook".into(),
+        work_id: work_id.clone(),
+        repository: change.repository.clone(),
+        change_request: change.change_request.as_str().to_string(),
+        change: change.clone(),
+        head: rev("head-0"),
+        verdict: workloop_core::publication::PublicationVerdict::Findings,
+        findings_count: 1,
+        verdict_sha256: "a".repeat(64),
+        snapshot_id: "live-test-pr-1".into(),
+        snapshot_sha256: "b".repeat(64),
+        category_counts: Vec::new(),
+        reconciled_counts: workloop_core::publication::ReconciledCounts::default(),
+        run_id: "run-0".into(),
+        round_id: None,
+        marker: "wl-review-verdict-pub-prior-webhook".into(),
+        body: prior_body.into(),
+        inline_comments: Vec::new(),
+        lifecycle: workloop_core::publication::FindingLifecycle::default(),
+        action_id: None,
+        state: workloop_core::publication::PublicationState::Delivered,
+        attempts: 1,
+        last_failure: None,
+        recorded_seq: 0,
+        delivered_seq: None,
+    };
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertReviewPublication {
+                publication: workloop_core::publication::ReviewPublication {
+                    recorded_seq: seq,
+                    ..publication
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    adapter.client_mut().set_compare_files(
+        &repo(),
+        "head-0",
+        &opened_head.object,
+        vec![workloop_core::publication::ReviewDiffFile {
+            path: "src/lib.rs".into(),
+            patch: "@@ -8,5 +8,4 @@\n line8\n line9\n-line10 old\n line11\n line12\n".into(),
+        }],
+    );
+    let delivery = WebhookDelivery {
+        event_id: "wh-review-vf".into(),
+        emitted_at: NOW,
+        fact: WebhookFact::Review {
+            change: change.clone(),
+            head: opened_head.clone(),
+            review_id: "rv-webhook".into(),
+            source: "pub-agent".into(),
+        },
+    };
+    adapter
+        .deliver_webhook(&store, &config, &delivery, NOW)
+        .unwrap();
+    let observations = store
+        .transact(|tx| tx.observations_for_change(&change))
+        .unwrap();
+    assert!(
+        observations.iter().any(|observation| matches!(
+            &observation.fact,
+            ObservationFact::ReviewDiff {
+                from_head,
+                to_head,
+                files,
+                ..
+            } if from_head.object == "head-0"
+                && to_head.object == opened_head.object
+                && files.iter().any(|file| file.path == "src/lib.rs")
+        )),
+        "webhook review-state read records prior→current diff evidence"
+    );
+}

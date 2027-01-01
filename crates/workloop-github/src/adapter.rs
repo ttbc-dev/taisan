@@ -3840,7 +3840,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         epoch: &str,
         dedup_by_content: bool,
     ) -> Result<(), StoreError> {
-        if let Some(current_head) = poll_head {
+        // Record prior→current diff evidence on both the poll path and
+        // the webhook-triggered review-state read: a webhook delivery
+        // passes no poll head, so resolve the current PR head with a
+        // fresh pull read before the review facts seal.
+        let current_head = match poll_head {
+            Some(head) => Some(head.clone()),
+            None => match self
+                .client
+                .read_pull(&change.repository, &change.change_request)
+            {
+                Ok(pull) => CommitRevision::new(change.repository.clone(), pull.head_sha).ok(),
+                Err(_) => None,
+            },
+        };
+        if let Some(current_head) = &current_head {
             self.record_review_diff_evidence(
                 store,
                 config,
