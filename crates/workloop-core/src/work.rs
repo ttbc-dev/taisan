@@ -11436,21 +11436,6 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
                 && (*body_digest == resolved_digest || *body_digest == unresolved_digest)
         }
         (
-            HostAction::OutdateReviewFinding { change, head, .. },
-            NormalizedEffectFact::ThreadResolved {
-                change: resolved,
-                target,
-                observed,
-                relation,
-                ..
-            },
-        ) => {
-            resolved == change
-                && &target.head == head
-                && observed.repository == head.repository
-                && matches!(relation, RefRelation::Equal | RefRelation::Ancestor)
-        }
-        (
             HostAction::ResolveThread {
                 change,
                 thread_id,

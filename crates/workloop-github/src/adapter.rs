@@ -368,19 +368,34 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         Ok(None)
     }
 
-    /// The tracking reply comment carrying `marker` on a thread, if one
-    /// exists and is authored by the intent's actor.
+    /// Resolve the one tracking reply carrying `marker` on a thread:
+    /// exactly one reply envelope authored by the intent's actor.
+    /// Multiple marker replies are ambiguous, an incomplete comment
+    /// page with no match cannot prove absence, and a forged marker on
+    /// a foreign comment is never adopted as ours.
     fn own_tracking_reply<'a>(
         &self,
         thread: &'a RemoteReviewThread,
         intent: &HostActionIntent,
         marker: &str,
-    ) -> Option<&'a RemoteThreadComment> {
+    ) -> Result<Option<&'a RemoteThreadComment>, &'static str> {
         let envelope = format!("\n\n<!-- {marker} -->");
-        thread.comments.iter().find(|comment| {
-            comment.body.ends_with(&envelope)
-                && self.observed_actor(&comment.author) == Some(intent.actor.clone())
-        })
+        let marked: Vec<&RemoteThreadComment> = thread
+            .comments
+            .iter()
+            .filter(|comment| comment.body.ends_with(&envelope))
+            .collect();
+        match marked.as_slice() {
+            [] if !thread.comments_complete => Err("the thread comment listing is truncated"),
+            [] => Ok(None),
+            [reply] => {
+                if self.observed_actor(&reply.author) != Some(intent.actor.clone()) {
+                    return Err("the verified-fixed reply is not authored by the bound actor");
+                }
+                Ok(Some(reply))
+            }
+            _ => Err("multiple replies carry the verified-fixed tracking marker"),
+        }
     }
 
     /// Whether a tracking reply carries one of the action's two bodies.
@@ -5357,7 +5372,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             },
             HostAction::OutdateReviewFinding {
                 change,
-                head,
+                head: _,
                 prior_head,
                 finding_key,
                 path,
@@ -5390,7 +5405,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         });
                     }
                 };
-                if let Some(reply) = self.own_tracking_reply(&thread, intent, reply_marker) {
+                let reply = match self.own_tracking_reply(&thread, intent, reply_marker) {
+                    Ok(reply) => reply,
+                    Err(reason) => {
+                        return Ok(RemoteEffect::Indeterminate {
+                            reason: reason.into(),
+                        });
+                    }
+                };
+                if let Some(reply) = reply {
                     let Some(logical) = self.tracking_reply_body(
                         reply,
                         reply_marker,
@@ -5424,57 +5447,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }),
                     });
                 }
-                // The resolution landed, the reply write did not: an
-                // unknown intent settles from the observed resolution
-                // rather than blind-retrying the posted thread mutation.
-                let resolved_by_own = thread.resolved
-                    && thread
-                        .resolved_by
-                        .as_deref()
-                        .and_then(|login| self.observed_actor(login))
-                        .is_some_and(|actor| actor == intent.actor);
-                if resolved_by_own && !pending {
-                    return match self.observed_head_relation(
-                        intent,
-                        change,
-                        head,
-                        "thread resolved but the bound head is not on the observed ancestry",
-                    )? {
-                        HeadRelation::Equal(observed) => Ok(RemoteEffect::Present {
-                            actor: Some(intent.actor.clone()),
-                            fact: Box::new(NormalizedEffectFact::ThreadResolved {
-                                change: change.clone(),
-                                thread_id: thread.thread_id.clone(),
-                                target: DiffTarget {
-                                    change: change.clone(),
-                                    head: head.clone(),
-                                    base: None,
-                                    target_revision: None,
-                                },
-                                observed,
-                                relation: RefRelation::Equal,
-                            }),
-                        }),
-                        HeadRelation::Ancestor(observed) => Ok(RemoteEffect::Present {
-                            actor: Some(intent.actor.clone()),
-                            fact: Box::new(NormalizedEffectFact::ThreadResolved {
-                                change: change.clone(),
-                                thread_id: thread.thread_id.clone(),
-                                target: DiffTarget {
-                                    change: change.clone(),
-                                    head: head.clone(),
-                                    base: None,
-                                    target_revision: None,
-                                },
-                                observed,
-                                relation: RefRelation::Ancestor,
-                            }),
-                        }),
-                        HeadRelation::Indeterminate { reason } => {
-                            Ok(RemoteEffect::Indeterminate { reason })
-                        }
-                    };
-                }
+                // Resolution alone is never the complete effect: the
+                // required verified-fixed reply must land, so a
+                // resolved thread with no reply stays absent (never
+                // `applied` from `ThreadResolved` alone).
                 Ok(RemoteEffect::Absent {
                     reason: "reconciled: no verified-fixed reply carries the tracking marker"
                         .into(),

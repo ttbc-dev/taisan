@@ -578,3 +578,59 @@ fn legacy_publication_rows_decode_with_an_empty_lifecycle() {
     assert_eq!(PublicationState::Delivered.as_str(), "delivered");
     assert_eq!(PublicationVerdict::Pass.as_str(), "pass");
 }
+
+#[test]
+fn superseding_a_pending_verdict_retires_its_verified_fixed_actions() {
+    let store = store();
+    let (work, _) = submit(&store, "vf-supersede");
+    grant_capabilities(&store);
+    seal(
+        &store,
+        &work,
+        "head-1",
+        vec![occurrence("f-1", Some("src/lib.rs:10"))],
+    );
+    let prior = publications(&store, &work).remove(0);
+    deliver(&store, &work, &prior);
+    emit_diff(
+        &store,
+        &work,
+        "head-1",
+        "head-2",
+        "src/lib.rs",
+        "@@ -8,5 +8,4 @@\n line8\n line9\n-line10 old\n line11\n line12\n",
+    );
+    seal(&store, &work, "head-2", vec![]);
+    let actions = lifecycle_actions(&store);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].status, HostActionStatus::Pending);
+
+    // A changed verdict on the same head supersedes the earlier pending
+    // publication and retires its lifecycle action before it can close a
+    // prior thread from a stale verdict.
+    seal(
+        &store,
+        &work,
+        "head-2",
+        vec![occurrence("f-new", Some("src/other.rs:1"))],
+    );
+    let actions = lifecycle_actions(&store);
+    assert_eq!(actions.len(), 2);
+    assert_eq!(
+        actions[0].status,
+        HostActionStatus::Retired {
+            reason: "superseded".into()
+        },
+        "the superseded verdict's lifecycle action is retired"
+    );
+    assert_eq!(
+        actions[1].status,
+        HostActionStatus::Pending,
+        "the newer same-head verdict's own action stays live"
+    );
+    let superseded = publications(&store, &work)
+        .into_iter()
+        .find(|row| row.head == rev("head-2") && row.verdict == PublicationVerdict::Pass)
+        .expect("pass row");
+    assert_eq!(superseded.state, PublicationState::Superseded);
+}

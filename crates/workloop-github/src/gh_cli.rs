@@ -2443,25 +2443,11 @@ impl GitHubApi for GhCliApi {
             });
         }
         let endpoint = format!("repos/{slug}/compare/{from_head}...{to_head}");
-        let value = match self.api_status("GET", &endpoint)? {
-            Ok(value) => value,
-            Err(404) => {
-                return Err(ApiError::Refused {
-                    reason: format!("gh api {endpoint}: HTTP 404"),
-                });
-            }
-            Err(status) if (400..500).contains(&status) => {
-                return Err(ApiError::Refused {
-                    reason: format!("gh api {endpoint}: HTTP {status}"),
-                });
-            }
-            Err(status) => {
-                return Err(ApiError::Unknown {
-                    reason: format!("gh api {endpoint}: HTTP {status}"),
-                    deadline_cut: None,
-                });
-            }
-        };
+        // The transport's shared HTTP classification: 404/4xx definite
+        // refusals, but transient statuses (408/429, rate-limited 403,
+        // 5xx) stay `Unknown` and are never treated as a proven
+        // absence of diff evidence.
+        let value = self.api("GET", &endpoint, None)?;
         let Some(files) = value.get("files").and_then(|v| v.as_array()) else {
             return Err(ApiError::Unknown {
                 reason: format!("gh api {endpoint}: response missing files"),

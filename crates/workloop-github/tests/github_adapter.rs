@@ -8536,3 +8536,113 @@ fn verified_fixed_never_touches_foreign_or_forged_marker_threads() {
         write.starts_with("thread_reply:") || write.starts_with("resolve_thread:")
     }));
 }
+
+/// #936 — resolution alone never settles the lifecycle applied: the
+/// verified-fixed reply is required, so a resolved thread without the
+/// tracking reply reconciles absent (failed), never applied.
+#[test]
+fn verified_fixed_resolution_without_reply_never_settles_applied() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "vf-no-reply");
+    let key = workloop_core::publication::finding_key_for_source_key("src/lib.rs:10:bug");
+    let marker = "wl-review-verified-fixed-no-reply";
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter.client_mut().add_thread_comment(
+        "th-1",
+        "root-1",
+        "pub-agent",
+        &verified_fixed_marker_body(&key, "head-0"),
+    );
+    // The thread was resolved by our own actor, but the reply never landed.
+    adapter
+        .client_mut()
+        .resolve_thread(&repo(), "th-1")
+        .unwrap();
+    let (action, _, _) = outdate_action(&change, &head, &key, marker);
+    let action_id = insert_intent(&store, &work_id, action);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: action_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "response lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    adapter.reconcile_outstanding(&store, &config, NOW).unwrap();
+    assert!(matches!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Failed { .. }
+    ));
+    let thread = adapter.client_mut().thread("th-1").expect("thread");
+    assert_eq!(thread.comments.len(), 1, "no reply was fabricated");
+    assert!(
+        !adapter
+            .client()
+            .writes()
+            .iter()
+            .any(|write| write.starts_with("thread_reply:"))
+    );
+}
+
+/// #936 — an incomplete comment page or multiple tracking-marker
+/// replies are indeterminate, never definitive absence or an arbitrary
+/// pick that would authorize a duplicate reply.
+#[test]
+fn verified_fixed_truncated_or_ambiguous_reply_listing_stays_indeterminate() {
+    for (tag, truncated, duplicate_reply) in
+        [("report-trunc", true, false), ("report-multi", false, true)]
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let config = config();
+        let mut adapter = Adapter::new(InMemoryGitHub::new());
+        let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, tag);
+        let key = workloop_core::publication::finding_key_for_source_key("src/lib.rs:10:bug");
+        let marker = "wl-review-verified-fixed-indeterminate";
+        adapter
+            .client_mut()
+            .add_thread(&repo(), change.change_request.as_str(), "th-1");
+        adapter.client_mut().add_thread_comment(
+            "th-1",
+            "root-1",
+            "pub-agent",
+            &verified_fixed_marker_body(&key, "head-0"),
+        );
+        if truncated {
+            adapter.client_mut().set_thread_comments_truncated("th-1");
+        }
+        if duplicate_reply {
+            let envelope = format!("\n\n<!-- {marker} -->");
+            adapter.client_mut().add_thread_comment(
+                "th-1",
+                "reply-1",
+                "pub-agent",
+                &format!("first reply{envelope}"),
+            );
+            adapter.client_mut().add_thread_comment(
+                "th-1",
+                "reply-2",
+                "pub-agent",
+                &format!("second reply{envelope}"),
+            );
+        }
+        let (action, _, _) = outdate_action(&change, &head, &key, marker);
+        let action_id = insert_intent(&store, &work_id, action);
+        adapter.apply_outbox(&store, &config, NOW).unwrap();
+        assert_eq!(
+            intent_status(&store, &action_id),
+            HostActionStatus::Pending,
+            "{tag}: indeterminate read leaves the intent pending"
+        );
+        assert!(!adapter.client().writes().iter().any(|write| {
+            write.starts_with("thread_reply:") || write.starts_with("resolve_thread:")
+        }));
+    }
+}

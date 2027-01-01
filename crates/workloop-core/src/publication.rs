@@ -2287,6 +2287,35 @@ fn supersede(
             })?;
         }
     }
+    // Retire the superseded verdict's still-pending verified-fixed
+    // lifecycle intents: a stale verdict must never post a reply or
+    // resolve a prior thread after its publication was superseded
+    // (#936). Unknown lifecycle intents stay reconcilable only to the
+    // extent their write may already have landed, exactly like the
+    // publication vehicle itself.
+    let lifecycle_intents: Vec<String> = tx
+        .action_intents()?
+        .into_iter()
+        .filter(|intent| {
+            intent.status == HostActionStatus::Pending
+                && matches!(
+                    &intent.action,
+                    HostAction::OutdateReviewFinding { publication_id, .. }
+                        if publication_id == &publication.publication_id
+                )
+        })
+        .map(|intent| intent.action_id)
+        .collect();
+    for action_id in lifecycle_intents {
+        tx.apply(&Effect::UpdateHostActionIntent {
+            action_id,
+            status: HostActionStatus::Retired {
+                reason: "superseded".into(),
+            },
+            authenticated_actor: None,
+            effects: vec![],
+        })?;
+    }
     let mut next = publication.clone();
     next.state = PublicationState::Superseded;
     // `action_id` stays: it names the retired vehicle as the row's

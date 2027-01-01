@@ -2980,6 +2980,12 @@ case "$2" in
     printf '%s\n' '{"files":[{"path":"src/lib.rs","patch":"@@ -1,1 +1,1 @@\n-old\n+new"},{"path":"docs/a.md"}]}' ;;
   repos/owner/repo/compare/a...huge)
     printf '%s\n' '{"files":[{"path":"src/lib.rs","patch":"@@ -1 +1 @@\n-x\n+y"}]}' ;;
+  repos/owner/repo/compare/a...rate)
+    echo 'gh: Too Many Requests (HTTP 429)' >&2; exit 1 ;;
+  repos/owner/repo/compare/a...timeout)
+    echo 'gh: Request Timeout (HTTP 408)' >&2; exit 1 ;;
+  repos/owner/repo/compare/a...denied)
+    echo 'gh: Forbidden (HTTP 403)' >&2; exit 1 ;;
 esac
 "#,
     );
@@ -3012,6 +3018,20 @@ esac
     assert!(files[0].patch.contains("-old"));
     assert!(matches!(
         api.compare_files(&repo, "not a revision", "b"),
+        Err(ApiError::Refused { .. })
+    ));
+    // Transient HTTP statuses are Unknown, never a definite refusal;
+    // an ordinary 403 remains Refused.
+    assert!(matches!(
+        api.compare_files(&repo, "a", "rate"),
+        Err(ApiError::Unknown { .. })
+    ));
+    assert!(matches!(
+        api.compare_files(&repo, "a", "timeout"),
+        Err(ApiError::Unknown { .. })
+    ));
+    assert!(matches!(
+        api.compare_files(&repo, "a", "denied"),
         Err(ApiError::Refused { .. })
     ));
 }
