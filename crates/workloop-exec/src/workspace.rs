@@ -3277,10 +3277,14 @@ mod tests {
         let lock = source_refresh_lock(&source.path);
         let held = Arc::clone(&lock);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let _guard = held.lock().unwrap();
             let _ = ready_tx.send(());
-            std::thread::sleep(Duration::from_millis(150));
+            // Hold the lock until the waiter has observed contention;
+            // a fixed sleep races a descheduled test thread under load
+            // and turns the lock refusal into an origin-absent refusal.
+            let _ = release_rx.recv();
         });
         ready_rx.recv().unwrap();
         let mut refresh = SourceRefresh::new(&source);
@@ -3293,6 +3297,7 @@ mod tests {
             "lock contention names the skipped stage: {detail}"
         );
         assert_ne!(detail, "conflict target is not present in the source");
+        release_tx.send(()).unwrap();
         holder.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
