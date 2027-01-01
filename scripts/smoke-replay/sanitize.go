@@ -506,13 +506,22 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 	// The rendered change-request body ends with `work: w-N`; rebind that
 	// work id too so a future capture on another work number still replays
 	// under the coordinator's assigned id.
-	if workID, ok := strings.CutPrefix(branch, "work/"); ok && workID != "" {
-		// Anchor on the JSON-escaped blank line and closing quote so
-		// free-form intent/title text mentioning `work: w-N` is untouched
-		// and a longer work id is never partially rewritten.
-		replacements = append(replacements,
-			[2]string{"\\n\\nwork: " + workID + "\"", "\\n\\nwork: {work_id}\""},
-		)
+	if rest, ok := strings.CutPrefix(branch, "work/"); ok && rest != "" {
+		// A namespaced publish ref (`work/<install-id>/<work-id>`) ends
+		// in the work id, exactly as the legacy `work/<work-id>` form
+		// does; the rendered body names only that trailing id.
+		workID := rest
+		if slash := strings.LastIndex(rest, "/"); slash >= 0 {
+			workID = rest[slash+1:]
+		}
+		if workID != "" {
+			// Anchor on the JSON-escaped blank line and closing quote so
+			// free-form intent/title text mentioning `work: w-N` is untouched
+			// and a longer work id is never partially rewritten.
+			replacements = append(replacements,
+				[2]string{"\\n\\nwork: " + workID + "\"", "\\n\\nwork: {work_id}\""},
+			)
+		}
 	}
 	for i := range out.Interactions {
 		for _, pair := range replacements {

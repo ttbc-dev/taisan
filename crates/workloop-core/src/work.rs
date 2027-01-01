@@ -16591,11 +16591,19 @@ pub(crate) fn record_intent(
             expected_state: execution.state.clone(),
         })?;
     }
-    // Recording the stage intent supersedes any wait diagnostic an
-    // earlier conflict/backoff pass left on the Execution (#470 review).
-    tx.apply(&Effect::ClearDeferral {
-        execution_id: execution.id.clone(),
-    })?;
+    // Recording a publish-stage intent supersedes any wait diagnostic
+    // an earlier conflict/backoff pass left on the Execution (#470
+    // review). Signal/comment/publication intents share this path and
+    // must not erase unrelated queue or target-observation diagnostics
+    // while their condition is unresolved.
+    if matches!(
+        action,
+        HostAction::PushRef { .. } | HostAction::OpenChangeRequest { .. }
+    ) {
+        tx.apply(&Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        })?;
+    }
     Ok(Some(action_id))
 }
 

@@ -898,7 +898,7 @@ func TestSanitizeNamespacedWorkBranch(t *testing.T) {
 			{
 				Request: recordedRequest{
 					Method: "POST", Target: "/repos/example/smoke/pulls",
-					Body: []byte(`{"head":"work/store-abc123/w-1","base":"main","title":"t"}`),
+					Body: []byte(`{"head":"work/store-abc123/w-1","base":"main","title":"t","body":"## Intent\n\nwork: w-1"}`),
 				},
 				Response: recordedResponse{
 					Status: 201,
@@ -924,6 +924,9 @@ func TestSanitizeNamespacedWorkBranch(t *testing.T) {
 		!strings.Contains(string(create.Response.Body), `"ref":"{work_branch}"`) {
 		t.Fatalf("namespaced head not tokenized: %s / %s",
 			create.Request.Body, create.Response.Body)
+	}
+	if !strings.Contains(string(create.Request.Body), `work: {work_id}`) {
+		t.Fatalf("namespaced work id not rebound: %s", create.Request.Body)
 	}
 	if got := out.Interactions[1].Request.Target; !strings.Contains(got, "heads/{work_branch}") {
 		t.Fatalf("ref target not rebound: %s", got)
