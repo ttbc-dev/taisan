@@ -61,8 +61,12 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use workloop_core::describe_budget::{
+    DESCRIBE_INNER_BUDGET, DESCRIBE_SUBPROBE_DRAIN_GRACE, DESCRIBE_SUBPROBE_KILL_GRACE,
+    DescribeProbeFailureClass, classified_describe_failure,
+};
 use workloop_core::{
-    domain::{canonical_json, sha256_hex},
+    domain::{VerificationExitContract, canonical_json, sha256_hex, verification_outcome_contract},
     executor::{HandoffArtifact, HandoffRepository, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
     worker_v2::{
         FailedEvidenceBody, InvariantClaimVerification, InvariantSetBody, IssueSnapshotBody,
@@ -93,8 +97,6 @@ const MAX_PROVIDER_FIELD_CHARS: usize = 1024;
 /// Bytes the request body itself may occupy — requests are small;
 /// a corrupt giant file fails fast instead of being parsed.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
-/// Runtime `--version` probe deadline for `describe`/preflight.
-const VERSION_PROBE_SECONDS: u64 = 10;
 /// Cap on the captured `--version` output before it is read.
 const VERSION_OUTPUT_CAP: usize = 8 * 1024;
 /// A single stdout line larger than this is logged (truncated)
@@ -111,8 +113,9 @@ const MAX_STREAM_LINE: usize = 2
 /// Per-verification-command output capture bound (each claimed check
 /// reports only the digest of this capture).
 const CHECK_OUTPUT_CAP: usize = 1024 * 1024;
-/// Grace between SIGTERM and SIGKILL on the runtime process group.
-const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Grace between SIGTERM and SIGKILL on the runtime process group —
+/// single-sourced with the describe outer-bound accounting (#862).
+const KILL_GRACE: Duration = DESCRIBE_SUBPROBE_KILL_GRACE;
 /// Poll interval while the runtime runs.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -239,9 +242,9 @@ fn cmd_describe(cfg: &Config) -> i32 {
         Ok(v) => v,
         Err(e) => {
             // A failed probe is `adapter.declaration_unavailable` at the
-            // probe boundary — a non-zero exit with a stderr note, never
-            // a fabricated declaration.
-            eprintln!("runtime probe failed: {e}");
+            // probe boundary — a non-zero exit with a classified stderr
+            // note, never a fabricated declaration.
+            eprintln!("adapter.declaration_unavailable: {e}");
             return 1;
         }
     };
@@ -288,6 +291,14 @@ fn has_non_empty_line(buf: &[u8]) -> bool {
 /// the child may hang; its output may be noisy. All three collapse to
 /// one refusal — the caller never receives a partial version.
 fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<String, String> {
+    probe_runtime_version_within(cfg, adapter, Instant::now() + DESCRIBE_INNER_BUDGET)
+}
+
+fn probe_runtime_version_within(
+    cfg: &Config,
+    adapter: &dyn RuntimeAdapter,
+    deadline: Instant,
+) -> Result<String, String> {
     let mut cmd = Command::new(&cfg.runtime_argv[0]);
     cmd.args(&cfg.runtime_argv[1..])
         .args(adapter.version_args())
@@ -301,7 +312,12 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        classified_describe_failure(
+            DescribeProbeFailureClass::DeclarationFailed,
+            format!("spawn: {e}"),
+        )
+    })?;
     // The probe drains stdout on a reader thread from the start: a
     // --version that floods past the pipe capacity would otherwise
     // deadlock the child until the deadline, and a descendant holding
@@ -329,11 +345,18 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
     } else {
         drop(tx);
     }
-    let deadline = Instant::now() + Duration::from_secs(VERSION_PROBE_SECONDS);
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
+        if let Some(status) = child.try_wait().map_err(|e| {
+            classified_describe_failure(
+                DescribeProbeFailureClass::DeclarationFailed,
+                format!("wait: {e}"),
+            )
+        })? {
             if !status.success() {
-                return Err(format!("--version exited {status}"));
+                return Err(classified_describe_failure(
+                    DescribeProbeFailureClass::DeclarationFailed,
+                    format!("--version exited {status}"),
+                ));
             }
             // Bounded post-exit grace for bytes already in flight. A
             // descendant holding the pipe open stops this at the grace
@@ -342,7 +365,7 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
             // contract's "first non-empty stdout line" may still be in
             // flight behind it.
             let mut out = Vec::new();
-            let collect_until = Instant::now() + Duration::from_millis(500);
+            let collect_until = Instant::now() + DESCRIBE_SUBPROBE_DRAIN_GRACE;
             while Instant::now() < collect_until && !has_non_empty_line(&out) {
                 match rx.try_recv() {
                     Ok(b) => out.extend_from_slice(&b),
@@ -355,13 +378,19 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
             let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
             let version: String = line.trim().chars().take(256).collect();
             if version.is_empty() {
-                return Err("empty --version output".into());
+                return Err(classified_describe_failure(
+                    DescribeProbeFailureClass::DeclarationFailed,
+                    "empty --version output",
+                ));
             }
             return Ok(version);
         }
         if Instant::now() > deadline {
             kill_tree(&mut child);
-            return Err("version probe timed out".into());
+            return Err(classified_describe_failure(
+                DescribeProbeFailureClass::ProbeTimeout,
+                "version probe timed out",
+            ));
         }
         thread::sleep(POLL);
     }
@@ -463,6 +492,7 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
                 "unavailable",
                 &reason,
                 &*adapter,
+                slot_custody_at_head(&workspace),
             )?;
             return Ok(0);
         }
@@ -481,6 +511,11 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         // place, and the write path records the collision honestly.
         clear_stale_manifest(&workspace);
     }
+    // The slot's custody classification is fixed before the runtime
+    // runs: the runtime can move HEAD, the index, and the workspace
+    // file, so only the pre-run HEAD tree is the repository's own
+    // word.
+    let slot_before = slot_custody_at_head(&workspace);
     // The adapter translates the neutral launch spec into the
     // runtime's own flag spelling (and any config files it needs
     // staged under the out dir); the shim never names a flag.
@@ -508,7 +543,14 @@ fn run_invocation(cfg: &Config, request_path: &Path, out_dir: &Path) -> Result<i
         &mut *adapter,
     )?;
     write_report(
-        &request, &input_dir, out_dir, &workspace, &outcome, &provider, &*adapter,
+        &request,
+        &input_dir,
+        out_dir,
+        &workspace,
+        &outcome,
+        &provider,
+        &*adapter,
+        slot_before,
     )?;
     Ok(0)
 }
@@ -833,6 +875,33 @@ fn output_tail(output: &str) -> &str {
     &output[start..]
 }
 
+/// Append one recorded verification output to a prompt: the short
+/// synthetic settle diagnostic (timeout / out-of-contract exit) when
+/// present, the bounded failure identities extracted from the
+/// recorded body, then the trailing 2,000-char window. Every rendered
+/// line is artifact-controlled text and fence-neutralized.
+fn push_recorded_output(p: &mut String, output: &str) {
+    let (diagnostic, body) = workloop_core::verification_output::split_synthetic_diagnostic(output);
+    if !diagnostic.is_empty() {
+        p.push_str("  run diagnostic:\n    ");
+        p.push_str(&neutralize_fences(diagnostic.trim_end_matches('\n')));
+        p.push('\n');
+    }
+    let identities = workloop_core::verification_output::failure_identities(body);
+    if !identities.is_empty() {
+        p.push_str("  failure identities:\n");
+        for line in identities {
+            p.push_str("    ");
+            p.push_str(&neutralize_fences(&line));
+            p.push('\n');
+        }
+        p.push_str("  output tail:\n");
+    }
+    p.push_str("  ");
+    p.push_str(&neutralize_fences(output_tail(body)));
+    p.push('\n');
+}
+
 fn build_prompt(
     request: &WorkerRequestV2,
     input_dir: &Path,
@@ -921,17 +990,16 @@ fn build_prompt(
                             .ok()
                             .and_then(|b| FailedEvidenceBody::parse(b.as_bytes()).ok())
                         {
-                            // The recorded output is a bounded tail
-                            // already; keep its end — a run's verdict
-                            // summary lives there, the head does not.
-                            Some(body) => p.push_str(&format!(
-                                "- {}. requirement `{}` ran `{:?}` → {}:\n  {}\n",
-                                i + 1,
-                                body.requirement,
-                                body.argv,
-                                body.result,
-                                neutralize_fences(output_tail(&body.output))
-                            )),
+                            Some(body) => {
+                                p.push_str(&format!(
+                                    "- {}. requirement `{}` ran `{:?}` → {}:\n",
+                                    i + 1,
+                                    body.requirement,
+                                    body.argv,
+                                    body.result,
+                                ));
+                                push_recorded_output(&mut p, &body.output);
+                            }
                             None => p.push_str(&format!(
                                 "- {}. sealed evidence {} ({})\n",
                                 i + 1,
@@ -1065,16 +1133,16 @@ fn build_prompt(
                 );
                 for (i, evidence) in verification_evidence.iter().enumerate() {
                     match &evidence_bodies[i] {
-                        // The output is a bounded tail already; keep its
-                        // end — a run's verdict summary lives there.
-                        Some(body) => p.push_str(&format!(
-                            "- {}. requirement `{}` ran `{:?}` → {}:\n  {}\n",
-                            i + 1,
-                            body.requirement,
-                            body.argv,
-                            body.result,
-                            neutralize_fences(output_tail(&body.output))
-                        )),
+                        Some(body) => {
+                            p.push_str(&format!(
+                                "- {}. requirement `{}` ran `{:?}` → {}:\n",
+                                i + 1,
+                                body.requirement,
+                                body.argv,
+                                body.result,
+                            ));
+                            push_recorded_output(&mut p, &body.output);
+                        }
                         None => p.push_str(&format!(
                             "- {}. sealed evidence {} ({})\n",
                             i + 1,
@@ -1121,7 +1189,7 @@ fn build_prompt(
                 }
             }
             p.push_str(&format!(
-                "\nReport only actionable findings on this exact diff, at most {MAX_REPORT_MEMBERS} findings; a longer claim set is rejected. End your reply with exactly one fenced block (empty findings list when the diff is clean):\n\n```{RESULT_BLOCK_TAG}\n{{\"findings\":[{{\"key\":\"<stable key>\",\"summary\":\"<what is wrong and where>\",\"severity\":\"low|medium|high\",\"position\":\"<file:line or hunk>\"}}]}}\n```\n"
+                "\nReport only actionable findings on this exact diff, at most {MAX_REPORT_MEMBERS} findings; a longer claim set is rejected. End your reply with exactly one fenced block (empty findings list when the diff is clean):\n\n```{RESULT_BLOCK_TAG}\n{{\"findings\":[{{\"key\":\"<stable key>\",\"summary\":\"<what is wrong and where>\",\"severity\":\"bug|security|data|concurrency|style|docs|other\",\"position\":\"<file:line or hunk>\"}}]}}\n```\n"
             ));
             Ok(p)
         }
@@ -1554,6 +1622,7 @@ fn extract_result_block(text: &str) -> Option<Value> {
     found
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_report(
     request: &WorkerRequestV2,
     input_dir: &Path,
@@ -1562,6 +1631,7 @@ fn write_report(
     outcome: &RuntimeOutcome,
     provider: &ProviderConfig,
     adapter: &dyn RuntimeAdapter,
+    slot_before: SlotCustody,
 ) -> Result<(), String> {
     let read_only = request.workspace.read_only;
     let block = extract_result_block(&outcome.result_text);
@@ -1753,8 +1823,9 @@ fn write_report(
         &report,
         report["claimed_head"].as_str(),
         adapter,
+        slot_before,
     );
-    if let Some(produced) = finish_remote_produced(request, workspace) {
+    if let Some(produced) = finish_remote_produced(request, workspace, slot_before) {
         // The report's head claim names the commit collection
         // actually promotes, so the claim check compares like-for-
         // like. The manifest's embedded `claimed_head` stays the
@@ -1793,6 +1864,7 @@ fn write_simple_report(
     status: &str,
     reason: &str,
     adapter: &dyn RuntimeAdapter,
+    slot_before: SlotCustody,
 ) -> Result<(), String> {
     let code = reason.split(':').next().unwrap_or("internal_error");
     let mut report = json!({
@@ -1838,8 +1910,9 @@ fn write_simple_report(
         &report,
         git_rev_parse_head(workspace).as_deref(),
         adapter,
+        slot_before,
     );
-    if let Some(produced) = finish_remote_produced(request, workspace) {
+    if let Some(produced) = finish_remote_produced(request, workspace, slot_before) {
         report["claimed_head"] = json!(produced);
         report["continuation"]["workspace_commit"] = json!(produced);
         report["report_digest"] = json!(report_v2_digest(&report_canonical_body(&report)));
@@ -1869,22 +1942,28 @@ fn write_simple_report(
 /// manifest as tracked bytes — shim evidence, not repository
 /// content, which this invocation's own manifest supersedes in the
 /// workspace (the produced sweep then drops the slot from the
-/// index). Any other failed write is a stderr diagnostic too, not a
-/// shim failure: the supervisor's artifact evidence then records
-/// `missing` honestly, while `report.json` still carries the run's
-/// claims.
+/// index). The remote gate reads the slot's pre-run custody state —
+/// the HEAD tree captured before the runtime ran — never the
+/// runtime-writable workspace file, index, or post-run HEAD: an
+/// untrusted runtime controls all three, and a gate keyed on them
+/// would let it reclassify tracked repository content as debris and
+/// decide what the shim may overwrite. Any other failed write is a
+/// stderr diagnostic too, not a shim failure: the supervisor's
+/// artifact evidence then records `missing` honestly, while
+/// `report.json` still carries the run's claims.
 fn write_artifact_manifest(
     request: &WorkerRequestV2,
     workspace: &Path,
     report: &Value,
     claimed_head: Option<&str>,
     adapter: &dyn RuntimeAdapter,
+    slot_before: SlotCustody,
 ) {
     if request.workspace.read_only {
         return;
     }
     let path = workspace.join("artifact.json");
-    if artifact_json_at_head(workspace) && !tracked_manifest_debris(workspace) {
+    if matches!(slot_before, SlotCustody::Content) {
         eprintln!("artifact.json: tracked in the workspace repository; manifest write skipped");
         return;
     }
@@ -1938,7 +2017,11 @@ fn remote_invocation() -> bool {
 /// identity rides the invocation — the managed repo's config is
 /// never written. A git failure is a stderr diagnostic, never a shim
 /// failure: the collection then records the honest absence.
-fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option<String> {
+fn finish_remote_produced(
+    request: &WorkerRequestV2,
+    workspace: &Path,
+    slot_before: SlotCustody,
+) -> Option<String> {
     if !remote_invocation() || request.workspace.read_only {
         return None;
     }
@@ -1967,24 +2050,25 @@ fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option
     // The produced commit never carries the manifest slot. The slot
     // is dropped from the index when it is untracked at HEAD — the
     // shim's own manifest write or a runtime leftover, never
-    // repository content — or when the slot's *committed* bytes are
+    // repository content — or when the slot's committed bytes are
     // manifest-shaped: predecessor debris, a runtime-committed
     // manifest, or the re-staged bytes of a worker `git rm` (the
     // removal stands — the produced tip carries `D artifact.json`).
-    // A slot committed at HEAD as anything else — a non-manifest
-    // payload, a symlink, a directory — is repository content and
-    // stays; the collection's `Unfulfillable` collision verdict
-    // applies unchanged. The committed tree decides, never the
-    // runtime-writable workspace file: letting the current bytes
-    // classify the slot would let an untrusted runtime launder
-    // tracked content into the debris class and stage a `D` of
-    // repository content. `.gitignore` decides repository content,
-    // never evidence — an ignored slot is never staged, an
-    // un-ignored one is dropped here either way.
+    // The strip decision keys on the pre-run custody state, never the
+    // workspace file, the index, or post-run HEAD: the runtime
+    // controls all three, and a gate keyed on them would let it
+    // reclassify tracked repository content as debris — by staging
+    // the overwrite, or by committing it — and have the sweep
+    // launder the overwrite into a silent `D`. A slot that started
+    // as repository content — a non-manifest payload, a symlink, a
+    // gitlink, a directory — is never stripped and stays; the
+    // collection's `Unfulfillable` collision verdict applies
+    // unchanged. `.gitignore` decides repository content, never
+    // evidence — an ignored slot is never staged, an un-ignored one
+    // is dropped here either way.
     let slot_staged = run(&["ls-files", "--error-unmatch", "--", "artifact.json"]);
-    let slot_at_head = artifact_json_at_head(workspace);
     if slot_staged
-        && (!slot_at_head || tracked_manifest_debris(workspace))
+        && !matches!(slot_before, SlotCustody::Content)
         && !run(&[
             "rm",
             "-qf",
@@ -2104,6 +2188,40 @@ fn artifact_json_entry_mode(workspace: &Path) -> Option<String> {
 /// because it runs before the runtime, where index and HEAD agree.
 fn artifact_json_at_head(workspace: &Path) -> bool {
     artifact_json_entry_mode(workspace).is_some()
+}
+
+/// The reserved slot's custody classification, captured from the
+/// HEAD tree *before the runtime runs* and threaded through the
+/// post-run gates. The workspace file, the index, and post-run HEAD
+/// are all runtime-writable: a gate that re-reads any of them lets
+/// an untrusted runtime reclassify tracked repository content as
+/// manifest debris — by staging the overwrite, or by committing it —
+/// and have the shim overwrite the slot and the produced sweep
+/// launder the overwrite into a silent `D` of tracked content.
+#[derive(Clone, Copy)]
+enum SlotCustody {
+    /// HEAD carries no `artifact.json` entry: the slot is free
+    /// evidence space.
+    Absent,
+    /// HEAD carries a manifest-shaped regular-file entry: superseded
+    /// shim evidence the write supersedes and the sweep drops.
+    Debris,
+    /// HEAD carries any other entry: repository content the shim
+    /// never rewrites and the sweep never strips.
+    Content,
+}
+
+/// Classify the slot from the HEAD tree as it stands now. Called
+/// before the runtime runs; under a local launch a tracked slot is
+/// always content, because a local launch commits no manifest.
+fn slot_custody_at_head(workspace: &Path) -> SlotCustody {
+    if !artifact_json_at_head(workspace) {
+        SlotCustody::Absent
+    } else if tracked_manifest_debris(workspace) {
+        SlotCustody::Debris
+    } else {
+        SlotCustody::Content
+    }
 }
 
 /// Whether the committed `artifact.json` is superseded shim evidence
@@ -2321,20 +2439,37 @@ fn run_verification(
         .iter()
         .take(request.budget.max_verification_commands as usize)
     {
-        if argv.is_empty() || runtime_over_budget {
+        if runtime_over_budget {
             continue;
         }
-        checks.push(run_one_check(argv, workspace, &env, request_deadline));
+        // #854: the typed exit-contract marker is stripped before the
+        // spawn — the executable never sees the reserved element,
+        // while the declared argv (marker included) stays verbatim in
+        // the claim. A slot whose only element is the marker has no
+        // command to run — the same empty-slot shape — and records no
+        // claim; the authoritative runner refuses it on the endpoint
+        // (`verify_task.invalid`) and records `Inconclusive` locally.
+        let (contract, exec_argv) = verification_outcome_contract(argv);
+        if exec_argv.is_empty() {
+            continue;
+        }
+        if let Some(check) =
+            run_one_check(argv, exec_argv, contract, workspace, &env, request_deadline)
+        {
+            checks.push(check);
+        }
     }
     checks
 }
 
 fn run_one_check(
     argv: &[String],
+    exec_argv: &[String],
+    contract: VerificationExitContract,
     workspace: &Path,
     env: &[(String, String)],
     request_deadline: Option<Instant>,
-) -> Value {
+) -> Option<Value> {
     let fail = |note: &str| {
         json!({
             "argv": argv,
@@ -2343,8 +2478,16 @@ fn run_one_check(
             "status": "failed",
         })
     };
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
+    // #854: under the typed contract a spawn failure or timeout is the
+    // `Inconclusive` non-verdict the authoritative runners record —
+    // the closed claimed-check vocabulary (`passed`/`failed`) cannot
+    // express it honestly, so no claim is recorded (same rule as
+    // typed exit 2/3 and out-of-contract exits). Legacy argv keeps
+    // the shim's pre-#854 convention: a check that could not run is a
+    // failed claim.
+    let no_claim = contract == VerificationExitContract::TypedV1;
+    let mut cmd = Command::new(&exec_argv[0]);
+    cmd.args(&exec_argv[1..])
         .current_dir(workspace)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -2358,7 +2501,12 @@ fn run_one_check(
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return fail(&format!("spawn failed: {e}")),
+        Err(e) => {
+            if no_claim {
+                return None;
+            }
+            return Some(fail(&format!("spawn failed: {e}")));
+        }
     };
     #[cfg(unix)]
     let pgid = child.id() as i32;
@@ -2432,13 +2580,34 @@ fn run_one_check(
     }
     let status = child.wait();
     match status {
-        Ok(s) if !timed_out => json!({
-            "argv": argv,
-            "exit_code": s.code().unwrap_or(-1),
-            "output_digest": sha256_hex("worker-claimed-check-output-v1", &captured),
-            "status": if s.success() { "passed" } else { "failed" },
-        }),
-        _ => fail("check timed out"),
+        Ok(s) if !timed_out => {
+            if contract == VerificationExitContract::TypedV1
+                && !matches!(s.code(), Some(0) | Some(1))
+            {
+                // #854: typed exits 2/3 are non-verdicts and
+                // any other exit is outside the contract — the closed
+                // claimed-check vocabulary (`passed`/`failed`) has no
+                // honest spelling for them, so no claim is recorded;
+                // the authoritative `VerificationResult` row carries
+                // the honest class. A signal kill (no exit code) is
+                // the same inconclusive shape. Legacy argv keeps the
+                // pre-#854 mapping below byte-for-byte.
+                return None;
+            }
+            Some(json!({
+                "argv": argv,
+                "exit_code": s.code().unwrap_or(-1),
+                "output_digest": sha256_hex("worker-claimed-check-output-v1", &captured),
+                "status": if s.success() { "passed" } else { "failed" },
+            }))
+        }
+        _ => {
+            if no_claim {
+                None
+            } else {
+                Some(fail("check timed out"))
+            }
+        }
     }
 }
 
@@ -2548,5 +2717,164 @@ mod tests {
         assert!(!has_non_empty_line("\u{00a0}\n\u{3000}\n".as_bytes()));
         assert!(!has_non_empty_line("\u{00a0}\nclaude 3.1".as_bytes()));
         assert!(has_non_empty_line("\u{00a0}\nclaude 3.1\n".as_bytes()));
+    }
+
+    /// #810: every reference-shim runtime probe refusal path carries
+    /// the probe_timeout / declaration_failed class token, including the
+    /// timeout path (exercised with a short test deadline) and spawn,
+    /// non-zero exit, and empty-output failures.
+    #[test]
+    fn issue_810_reference_shim_probe_failure_carries_class_token() {
+        let cfg = |runtime_argv: Vec<String>| Config {
+            adapter: AdapterKind::Claude,
+            runtime_argv,
+            runtime_auth: PathBuf::from("/nonexistent-runtime-auth"),
+            provider_config: PathBuf::from("/nonexistent-provider-config"),
+        };
+        let missing = cfg(vec!["/no/such/taisan-runtime-xyz".into()]);
+        let adapter = missing.adapter.instance();
+        let err = probe_runtime_version(&missing, &*adapter)
+            .expect_err("a missing runtime has no version");
+        assert!(err.starts_with("declaration_failed:"), "{err}");
+        assert!(err.contains("spawn:"), "{err}");
+
+        let nonzero = cfg(vec!["/bin/sh".into(), "-c".into(), "exit 3".into()]);
+        let adapter = nonzero.adapter.instance();
+        let err = probe_runtime_version(&nonzero, &*adapter)
+            .expect_err("a non-zero version probe has no version");
+        assert!(err.starts_with("declaration_failed:"), "{err}");
+        assert!(err.contains("--version exited"), "{err}");
+
+        let empty = cfg(vec!["/bin/sh".into(), "-c".into(), "printf ''".into()]);
+        let adapter = empty.adapter.instance();
+        let err = probe_runtime_version(&empty, &*adapter)
+            .expect_err("an empty version output has no version");
+        assert!(err.starts_with("declaration_failed:"), "{err}");
+        assert!(err.contains("empty --version output"), "{err}");
+
+        let slow = cfg(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]);
+        let adapter = slow.adapter.instance();
+        let err = probe_runtime_version_within(
+            &slow,
+            &*adapter,
+            Instant::now() + Duration::from_millis(150),
+        )
+        .expect_err("a timed-out version probe has no version");
+        assert!(err.starts_with("probe_timeout:"), "{err}");
+        assert!(err.contains("version probe timed out"), "{err}");
+    }
+
+    /// #854: the claimed-check runner strips the typed exit-contract
+    /// marker before the spawn — the wrapped command actually runs —
+    /// and the closed claimed-check vocabulary never claims a
+    /// pass/fail for the typed non-verdict exits. Legacy argv keeps
+    /// the pre-#854 mapping byte-for-byte.
+    #[test]
+    fn claimed_checks_strip_the_typed_exit_contract_marker_and_keep_legacy_argv_verbatim() {
+        let dir = std::env::temp_dir().join(format!(
+            "taisan-worker-claude-claimed-check-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        )];
+        let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+
+        // Typed argv: the marker is stripped, the wrapped command
+        // runs, and its real exit code is recorded — never a spawn
+        // failure.
+        let declared = argv(&["taisan-verify-exit-contract=v1", "sh", "-c", "exit 0"]);
+        let (contract, exec) = verification_outcome_contract(&declared);
+        assert_eq!(contract, VerificationExitContract::TypedV1);
+        assert_eq!(exec, &declared[1..]);
+        let check = run_one_check(&declared, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(
+            check["argv"],
+            json!(declared),
+            "the claim keeps the declared argv verbatim, marker included"
+        );
+        assert_eq!(check["exit_code"], json!(0));
+        assert_eq!(check["status"], json!("passed"));
+
+        // Typed exit 1 is the one failure claim the vocabulary carries.
+        let declared = argv(&["taisan-verify-exit-contract=v1", "sh", "-c", "exit 1"]);
+        let (contract, exec) = verification_outcome_contract(&declared);
+        let check = run_one_check(&declared, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(check["exit_code"], json!(1));
+        assert_eq!(check["status"], json!("failed"));
+
+        // Typed exits 2/3 are non-verdicts and any other
+        // nonzero exit is out of contract — no claimed-check entry.
+        for code in [2, 3, 4, 255] {
+            let declared = argv(&[
+                "taisan-verify-exit-contract=v1",
+                "sh",
+                "-c",
+                &format!("exit {code}"),
+            ]);
+            let (contract, exec) = verification_outcome_contract(&declared);
+            assert!(
+                run_one_check(&declared, exec, contract, &dir, &env, None).is_none(),
+                "typed exit {code} records no pass/fail claim"
+            );
+        }
+
+        // A marker-only slot has no executable to run.
+        let marker_only = argv(&["taisan-verify-exit-contract=v1"]);
+        let (contract, exec) = verification_outcome_contract(&marker_only);
+        assert_eq!(contract, VerificationExitContract::TypedV1);
+        assert!(exec.is_empty());
+
+        // Typed spawn failure and timeout are the `Inconclusive`
+        // non-verdict the authoritative runners record — no claim.
+        let missing = argv(&[
+            "taisan-verify-exit-contract=v1",
+            "taisan-no-such-binary-xyz",
+        ]);
+        let (contract, exec) = verification_outcome_contract(&missing);
+        assert!(
+            run_one_check(&missing, exec, contract, &dir, &env, None).is_none(),
+            "typed spawn failure records no claim"
+        );
+        let slow = argv(&["taisan-verify-exit-contract=v1", "sh", "-c", "sleep 5"]);
+        let (contract, exec) = verification_outcome_contract(&slow);
+        assert!(
+            run_one_check(&slow, exec, contract, &dir, &env, Some(Instant::now())).is_none(),
+            "typed timeout records no claim"
+        );
+
+        // Legacy argv keeps today's mapping: any nonzero exit (2
+        // included) is a failed claim, and the argv runs verbatim.
+        let legacy = argv(&["sh", "-c", "exit 2"]);
+        let (contract, exec) = verification_outcome_contract(&legacy);
+        assert_eq!(contract, VerificationExitContract::Legacy);
+        let check = run_one_check(&legacy, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(check["argv"], json!(legacy));
+        assert_eq!(check["exit_code"], json!(2));
+        assert_eq!(check["status"], json!("failed"));
+        // Legacy machinery failure stays a failed claim.
+        let legacy_missing = argv(&["taisan-no-such-binary-xyz"]);
+        let (contract, exec) = verification_outcome_contract(&legacy_missing);
+        let check = run_one_check(&legacy_missing, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(check["exit_code"], json!(-1));
+        assert_eq!(check["status"], json!("failed"));
+        let legacy_slow = argv(&["sh", "-c", "sleep 5"]);
+        let (contract, exec) = verification_outcome_contract(&legacy_slow);
+        let check = run_one_check(
+            &legacy_slow,
+            exec,
+            contract,
+            &dir,
+            &env,
+            Some(Instant::now()),
+        )
+        .unwrap();
+        assert_eq!(check["exit_code"], json!(-1));
+        assert_eq!(check["status"], json!("failed"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,6 +1,6 @@
--- workloop v41 store: current-state tables enforcing structural
+-- workloop v47 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 41` marks the format; a stamped older file with
+-- `PRAGMA user_version = 47` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -83,7 +83,30 @@
 -- (#334, docs/review-signals.md); v41 adds
 -- work_usage.change_poll_services and work_usage.poll_enqueues, the
 -- bounded per-pair change-poll service cursor and never-serviced
--- arrival positions (#852).
+-- arrival positions (#852); v42 adds
+-- work_usage.human_wait_open_since_unix_seconds, the open anchor of
+-- the execution-less wait a Work holds once its last nonterminal
+-- Execution settled with no open arm able to mint a successor, and
+-- work_usage.human_wait_seconds_at_first_dispatch, the recorded
+-- human-wait baseline at the first-dispatch anchor (#831); v43 adds
+-- executions.paused_waiting_reason, the Waiting lane reason a
+-- source-gate repair pause interrupted so requeue admission restores
+-- the pending verification/publication lane instead of minting a
+-- default Coding Invocation (#892); v44 adds the review_publications
+-- summary-body metadata columns (verdict_sha256, snapshot_id,
+-- snapshot_sha256, category_counts, reconciled_counts) so the hermes
+-- shadow-review summary body is derived from durable obligation fields
+-- (#900); v45 adds work_usage.advisory_transport_retries_used, the
+-- separate cumulative account for definite no-effect failures of
+-- advisory/review-delivery host effects so they can never exhaust the
+-- publication-gating transport retry bound (#911); v46 adds
+-- works.terminal_intent, the durable Work-level operator terminal
+-- intent so cancellation cannot be inferred away by a later-created
+-- Execution, and works.terminal_intent_seq, the committed Command
+-- sequence that recorded that intent — the durable `work_terminal`
+-- Attention boundary (#910); v47 adds review_publications.inline_comments,
+-- the JSON-rendered inline PR review comments for anchored verdict
+-- findings (#904).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -122,7 +145,14 @@ CREATE TABLE IF NOT EXISTS works (
     created_seq INTEGER NOT NULL,
     -- The immutable adoption record (#382): JSON ChangeBinding set only
     -- by `adopt`, null on every submitted Work and on pre-v23 rows.
-    change_binding TEXT
+    change_binding TEXT,
+    -- Durable Work-level terminal intent (`cancelled`); null until an
+    -- operator cancel or a migrated cancelled Work. A later Execution
+    -- row can never clear it (#910).
+    terminal_intent TEXT,
+    -- The committed Command sequence that recorded `terminal_intent`
+    -- (the Work's `work_terminal` Attention boundary, #910).
+    terminal_intent_seq INTEGER
 );
 
 -- Immutable spec snapshots; existing rows are never mutated.
@@ -156,6 +186,7 @@ CREATE TABLE IF NOT EXISTS work_usage (
     work_id TEXT PRIMARY KEY REFERENCES works(id),
     fix_invocations_used INTEGER NOT NULL DEFAULT 0,
     transport_retries_used INTEGER NOT NULL DEFAULT 0,
+    advisory_transport_retries_used INTEGER NOT NULL DEFAULT 0,
     equivalent_failure_streak INTEGER NOT NULL DEFAULT 0,
     equivalent_signature TEXT,
     -- Retired slot (#817): consumed automatic seconds are derived at
@@ -172,6 +203,18 @@ CREATE TABLE IF NOT EXISTS work_usage (
     last_dispatch_unix_seconds INTEGER,
     last_progress_unix_seconds INTEGER,
     human_wait_seconds_total INTEGER NOT NULL DEFAULT 0,
+    -- The open execution-less wait's anchor (#831): set while the Work
+    -- holds no nonterminal Execution and no open arm could mint one —
+    -- the span is human-decision waiting the automatic-time derivation
+    -- charges, folded into human_wait_seconds_total at the next mint.
+    -- Null on rows written before the column existed.
+    human_wait_open_since_unix_seconds INTEGER,
+    -- human_wait_seconds_total at the first-dispatch anchor (#831):
+    -- the automatic window starts at dispatch, so waiting recorded
+    -- before it is never subtracted from it. Null on rows written
+    -- before the column existed — the baseline then reads 0 and the
+    -- pre-#831 derivation is preserved (no retroactive correction).
+    human_wait_seconds_at_first_dispatch INTEGER,
     last_progress_basis TEXT,
     merge_check_services TEXT,
     -- Bounded per-source "last serviced" records ordering the
@@ -221,6 +264,10 @@ CREATE TABLE IF NOT EXISTS executions (
     -- Execution (#704), consumed one-shot by the next Coding/Fix
     -- request mint; null on rows written before the field existed.
     resume_note TEXT,
+    -- The Waiting lane reason a source-gate repair pause interrupted
+    -- (#892), restored on requeue instead of minting a default Coding
+    -- Invocation; null outside that continuation.
+    paused_waiting_reason TEXT,
     UNIQUE (work_id, ordinal)
 );
 
@@ -340,10 +387,12 @@ CREATE INDEX IF NOT EXISTS observations_fact_kind
 -- change_request) in whichever slot the fact carries it — `$.change`
 -- (change_head, check, merge_check, change_merged, change_closed),
 -- `$.subject.change` (a host_read of a pr/check/review subject), or
--- `$.target.change` (mergeability, review, assessment). The host half
--- stays out of the key: rows written before host-instance unification
--- carry raw endpoint spellings only the canonicalized Rust comparison
--- can match (#733).
+-- `$.target.change` (mergeability, review, assessment). An applied
+-- host_action_result carries it inside `$.effects[].change` instead
+-- and is matched through observations_fact_kind (json_each cannot be
+-- an expression-index key). The host half stays out of the key: rows
+-- written before host-instance unification carry raw endpoint
+-- spellings only the canonicalized Rust comparison can match (#733).
 CREATE INDEX IF NOT EXISTS observations_change
     ON observations (
         COALESCE(
@@ -1051,7 +1100,19 @@ CREATE TABLE IF NOT EXISTS review_publications (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_failure TEXT,
     recorded_seq INTEGER NOT NULL,
-    delivered_seq INTEGER
+    delivered_seq INTEGER,
+    -- Hermes shadow-review summary-body metadata (#900): the verdict
+    -- content digest, reviewed snapshot identity/digest, rendered
+    -- category buckets (JSON), and reconciliation recap counts (JSON).
+    verdict_sha256 TEXT NOT NULL DEFAULT '',
+    snapshot_id TEXT NOT NULL DEFAULT '',
+    snapshot_sha256 TEXT NOT NULL DEFAULT '',
+    category_counts TEXT NOT NULL DEFAULT '[]',
+    reconciled_counts TEXT NOT NULL DEFAULT '{}',
+    -- Anchored finding inline review comments (JSON) posted with the
+    -- review vehicle (#904); the summary body carries only unanchored
+    -- findings.
+    inline_comments TEXT NOT NULL DEFAULT '[]'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_publication_per_verdict
     ON review_publications (repository, change_request, head, verdict, findings_count);

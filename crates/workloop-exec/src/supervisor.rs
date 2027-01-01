@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
 use workloop_core::identity::{ActorRole, HostCapability, RoleBinding};
+use workloop_core::lifecycle_evidence::{
+    ArtifactCustodyState, CollectionEvidence, ExitStatusEvidence, InterruptionEvidence,
+    InvocationLifecycle, LifecycleMilestoneKind, LifecycleObserver, LifecyclePhase,
+    LifecycleProcess, OutputEvidence, TerminationEvidence, TimeoutStatusEvidence,
+};
 use workloop_core::observation::{
     ArtifactFact, DeliveryId, DeliveryScope, Observation, ObservationFact, ProcessStateFact,
 };
@@ -82,12 +87,38 @@ enum Clearance {
 /// signal so a reused pid is never signaled.
 pub struct PosixProcessControl;
 
+/// Bounded retries for a transient `ps` failure. A process-table read
+/// that fails to spawn or exits nonzero can be a passing resource or
+/// scheduling gap under load — it proves neither liveness nor absence,
+/// so one retry burst resolves it before the observation degrades to
+/// `Unknown`/uncertain. Exhaustion still surfaces the honest error;
+/// absence (an empty `-p` lookup) is never retried here.
+const PS_RETRIES: usize = 3;
+const PS_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+fn retry_transient<T>(mut call: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut remaining = PS_RETRIES;
+    loop {
+        match call() {
+            Err(_) if remaining > 0 => {
+                remaining -= 1;
+                std::thread::sleep(PS_RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn ps_output_once(args: &[&str]) -> std::io::Result<String> {
+    let out = Command::new("ps").args(args).env("LC_ALL", "C").output()?;
+    checked_ps_output(out, args.contains(&"-p"))
+}
+
 pub(crate) fn ps_output(args: &[&str]) -> std::io::Result<String> {
     // The row/lstart parsers below are written for the C locale's ctime
     // format; a localized `ps` renders different field text (e.g. a CJK
     // weekday), which must not read back as an incomplete table row.
-    let out = Command::new("ps").args(args).env("LC_ALL", "C").output()?;
-    checked_ps_output(out, args.contains(&"-p"))
+    retry_transient(|| ps_output_once(args))
 }
 
 fn checked_ps_output(out: Output, allows_absence: bool) -> std::io::Result<String> {
@@ -181,6 +212,132 @@ fn parse_table_row<const N: usize>(line: &str) -> Result<Option<([i32; N], Strin
             .map_err(|_| format!("invalid process-table row: {line}"))?;
     }
     Ok(Some((fields, normalize_lstart(&lstart))))
+}
+
+fn group_members_from_table(pgid: i32, table: &str) -> std::io::Result<Vec<ProcessIdentity>> {
+    let mut out = Vec::new();
+    for line in table.lines() {
+        // Same variable-width lstart handling as
+        // `snapshot_descendants`: pid/pgid are numeric prefixes,
+        // everything after is the start time.
+        let Some(([pid, g], lstart)) = parse_table_row::<2>(line).map_err(std::io::Error::other)?
+        else {
+            continue;
+        };
+        if g == pgid {
+            out.push(ProcessIdentity {
+                pid,
+                started_at: lstart,
+                pgid: Some(g),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// One bounded retry layer covers both a failed `ps` read and a
+/// malformed table row: the read and its parse run inside the single
+/// retried closure, so a persistent failure stays at `PS_RETRIES + 1`
+/// attempts rather than multiplying an outer retry over an inner one.
+/// Callers pass a one-shot reader (`ps_output_once`), never the
+/// retrying `ps_output`, so the two layers cannot nest.
+fn reading_table<T>(
+    mut read_table: impl FnMut() -> std::io::Result<String>,
+    mut parse: impl FnMut(&str) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    retry_transient(|| {
+        let table = read_table()?;
+        parse(&table)
+    })
+}
+
+fn group_members_reading(
+    pgid: i32,
+    read_table: impl FnMut() -> std::io::Result<String>,
+) -> std::io::Result<Vec<ProcessIdentity>> {
+    reading_table(read_table, |table| group_members_from_table(pgid, table))
+}
+
+fn descendants_from_table(leader_pid: i32, table: &str) -> std::io::Result<Vec<ProcessIdentity>> {
+    // pid, ppid, pgid, lstart(5 fields). Collected while the leader is
+    // still alive — after it exits, orphans reparent and leave the tree.
+    let mut by_ppid: HashMap<i32, Vec<(i32, i32, String)>> = HashMap::new();
+    let mut all = HashMap::new();
+    for line in table.lines() {
+        // Numeric prefix fields, then the locale-dependent lstart
+        // string — its token count varies (e.g. ja_JP pads days
+        // <10 with a space), so it is never field-counted.
+        let Some(([pid, ppid, pgid], lstart)) =
+            parse_table_row::<3>(line).map_err(std::io::Error::other)?
+        else {
+            continue;
+        };
+        by_ppid
+            .entry(ppid)
+            .or_default()
+            .push((pid, pgid, lstart.clone()));
+        all.insert(pid, (pgid, lstart));
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![leader_pid];
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some((pgid, lstart)) = all.get(&pid) {
+            out.push(ProcessIdentity {
+                pid,
+                started_at: lstart.clone(),
+                pgid: Some(*pgid).filter(|g| *g != 0),
+            });
+        }
+        if let Some(children) = by_ppid.get(&pid) {
+            stack.extend(children.iter().map(|(c, _, _)| *c));
+        }
+    }
+    Ok(out)
+}
+
+fn command_table_rows(table: &str) -> std::io::Result<Vec<(i32, String)>> {
+    let mut rows = Vec::new();
+    for line in table.lines() {
+        let Some(([pid], actual)) = parse_table_row::<1>(line).map_err(std::io::Error::other)?
+        else {
+            continue;
+        };
+        rows.push((pid, actual));
+    }
+    Ok(rows)
+}
+
+fn same_user_pids_from_table(euid: u32, table: &str) -> std::io::Result<Vec<i32>> {
+    let mut pids = Vec::new();
+    for line in table.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(pid), Some(uid)) = (it.next(), it.next()) else {
+            return Err(std::io::Error::other(format!(
+                "incomplete process-table row: {line}"
+            )));
+        };
+        let pid: i32 = pid
+            .parse()
+            .map_err(|_| std::io::Error::other(format!("invalid process-table row: {line}")))?;
+        // `ps` prints some kernel/nobody uids as negatives on macOS
+        // (nobody is -2); a signed parse keeps those legitimate
+        // rows and they can never equal the non-negative euid, so
+        // the comparison stays fail-closed.
+        let uid: i64 = uid
+            .parse()
+            .map_err(|_| std::io::Error::other(format!("invalid process-table row: {line}")))?;
+        if uid == euid as i64 {
+            pids.push(pid);
+        }
+    }
+    Ok(pids)
 }
 
 /// One `ps`-based lstart lookup, keeping "the process is gone" separate
@@ -784,31 +941,11 @@ fn directory_occupants(
     // cannot be this supervisor's spawn and stays the documented
     // residual.
     let euid = unsafe { libc::geteuid() };
-    let table =
-        ps_output(&["-ewwo", "pid=,uid="]).map_err(|e| format!("process scan failed: {e}"))?;
-    let mut same_user_pids = Vec::new();
-    for line in table.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut it = line.split_whitespace();
-        let (Some(pid), Some(uid)) = (it.next(), it.next()) else {
-            return Err(format!("incomplete process-table row: {line}"));
-        };
-        let pid: i32 = pid
-            .parse()
-            .map_err(|_| format!("invalid process-table row: {line}"))?;
-        // `ps` prints some kernel/nobody uids as negatives on macOS
-        // (nobody is -2); a signed parse keeps those legitimate
-        // rows and they can never equal the non-negative euid, so
-        // the comparison stays fail-closed.
-        let uid: i64 = uid
-            .parse()
-            .map_err(|_| format!("invalid process-table row: {line}"))?;
-        if uid == euid as i64 {
-            same_user_pids.push(pid);
-        }
-    }
+    let same_user_pids = reading_table(
+        || ps_output_once(&["-ewwo", "pid=,uid="]),
+        |table| same_user_pids_from_table(euid, table),
+    )
+    .map_err(|e| format!("process scan failed: {e}"))?;
     // One pass maps every inspectable pid to its working directory
     // — per-pid lookups would not scale to a system-wide absence
     // proof. `lsof` is the primary mechanism and `/proc` the Linux
@@ -973,67 +1110,26 @@ impl ProcessControlPort for PosixProcessControl {
     fn snapshot_descendants(&self, leader_pid: i32) -> Result<Vec<ProcessIdentity>, String> {
         // pid, ppid, pgid, lstart(5 fields). Collected while the leader is
         // still alive — after it exits, orphans reparent and leave the tree.
-        let table = ps_output(&["-Ao", "pid=,ppid=,pgid=,lstart="])
-            .map_err(|e| format!("descendant snapshot failed: {e}"))?;
-        let mut by_ppid: HashMap<i32, Vec<(i32, i32, String)>> = HashMap::new();
-        let mut all = HashMap::new();
-        for line in table.lines() {
-            // Numeric prefix fields, then the locale-dependent lstart
-            // string — its token count varies (e.g. ja_JP pads days
-            // <10 with a space), so it is never field-counted.
-            let Some(([pid, ppid, pgid], lstart)) = parse_table_row::<3>(line)? else {
-                continue;
-            };
-            by_ppid
-                .entry(ppid)
-                .or_default()
-                .push((pid, pgid, lstart.clone()));
-            all.insert(pid, (pgid, lstart));
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut stack = vec![leader_pid];
-        while let Some(pid) = stack.pop() {
-            if !seen.insert(pid) {
-                continue;
-            }
-            if let Some((pgid, lstart)) = all.get(&pid) {
-                out.push(ProcessIdentity {
-                    pid,
-                    started_at: lstart.clone(),
-                    pgid: Some(*pgid).filter(|g| *g != 0),
-                });
-            }
-            if let Some(children) = by_ppid.get(&pid) {
-                stack.extend(children.iter().map(|(c, _, _)| *c));
-            }
-        }
-        Ok(out)
+        // A malformed row from a vanished process rides the same single
+        // bounded retry layer as `group_members`.
+        reading_table(
+            || ps_output_once(&["-Ao", "pid=,ppid=,pgid=,lstart="]),
+            |table| descendants_from_table(leader_pid, table),
+        )
+        .map_err(|e| format!("descendant snapshot failed: {e}"))
     }
 
     fn group_members(&self, pgid: i32) -> Result<Vec<ProcessIdentity>, String> {
         // pid, pgid, lstart(5 fields). Orphans keep the leader's group
         // after reparenting, which is exactly the coverage the ppid-tree
-        // snapshot cannot give once the leader is gone.
-        let table = ps_output(&["-Ao", "pid=,pgid=,lstart="])
-            .map_err(|e| format!("group enumeration failed: {e}"))?;
-        let mut out = Vec::new();
-        for line in table.lines() {
-            // Same variable-width lstart handling as
-            // `snapshot_descendants`: pid/pgid are numeric prefixes,
-            // everything after is the start time.
-            let Some(([pid, g], lstart)) = parse_table_row::<2>(line)? else {
-                continue;
-            };
-            if g == pgid {
-                out.push(ProcessIdentity {
-                    pid,
-                    started_at: lstart,
-                    pgid: Some(g),
-                });
-            }
-        }
-        Ok(out)
+        // snapshot cannot give once the leader is gone. A malformed
+        // table row from a vanished process also rides the bounded
+        // transient retry: an incomplete table is never proof, but one
+        // transient read gap must not poison a healthy stop proof. The
+        // one-shot read keeps the whole path to PS_RETRIES + 1 attempts
+        // rather than multiplying an outer retry over ps_output's own.
+        group_members_reading(pgid, || ps_output_once(&["-Ao", "pid=,pgid=,lstart="]))
+            .map_err(|e| format!("group enumeration failed: {e}"))
     }
 
     fn matching_processes(&self, command: &str) -> Result<Vec<ProcessMatch>, String> {
@@ -1043,13 +1139,15 @@ impl ProcessControlPort for PosixProcessControl {
         // to this process's children: a supervisor restart reparents an
         // orphaned writer, and only the launch signature still finds it.
         let expected = normalize_signature(command);
-        let table = ps_output(&["-ewwo", "pid=,command="])
-            .map_err(|e| format!("process scan failed: {e}"))?;
+        // Parse inside the retry layer too: one truncated row from a
+        // vanished process must be re-read, not abort the scan.
+        let rows = reading_table(
+            || ps_output_once(&["-ewwo", "pid=,command="]),
+            command_table_rows,
+        )
+        .map_err(|e| format!("process scan failed: {e}"))?;
         let mut out = Vec::new();
-        for line in table.lines() {
-            let Some(([pid], actual)) = parse_table_row::<1>(line)? else {
-                continue;
-            };
+        for (pid, actual) in rows {
             if normalize_signature(&actual) != expected {
                 continue;
             }
@@ -1570,12 +1668,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// profile. Requests already consumed under v1 keep replaying
     /// their recorded Invocation — the format is fixed at consumption,
     /// never upgraded in place.
-    pub fn with_v2_dispatch(mut self, dispatch: V2Dispatch) -> Self {
+    pub fn with_v2_dispatch(mut self, mut dispatch: V2Dispatch) -> Self {
         // Report collection retains into the same CAS root the
         // dispatch profile writes request bodies to, unless the
         // composition root installed a body store explicitly.
         if self.body_store.is_none() {
             self.body_store = Some(dispatch.bodies.clone());
+        }
+        if dispatch.workspace_root.is_none() {
+            dispatch.workspace_root = Some(self.workspace_root.clone());
         }
         self.v2 = Some(dispatch);
         self
@@ -2156,38 +2257,55 @@ impl<P: ProcessControlPort> Supervisor<P> {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
     ) -> Result<bool, ExecError> {
-        self.consume_requests_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.poll_invocations_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.collect_deferred_reports_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.drive_stops_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.drive_remote_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.drive_handoffs_scoped(store, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.bind_v2_assessments_scoped(store, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.run_recovery_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        self.sweep_isolation_scratch(store)?;
-        self.sweep_invocation_io(store)?;
-        Ok(deadline_reached(clock, deadline))
+        // Bind assessment evidence collected by an earlier pass before
+        // any deadline-gated loop runs: the pass that collected a review
+        // report can be cut before its end-of-pass bind, and once the
+        // Execution settles the evidence would otherwise never seal its
+        // round (#872). Binding is bounded by the nonterminal
+        // Executions' done assessment Invocations and is not deferrable
+        // by this pass's deadline. Capture the outcome instead of
+        // propagating it here: a corrupt or unreadable assessment report
+        // must never abort the pass before the protective supervision
+        // loops below run; the error is returned after the pass.
+        let early_bind = self.bind_v2_assessments_scoped(store, scope, clock, None);
+        let pass = (|| -> Result<(bool, Result<(), ExecError>), ExecError> {
+            self.consume_requests_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.poll_invocations_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.collect_deferred_reports_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.drive_stops_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.drive_remote_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.drive_handoffs_scoped(store, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            let late_bind = self.bind_v2_assessments_scoped(store, scope, clock, deadline);
+            if deadline_reached(clock, deadline) {
+                return Ok((true, late_bind));
+            }
+            self.run_recovery_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            self.sweep_isolation_scratch(store)?;
+            self.sweep_invocation_io(store)?;
+            Ok((deadline_reached(clock, deadline), late_bind))
+        })();
+        let (cut, late_bind) = pass?;
+        early_bind?;
+        late_bind?;
+        Ok(cut)
     }
 
     /// Bound `.isolation`: scratch trees are released with their
@@ -2346,15 +2464,23 @@ impl<P: ProcessControlPort> Supervisor<P> {
             if seeds.iter().any(|(id, ..)| id == &run.artifact_id) {
                 continue;
             }
-            let Some(row) = store.transact(|tx| tx.artifact_handoff(&run.artifact_id))? else {
+            // A live verification run outlives its producing subject:
+            // the request must never hold the endpoint slot as an
+            // undriven queue head (#891). Adopted-head runs are driven
+            // by `drive_adopted_verifications`, never recovered through
+            // the handoff orphan path — skip them here.
+            if run.artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX) {
                 continue;
-            };
-            let Some(invocation) =
-                store.transact(|tx| tx.invocation_for_request(&row.request_id))?
-            else {
-                continue;
+            }
+            let handoff_row = store.transact(|tx| tx.artifact_handoff(&run.artifact_id))?;
+            let invocation = match &handoff_row {
+                Some(row) => store.transact(|tx| tx.invocation_for_request(&row.request_id))?,
+                None => None,
             };
             if let Some(work_id) = scope {
+                let Some(invocation) = &invocation else {
+                    continue;
+                };
                 let in_scope = store
                     .transact(|tx| tx.execution(&invocation.execution_id))?
                     .is_some_and(|e| e.work_id == *work_id);
@@ -2362,8 +2488,26 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     continue;
                 }
             }
-            if let Some((seed, bound)) = self.handoff_seed(store, &invocation)? {
+            let seed = match &invocation {
+                Some(invocation) => self.handoff_seed(store, invocation)?,
+                None => None,
+            };
+            if let Some((seed, bound)) = seed {
                 seeds.push((run.artifact_id.clone(), seed, bound));
+                continue;
+            }
+            if scope.is_some() {
+                continue;
+            }
+            let Some(remote) = &layout.remote_verify else {
+                continue;
+            };
+            match crate::remote_verify::recover_orphan_run(store, remote, run, clock()) {
+                Ok(()) => {}
+                Err(crate::handoff::HandoffError::Transport(_)) => {}
+                Err(crate::handoff::HandoffError::PlacementConflict(_)) => {}
+                Err(crate::handoff::HandoffError::Store(e)) => return Err(ExecError::Store(e)),
+                Err(crate::handoff::HandoffError::Io(e)) => return Err(ExecError::Io(e)),
             }
         }
         // The contained-verification credential mask: a `file:`
@@ -2681,7 +2825,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
             recorded_seq: 0,
         };
         store.transact(|tx| {
-            artifact.recorded_seq = tx.next_counter("adopted_artifact")?;
+            // The adopted row's sequence lives in the same durable event
+            // sequence domain as handoff `recorded_seq`: the verification
+            // FIFO queue keys waiters across both subject kinds by it (#891).
+            artifact.recorded_seq = tx.alloc_seq()?;
             tx.apply(&Effect::InsertAdoptedArtifact {
                 artifact: artifact.clone(),
             })
@@ -2714,10 +2861,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
             if recorded.get(&requirement).is_some_and(|r| {
                 r.argv == *argv
                     && r.produced == produced
-                    && (matches!(
-                        r.result,
-                        VerificationOutcome::Pass | VerificationOutcome::Fail
-                    ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+                    && (r.result.is_terminal()
+                        || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
             }) {
                 continue;
             }
@@ -2768,6 +2913,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
     ) -> Result<(), ExecError> {
+        self.record_managed_body_root(store)?;
         let bodies = self
             .body_store
             .as_ref()
@@ -3572,6 +3718,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             })?;
             Ok(())
         })?;
+        self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |_, _| {});
 
         if let Some(reason) = repair_reason {
             // A declaration mismatch or an unanswered `describe` is a
@@ -3596,6 +3743,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 },
                 now_unix_seconds,
             )?;
+            self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                lc.set_phase(LifecyclePhase::Refused);
+                lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                    reason: "launch refused before process creation".into(),
+                };
+                lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+                lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+            });
             return Ok(());
         }
 
@@ -3622,6 +3777,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 })?;
                 Ok(())
             })?;
+            self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                lc.set_phase(LifecyclePhase::Refused);
+                lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                    reason: "execution left Ready before launch".into(),
+                };
+                lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+                lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+            });
             return Ok(());
         }
 
@@ -3771,13 +3934,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 // recorded identity the exit proof must account for. A
                 // failed table read is not a launch failure — the
                 // intent-time snapshot re-covers on the stop path.
-                let descendants = self
+                let descendants: Vec<ProcessIdentity> = self
                     .port
                     .snapshot_descendants(identity.pid)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|d| d.pid != identity.pid)
                     .collect();
+                let descendant_count = descendants.len();
                 store.transact(|tx| {
                     let mut next = invocation.clone();
                     next.state = InvocationState::Running;
@@ -3808,6 +3972,18 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     },
                     now_unix_seconds,
                 )?;
+                let out_dir = self.out_dir_for(&invocation.id.0);
+                let process_identity = local_process_identity(&identity, descendant_count);
+                self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                    lc.process = Some(process_identity);
+                    lc.started_at_unix_seconds = Some(at);
+                    lc.set_phase(LifecyclePhase::Running);
+                    lc.termination.exit_status = ExitStatusEvidence::NotObserved;
+                    lc.termination.timeout = TimeoutStatusEvidence::NotObserved;
+                    lc.termination.observed_at_unix_seconds = None;
+                    local_observe_out(lc, &out_dir, at, false);
+                    lc.record_milestone(LifecycleMilestoneKind::ProcessSpawned, at, None);
+                });
             }
             Err(SpawnError::Refused { reason }) => {
                 self.refuse_launch(store, request, &invocation, reason, now_unix_seconds)?;
@@ -3844,6 +4020,17 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     },
                     now_unix_seconds,
                 )?;
+                self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                    lc.set_phase(LifecyclePhase::Unknown);
+                    lc.termination.exit_status = ExitStatusEvidence::Unknown {
+                        reason: "spawn outcome unproven".into(),
+                    };
+                    lc.termination.timeout = TimeoutStatusEvidence::Unknown {
+                        reason: "start outcome unproven".into(),
+                    };
+                    lc.termination.observed_at_unix_seconds = Some(at);
+                    lc.record_milestone(LifecycleMilestoneKind::StartOutcomeUnknown, at, None);
+                });
             }
         }
         Ok(())
@@ -4035,10 +4222,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
         };
 
         // Capacity admission stays coordinator-side
-        // (`docs/remote-executor.md` §2.3): the endpoint's single
-        // execution slot is held while another request bound to the
-        // same endpoint still admits a live writer, or a remote
-        // verification run on it is mid-flight. Deferring costs one
+        // (`docs/remote-executor.md` §2.3): the endpoint's bounded
+        // execution slots are held while other requests bound to the
+        // same endpoint still admit live writers, or remote
+        // verification runs on it are mid-flight — up to the bound
+        // `max_concurrent_invocations` the placement sealed (#696).
+        // Deferring costs one
         // pass — the request simply stays `ready` — while racing the
         // start would spend the one start record a request admits
         // (`executor_operations` uniqueness) on a busy answer the
@@ -4054,6 +4243,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 store,
                 &_endpoint.endpoint_id,
                 &request.request_id,
+                _endpoint.max_concurrent_invocations,
             )?
         {
             // The stall must be explicable on the capacity surface:
@@ -4065,8 +4255,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     execution_id: request.execution_id.clone(),
                     reason: "remote_slot_busy".into(),
                     diagnostic: format!(
-                        "endpoint {} execution slot held by a possibly-live \
-                         binding or verification run",
+                        "endpoint {} execution slots held by possibly-live \
+                         bindings or verification runs",
                         _endpoint.endpoint_id
                     ),
                 })
@@ -4124,6 +4314,28 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             };
 
+        let wire = WorkerRequestV2::parse(&body.canonical_body).map_err(|e| {
+            ExecError::Fault(format!(
+                "recorded worker request body for {} does not parse: {e}",
+                request.request_id
+            ))
+        })?;
+        if let (
+            InvocationRole::Review,
+            workloop_core::worker_v2::TaskBody::CodeReview { target, .. },
+        ) = (&request.role, &wire.task)
+        {
+            store.transact(|tx| {
+                workloop_core::work::bind_armed_review_request_target(
+                    tx,
+                    &request.work_id,
+                    &request.execution_id,
+                    &request.request_id,
+                    target,
+                )
+            })?;
+        }
+
         // The binding's absolute deadline is the one the durable
         // request body itself recorded: the Execution's active-runtime
         // bound — `started + runtime_limit` shifted by the durably
@@ -4132,15 +4344,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // identical binding and a restart can never refund runtime
         // (contract §8); a body built after a resume carries the
         // pause-shifted instant the worker was granted.
-        let deadline_unix_ms = WorkerRequestV2::parse(&body.canonical_body)
-            .map(|wire| wire.budget.deadline_unix_seconds)
-            .map_err(|e| {
-                ExecError::Fault(format!(
-                    "recorded worker request body for {} does not parse: {e}",
-                    request.request_id
-                ))
-            })?
-            .saturating_mul(1000);
+        let deadline_unix_ms = wire.budget.deadline_unix_seconds.saturating_mul(1000);
         // The request's own bound endpoint descriptor carries the
         // limits this request was admitted under (contract §8, #670):
         // sealed at admission, so a config reload never rewrites an
@@ -4465,6 +4669,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
             required_artifacts: required_artifacts(request),
             evidence_refs: vec![],
         };
+        let review_target = match (&request.role, &wire.task) {
+            (
+                InvocationRole::Review,
+                workloop_core::worker_v2::TaskBody::CodeReview { target, .. },
+            ) => Some(target.clone()),
+            _ => None,
+        };
         store.transact(|tx| {
             if request.adapter_binding.is_none()
                 && let Some(binding) = &binding
@@ -4475,6 +4686,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 })?;
             }
             tx.apply(&Effect::InsertWorkerRequestBody { body: body.clone() })?;
+            if let Some(target) = &review_target {
+                workloop_core::work::bind_armed_review_request_target(
+                    tx,
+                    &request.work_id,
+                    &request.execution_id,
+                    &request.request_id,
+                    target,
+                )?;
+            }
             tx.apply(&Effect::InsertInvocation {
                 invocation: invocation.clone(),
             })?;
@@ -4483,6 +4703,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             })?;
             Ok(())
         })?;
+        self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |_, _| {});
 
         if let Some(reason) = repair_reason {
             // A declaration that cannot negotiate the request — or no
@@ -4508,6 +4729,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 },
                 now_unix_seconds,
             )?;
+            self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                lc.set_phase(LifecyclePhase::Refused);
+                lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                    reason: "launch refused before process creation".into(),
+                };
+                lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+                lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+            });
             return Ok(());
         }
 
@@ -4530,6 +4759,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 })?;
                 Ok(())
             })?;
+            self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                lc.set_phase(LifecyclePhase::Refused);
+                lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                    reason: "execution left Ready before launch".into(),
+                };
+                lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+                lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+            });
             self.release_invocation_io(&invocation.id.0);
             return Ok(());
         }
@@ -4800,13 +5037,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         now_unix_seconds,
                     )?;
                 }
-                let descendants = self
+                let descendants: Vec<ProcessIdentity> = self
                     .port
                     .snapshot_descendants(identity.pid)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|d| d.pid != identity.pid)
                     .collect();
+                let descendant_count = descendants.len();
                 store.transact(|tx| {
                     let mut next = invocation.clone();
                     next.state = InvocationState::Running;
@@ -4829,6 +5067,18 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     },
                     now_unix_seconds,
                 )?;
+                let out_dir = self.out_dir_for(&invocation.id.0);
+                let process_identity = local_process_identity(&identity, descendant_count);
+                self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                    lc.process = Some(process_identity);
+                    lc.started_at_unix_seconds = Some(at);
+                    lc.set_phase(LifecyclePhase::Running);
+                    lc.termination.exit_status = ExitStatusEvidence::NotObserved;
+                    lc.termination.timeout = TimeoutStatusEvidence::NotObserved;
+                    lc.termination.observed_at_unix_seconds = None;
+                    local_observe_out(lc, &out_dir, at, false);
+                    lc.record_milestone(LifecycleMilestoneKind::ProcessSpawned, at, None);
+                });
             }
             Err(SpawnError::Refused { reason }) => {
                 // No process exists; the workspace a writer role
@@ -4866,6 +5116,17 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     },
                     now_unix_seconds,
                 )?;
+                self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                    lc.set_phase(LifecyclePhase::Unknown);
+                    lc.termination.exit_status = ExitStatusEvidence::Unknown {
+                        reason: "spawn outcome unproven".into(),
+                    };
+                    lc.termination.timeout = TimeoutStatusEvidence::Unknown {
+                        reason: "start outcome unproven".into(),
+                    };
+                    lc.termination.observed_at_unix_seconds = Some(at);
+                    lc.record_milestone(LifecycleMilestoneKind::StartOutcomeUnknown, at, None);
+                });
             }
         }
         Ok(())
@@ -5049,6 +5310,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
             },
             now_unix_seconds,
         )?;
+        self.emit_lifecycle(store, request, invocation, now_unix_seconds, |lc, at| {
+            lc.set_phase(LifecyclePhase::Refused);
+            lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                reason: "launch refused before process creation".into(),
+            };
+            lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+            lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+        });
         Ok(())
     }
 
@@ -5274,6 +5543,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         },
                         now_unix_seconds,
                     )?;
+                    self.note_local_running(
+                        store,
+                        &request,
+                        &invocation,
+                        Some(&identity),
+                        now_unix_seconds,
+                    );
                 }
                 ProcessEvidence::Unknown { .. } => {
                     let request = store
@@ -6350,8 +6626,19 @@ impl<P: ProcessControlPort> Supervisor<P> {
         let v2_manifest = store
             .transact(|tx| tx.worker_request_body(&invocation.request_id))?
             .is_some();
+        let mut artifact_present_count = 0usize;
+        let mut artifact_invalid_count = 0usize;
+        let mut artifact_checked = 0usize;
         for required in &invocation.required_artifacts {
             let state = artifact_fact(&workspace, required, invocation, v2_manifest);
+            artifact_checked += 1;
+            match &state {
+                ArtifactFact::Present { .. } => artifact_present_count += 1,
+                ArtifactFact::Corrupt { .. } | ArtifactFact::Unfulfillable { .. } => {
+                    artifact_invalid_count += 1
+                }
+                ArtifactFact::Missing | ArtifactFact::ManifestDebris { .. } => {}
+            }
             self.report(
                 store,
                 &request,
@@ -6363,13 +6650,113 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 now_unix_seconds,
             )?;
         }
+        // Lifecycle-only reads happen before the terminal process
+        // commit and degrade to missing evidence on failure: the
+        // diagnostic snapshot must never abort finish after the
+        // Invocation is already `Done` (which would skip both terminal
+        // lifecycle evidence and the reap). The process tree is already
+        // proven stopped, so a read failure only omits the snapshot.
+        let lifecycle_facts = store
+            .transact(|tx| {
+                Ok::<_, StoreError>((
+                    tx.stop_intent(&invocation.id)?.is_some(),
+                    tx.execution(&invocation.execution_id)?
+                        .and_then(|e| e.stop_cause),
+                ))
+            })
+            .ok();
+        let artifact_state = if artifact_checked == 0 {
+            ArtifactCustodyState::NotRequired
+        } else if artifact_present_count == artifact_checked {
+            ArtifactCustodyState::Produced
+        } else if artifact_invalid_count > 0 {
+            ArtifactCustodyState::Invalid {
+                reason: "artifact_unfulfillable_or_corrupt".into(),
+            }
+        } else {
+            ArtifactCustodyState::Missing {
+                reason: "required artifact set incomplete at exit".into(),
+            }
+        };
+        let out_dir = self.out_dir_for(&invocation.id.0);
+        let process_identity = invocation
+            .process_identity
+            .as_ref()
+            .map(|identity| local_process_identity(identity, invocation.descendants.len()));
+        // Durable lifecycle evidence commits before the terminal process
+        // commit and before final report collection can fail: the
+        // snapshot's exit/signal/timeout, report/log/handoff presence,
+        // and artifact custody are already settled facts. Emitting it
+        // first removes the crash window where `ProcessState(Exited)`
+        // marks the Invocation `Done` but the terminal lifecycle
+        // snapshot can never be re-emitted. A retry after a failed
+        // terminal process commit sees the already-Stopped snapshot and
+        // leaves it byte-identical.
+        if let Some((stop_intent_present, stop_cause)) = lifecycle_facts {
+            self.emit_lifecycle(store, &request, invocation, now_unix_seconds, |lc, at| {
+                if lc.phase == LifecyclePhase::Stopped
+                    && lc
+                        .milestones
+                        .iter()
+                        .any(|m| m.kind == LifecycleMilestoneKind::ProcessExited)
+                    && lc
+                        .milestones
+                        .iter()
+                        .any(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted)
+                {
+                    return;
+                }
+                if let Some(process_identity) = process_identity {
+                    lc.process = Some(process_identity);
+                }
+                lc.set_phase(LifecyclePhase::Stopped);
+                lc.termination.exit_status = match exit_code {
+                    Some(code) => ExitStatusEvidence::Exited { code },
+                    None => ExitStatusEvidence::Unknown {
+                        reason: "exit status unavailable (signal or unproven)".into(),
+                    },
+                };
+                lc.termination.timeout = if stop_intent_present {
+                    match stop_cause.as_deref() {
+                        Some("runtime_budget_exhausted") | Some("automatic_time_exhausted") => {
+                            TimeoutStatusEvidence::TimedOut {
+                                at_unix_seconds: at,
+                                local_deadline_unix_ms: None,
+                            }
+                        }
+                        Some(_) => TimeoutStatusEvidence::NotTimedOut,
+                        None => TimeoutStatusEvidence::Unknown {
+                            reason: "stop intent recorded without a typed timeout cause".into(),
+                        },
+                    }
+                } else {
+                    TimeoutStatusEvidence::NotTimedOut
+                };
+                lc.termination.observed_at_unix_seconds = Some(at);
+                if stop_intent_present
+                    && matches!(
+                        lc.interruption,
+                        InterruptionEvidence::None | InterruptionEvidence::StopRequested { .. }
+                    )
+                {
+                    lc.interruption = InterruptionEvidence::StopProven {
+                        at_unix_seconds: at,
+                        manner: "supervisor_inspected".into(),
+                    };
+                }
+                local_observe_out(lc, &out_dir, at, true);
+                lc.artifact.state = artifact_state;
+                lc.record_milestone(LifecycleMilestoneKind::ProcessExited, at, None);
+                lc.record_milestone(LifecycleMilestoneKind::StopProofCommitted, at, None);
+            });
+        }
         // The process tree is proven stopped before this runs. Commit
-        // the terminal process observation first: bounded report
-        // collection may begin only after the launch acceptance and
-        // this terminal fact for the same process are both recorded.
-        // The collection itself is idempotent and is retried by the
-        // pending-report sweep if this pass fails between the two
-        // commits. v1 requests collect nothing.
+        // the terminal process observation: bounded report collection
+        // may begin only after the launch acceptance and this terminal
+        // fact for the same process are both recorded. The collection
+        // itself is idempotent and is retried by the pending-report
+        // sweep if this pass fails between the two commits. v1 requests
+        // collect nothing.
         self.report(
             store,
             &request,
@@ -6385,6 +6772,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
             },
             now_unix_seconds,
         )?;
+        // The terminal fact is durable, so the child's exit status has
+        // been consumed: reap immediately even if collection fails. The
+        // Invocation is already `Done`, so no later pass re-enters
+        // finish; a stranded collector error is retried by the
+        // deferred-report sweep, not by keeping the zombie.
+        if let Some(identity) = &invocation.process_identity {
+            let _ = self.port.reap(identity.pid);
+        }
         let collected = crate::report_v2::collect(
             store,
             self.body_store
@@ -6395,14 +6790,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
             &request,
             now_unix_seconds,
         );
-        // The terminal fact is durable, so the child's exit status has
-        // been consumed: reap now even if collection fails. The
-        // Invocation is already `Done`, so no later pass re-enters
-        // finish; a stranded collector error is retried by the
-        // deferred-report sweep, not by keeping the zombie.
-        if let Some(identity) = &invocation.process_identity {
-            let _ = self.port.reap(identity.pid);
-        }
         if let Some(fact) = collected? {
             self.report(store, &request, fact, now_unix_seconds)?;
         }
@@ -6605,6 +6992,19 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         },
                         now_unix_seconds,
                     )?;
+                } else {
+                    // #864: no request row survived to carry a settle
+                    // fact. With no Invocation row either, no writer
+                    // ever existed — the empty writer set is the proof,
+                    // settled through the same writer-gone seam
+                    // directly. The helper re-checks both empty sets
+                    // inside its transaction (the sweep does too).
+                    workloop_core::work::settle_writerless_stop(
+                        store,
+                        &self.config,
+                        &execution.id,
+                        now_unix_seconds,
+                    )?;
                 }
                 continue;
             }
@@ -6644,6 +7044,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         StopReceipt::Unknown { .. } => continue,
                     },
                 };
+                self.note_local_stop_requested(store, &invocation, now_unix_seconds);
                 let identities = intent
                     .as_ref()
                     .map(|i| i.identities.clone())
@@ -6729,9 +7130,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
         invocation: &Invocation,
         leader: &ProcessIdentity,
     ) -> Result<StopReceipt, ExecError> {
-        self.stop_unless_persisted(invocation, leader, |intent| {
+        let receipt = self.stop_unless_persisted(invocation, leader, |intent| {
             persist_intent_row(store, intent).map(|_| ())
-        })
+        })?;
+        if !matches!(receipt, StopReceipt::Unknown { .. }) {
+            self.note_local_stop_requested(store, invocation, current_unix_seconds());
+        }
+        Ok(receipt)
     }
 
     /// The durable-intent half of `request_stop`: the same descendant
@@ -6750,6 +7155,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
             recorded = Some(persist_intent_row(store, intent)?);
             Ok(())
         })?;
+        if persisted.is_ok() {
+            self.note_local_stop_requested(store, invocation, current_unix_seconds());
+        }
         Ok(match persisted {
             Ok(_) => StopRecord::Recorded(
                 recorded.expect("the intent is recorded before the boundary closes"),
@@ -7112,6 +7520,168 @@ impl<P: ProcessControlPort> Supervisor<P> {
         Ok(())
     }
 
+    /// Bounded durable Invocation lifecycle evidence emitted by the
+    /// local supervisor (#888). The latest snapshot is loaded from the
+    /// durable observation log and only a changed snapshot is reported,
+    /// so repeated polling never grows the evidence set.
+    fn emit_lifecycle(
+        &self,
+        store: &impl Store,
+        request: &InvocationRequest,
+        invocation: &Invocation,
+        now_unix_seconds: i64,
+        mutate: impl FnOnce(&mut InvocationLifecycle, i64),
+    ) {
+        // Lifecycle evidence is diagnostic-only: a store read or
+        // observation write failure degrades to missing evidence and
+        // never aborts the launch, stop-proof, or finish transition
+        // this emission rides on.
+        let Ok(latest) = store.transact(|tx| {
+            let observations = tx.observations_for_execution(&request.execution_id)?;
+            Ok::<_, StoreError>(observations.into_iter().rev().find_map(|observation| {
+                match observation.fact {
+                    ObservationFact::InvocationLifecycle { evidence }
+                        if evidence.invocation_id == invocation.id.0 =>
+                    {
+                        Some(*evidence)
+                    }
+                    _ => None,
+                }
+            }))
+        }) else {
+            return;
+        };
+        let fresh = latest.is_none();
+        let mut lifecycle = latest.unwrap_or_else(|| {
+            let producing = matches!(
+                invocation.role,
+                InvocationRole::Coding | InvocationRole::Fix
+            );
+            let mut base = InvocationLifecycle::prepared(
+                LifecycleObserver::Supervisor,
+                request.request_id.clone(),
+                invocation.id.0.clone(),
+                Some(request.execution_id.0.clone()),
+                Some(request.work_id.0.clone()),
+                Some(invocation.role.clone()),
+                "worker",
+                None,
+                producing,
+                now_unix_seconds,
+            );
+            base.collection = CollectionEvidence::NotApplicable;
+            base
+        });
+        let before = serde_json::to_value(&lifecycle).unwrap_or(serde_json::Value::Null);
+        mutate(&mut lifecycle, now_unix_seconds);
+        lifecycle.enforce_bounds();
+        let after = serde_json::to_value(&lifecycle).unwrap_or(serde_json::Value::Null);
+        if fresh || before != after {
+            if !fresh && before != after {
+                lifecycle.revision = lifecycle.revision.saturating_add(1);
+            }
+            lifecycle.updated_at_unix_seconds =
+                lifecycle.updated_at_unix_seconds.max(now_unix_seconds);
+            let _ = self.report(
+                store,
+                request,
+                ObservationFact::InvocationLifecycle {
+                    evidence: Box::new(lifecycle),
+                },
+                now_unix_seconds,
+            );
+        }
+    }
+
+    fn out_dir_for(&self, invocation_id: &str) -> PathBuf {
+        crate::request_v2::invocation_io_root(&self.workspace_root)
+            .join(isolation::sanitize_key(invocation_id))
+            .join("out")
+    }
+
+    fn note_local_running(
+        &self,
+        store: &impl Store,
+        request: &InvocationRequest,
+        invocation: &Invocation,
+        identity: Option<&ProcessIdentity>,
+        now_unix_seconds: i64,
+    ) {
+        let out_dir = self.out_dir_for(&invocation.id.0);
+        let process_identity =
+            identity.map(|identity| local_process_identity(identity, invocation.descendants.len()));
+        self.emit_lifecycle(store, request, invocation, now_unix_seconds, |lc, at| {
+            if matches!(
+                lc.phase,
+                LifecyclePhase::Stopped
+                    | LifecyclePhase::Collected
+                    | LifecyclePhase::Acknowledged
+                    | LifecyclePhase::Refused
+                    | LifecyclePhase::Stopping
+            ) {
+                return;
+            }
+            let phase_before = lc.phase;
+            if let Some(process_identity) = process_identity {
+                // A running invocation's descendant count can change
+                // under the worker; a repeated poll is not a lifecycle
+                // transition. Bind the identity on entry to Running only.
+                if lc.process.is_none() || phase_before != LifecyclePhase::Running {
+                    lc.process = Some(process_identity);
+                }
+                if lc.started_at_unix_seconds.is_none() {
+                    lc.started_at_unix_seconds = Some(at);
+                }
+            }
+            let phase_changed = phase_before != LifecyclePhase::Running;
+            lc.set_phase(LifecyclePhase::Running);
+            // A Running record carries no start-outcome or prior-exit
+            // termination evidence: an invocation re-bound from an
+            // unproven spawn (StartOutcomeUnknown) or resumed to a live
+            // writer must not keep stale Unknown exit/timeout fields.
+            if lc.termination != TerminationEvidence::pending() {
+                lc.termination = TerminationEvidence::pending();
+            }
+            local_observe_out(lc, &out_dir, at, false);
+            if phase_changed {
+                lc.record_milestone(LifecycleMilestoneKind::RunningObserved, at, None);
+            }
+        })
+    }
+
+    fn note_local_stop_requested(
+        &self,
+        store: &impl Store,
+        invocation: &Invocation,
+        now_unix_seconds: i64,
+    ) {
+        let Ok(Some(request)) = store.transact(|tx| tx.request(&invocation.request_id)) else {
+            return;
+        };
+        self.emit_lifecycle(store, &request, invocation, now_unix_seconds, |lc, at| {
+            if matches!(
+                lc.phase,
+                LifecyclePhase::Stopped
+                    | LifecyclePhase::Collected
+                    | LifecyclePhase::Acknowledged
+                    | LifecyclePhase::Refused
+            ) {
+                return;
+            }
+            lc.set_phase(LifecyclePhase::Stopping);
+            if matches!(
+                lc.interruption,
+                InterruptionEvidence::None | InterruptionEvidence::SupervisorRestart { .. }
+            ) {
+                lc.interruption = InterruptionEvidence::StopRequested {
+                    at_unix_seconds: at,
+                    operation_id: None,
+                };
+                lc.record_milestone(LifecycleMilestoneKind::StopRequested, at, None);
+            }
+        })
+    }
+
     /// Emit an Observation to `work`. A deterministic delivery id derived
     /// from the request and the fact makes a repeated identical report a
     /// store-level duplicate instead of unbounded growth.
@@ -7125,6 +7695,23 @@ impl<P: ProcessControlPort> Supervisor<P> {
         self.report_tagged(store, request, "auto", fact, now_unix_seconds)
     }
 
+    /// Persist the managed bodies root on the store before a decision
+    /// reads retained evidence, covering stores populated before the
+    /// root metadata existed without requiring a fresh body write (#871).
+    fn record_managed_body_root(&self, store: &impl Store) -> Result<(), ExecError> {
+        if let Some(bodies) = self
+            .body_store
+            .as_ref()
+            .or(self.v2.as_ref().map(|d| &d.bodies))
+        {
+            store
+                .body_catalog()
+                .record_body_root(&bodies.root().to_string_lossy())
+                .map_err(ExecError::Store)?;
+        }
+        Ok(())
+    }
+
     /// `tag` distinguishes delivery contexts that legitimately re-report
     /// the same fact (e.g. a stop-settle proof repeating an earlier
     /// process exit) from plain duplicate deliveries.
@@ -7136,6 +7723,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
         fact: ObservationFact,
         now_unix_seconds: i64,
     ) -> Result<(), ExecError> {
+        self.record_managed_body_root(store)?;
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         request.request_id.hash(&mut h);
@@ -7246,7 +7834,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         exit_code: None,
                     },
                     now_unix_seconds,
-                )
+                )?;
+                self.note_local_running(
+                    store,
+                    request,
+                    invocation,
+                    invocation.process_identity.as_ref(),
+                    now_unix_seconds,
+                );
+                Ok(())
             }
             ProcessEvidence::Unknown { .. } => {
                 let id = invocation
@@ -7270,6 +7866,141 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 )
             }
         }
+    }
+}
+
+fn current_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn local_member_evidence(path: &Path) -> OutputEvidence {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => OutputEvidence::Unsafe {
+            reason: "symlink".into(),
+        },
+        Ok(meta) if !meta.is_file() => OutputEvidence::Unsafe {
+            reason: "not_a_regular_file".into(),
+        },
+        Ok(meta) => OutputEvidence::Present { bytes: meta.len() },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OutputEvidence::Absent,
+        Err(_) => OutputEvidence::Unreadable {
+            reason: "metadata_unreadable".into(),
+        },
+    }
+}
+
+fn local_observe_out(
+    lifecycle: &mut InvocationLifecycle,
+    out_dir: &Path,
+    now: i64,
+    final_exit: bool,
+) {
+    // The out directory itself must be a real directory: a symlinked
+    // or non-directory out re-roots every member read onto host paths.
+    // Same trust gate as report_v2's out_dir_safe.
+    let out_evidence = match std::fs::symlink_metadata(out_dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => None,
+        Ok(_) => Some(OutputEvidence::Unsafe {
+            reason: "out_dir_unsafe".into(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(OutputEvidence::Unreadable {
+            reason: "out_dir_unreadable".into(),
+        }),
+    };
+    let member = |lifecycle: &mut InvocationLifecycle,
+                  path: PathBuf,
+                  field: u8,
+                  kind: LifecycleMilestoneKind| {
+        let observed = match &out_evidence {
+            Some(unsafe_evidence) => unsafe_evidence.clone(),
+            None => local_member_evidence(&path),
+        };
+        if !final_exit && matches!(observed, OutputEvidence::Absent) {
+            return;
+        }
+        let current = match field {
+            0 => &lifecycle.report,
+            1 => &lifecycle.log,
+            2 => &lifecycle.artifact.handoff,
+            _ => &lifecycle.artifact.artifact_member,
+        };
+        if !final_exit && !matches!(current, OutputEvidence::NotObserved) {
+            // Worker-owned out metadata is untrusted churn while the
+            // writer runs: record only the first observed state per
+            // member so repeated polling cannot grow the durable
+            // observation log; final exit settles the inventory.
+            return;
+        }
+        if *current == observed && !(final_exit && matches!(current, OutputEvidence::NotObserved)) {
+            return;
+        }
+        let was_present = matches!(current, OutputEvidence::Present { .. });
+        let now_present = matches!(observed, OutputEvidence::Present { .. });
+        if final_exit && field == 0 && matches!(observed, OutputEvidence::Absent) {
+            lifecycle.record_milestone(LifecycleMilestoneKind::ReportAbsentAtExit, now, None);
+        } else if !was_present && now_present {
+            lifecycle.record_milestone(kind, now, None);
+        }
+        match field {
+            0 => lifecycle.report = observed,
+            1 => lifecycle.log = observed,
+            2 => lifecycle.artifact.handoff = observed,
+            _ => lifecycle.artifact.artifact_member = observed,
+        }
+    };
+    member(
+        lifecycle,
+        out_dir.join("report.json"),
+        0,
+        LifecycleMilestoneKind::ReportObserved,
+    );
+    member(
+        lifecycle,
+        out_dir.join("runtime.log"),
+        1,
+        LifecycleMilestoneKind::LogObserved,
+    );
+    member(
+        lifecycle,
+        out_dir.join("handoff.json"),
+        2,
+        LifecycleMilestoneKind::HandoffObserved,
+    );
+    member(
+        lifecycle,
+        out_dir.join("artifact.json"),
+        3,
+        LifecycleMilestoneKind::ArtifactMemberObserved,
+    );
+    if !matches!(lifecycle.artifact.state, ArtifactCustodyState::NotRequired) {
+        let member_present = matches!(lifecycle.artifact.handoff, OutputEvidence::Present { .. })
+            || matches!(
+                lifecycle.artifact.artifact_member,
+                OutputEvidence::Present { .. }
+            );
+        if member_present
+            && matches!(
+                lifecycle.artifact.state,
+                ArtifactCustodyState::AwaitingWorker | ArtifactCustodyState::Missing { .. }
+            )
+        {
+            lifecycle.artifact.state = ArtifactCustodyState::HandoffObserved;
+        }
+    }
+}
+
+fn local_process_identity(identity: &ProcessIdentity, descendant_count: usize) -> LifecycleProcess {
+    LifecycleProcess {
+        evidence_ref: None,
+        leader_pid: Some(identity.pid),
+        leader_started_at: Some(identity.started_at.clone()),
+        leader_pgid: identity.pgid,
+        identity_digest: None,
+        descendant_count,
     }
 }
 
@@ -7694,6 +8425,397 @@ mod tests {
         let (retained, truncated) = drained.join().expect("abandon released the drain");
         assert!(retained.is_empty());
         assert!(truncated);
+    }
+
+    /// Shadow verdict 08d01d93 FIND-018 / INV-012: the supervisor-side
+    /// adopted provenance mint records `recorded_seq` from the global
+    /// durable event sequence — the same domain as handoff
+    /// `recorded_seq` used by the verification FIFO queue — never the
+    /// isolated `adopted_artifact` id counter.
+    #[test]
+    fn supervisor_adopted_row_mint_records_global_enqueue_sequence() {
+        use crate::request_v2::{V2BudgetBounds, V2Dispatch};
+        use crate::workspace::RepositorySource;
+        use std::collections::BTreeSet;
+        use std::process::Command;
+        use workloop_core::domain::{
+            Actor, ActorKind, AllowedEffects, ChangeBinding, ExecutionBudget, LanePolicy, Work,
+            WorkId, WorkPolicy, WorkProvenance,
+        };
+        use workloop_core::identity::{
+            ActorRole, AdapterId, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef,
+            HostActorId, HostActorRef, HostBinding, HostCapability, HostInstanceId, RepositoryId,
+            RepositoryRef, RoleBinding, SourceGate,
+        };
+        use workloop_core::stage::Reviewer;
+        use workloop_core::work::{HostTemplate, WorkloopConfig};
+        use workloop_store::sqlite::SqliteStore;
+
+        let root = std::env::temp_dir().join(format!(
+            "taisan-adopted-mint-seq-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo_dir = root.join("src");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "fixture@example"]);
+        git(&["config", "user.name", "fixture"]);
+        std::fs::write(repo_dir.join("seed.txt"), "base").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo_dir.join("seed.txt"), "produced").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "produced"]);
+        let produced = git(&["rev-parse", "HEAD"]);
+
+        let repository = RepositoryRef {
+            host: HostInstanceId::trusted("fixture"),
+            repository: RepositoryId::trusted("repo"),
+        };
+        let actor = HostActorRef {
+            host: HostInstanceId::trusted("fixture"),
+            actor: HostActorId::trusted("pub"),
+        };
+        let binding = HostBinding::new(
+            AdapterId::trusted("fixture"),
+            repository.clone(),
+            1,
+            [HostCapability::RepositoryRead],
+            vec![RoleBinding {
+                role: ActorRole::Publication,
+                actor,
+                credential_ref: CredentialRef::trusted("cred"),
+            }],
+        )
+        .unwrap();
+        let work_id = WorkId("w-adopted-seq".into());
+        let work = Work {
+            id: work_id.clone(),
+            version: 1,
+            binding,
+            spec: 1,
+            approved_spec: 1,
+            source_gate: SourceGate::NotApplicable,
+            policy: WorkPolicy::default(),
+            provenance: WorkProvenance::Adopted,
+            created_seq: 1,
+            change_binding: Some(Box::new(ChangeBinding {
+                change: ChangeRequestRef {
+                    repository: repository.clone(),
+                    change_request: ChangeRequestId::trusted("cr-1"),
+                    display_number: None,
+                },
+                source_branch: "feat".into(),
+                target_branch: "main".into(),
+                head: CommitRevision::new(repository.clone(), produced.clone()).unwrap(),
+                base: CommitRevision::new(repository.clone(), base.clone()).unwrap(),
+                adopted_by: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                adopted_seq: 1,
+            })),
+            terminal_intent: None,
+            terminal_intent_seq: None,
+        };
+        let config = WorkloopConfig {
+            placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+            host: HostTemplate {
+                adapter: AdapterId::trusted("fixture"),
+                repository: repository.clone(),
+                contract_version: 1,
+                actors: vec![RoleBinding {
+                    role: ActorRole::Publication,
+                    actor: HostActorRef {
+                        host: HostInstanceId::trusted("fixture"),
+                        actor: HostActorId::trusted("pub"),
+                    },
+                    credential_ref: CredentialRef::trusted("cred"),
+                }],
+            },
+            declared_capabilities: BTreeSet::from([HostCapability::RepositoryRead]),
+            lanes: LanePolicy::default(),
+            required_checks: vec![],
+            invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
+            allowed_effects: AllowedEffects {
+                workspace_write: true,
+                host_write: false,
+                network: false,
+            },
+            budget: ExecutionBudget::default(),
+            policy: WorkPolicy::default(),
+            reviewer: Reviewer::Both,
+            review_arm_revisit_seconds: 3600,
+            review_arm_debounce_seconds: 300,
+        };
+        let sup = Supervisor::new(PosixProcessControl, root.join("ws"), vec![], config)
+            .with_v2_dispatch(V2Dispatch {
+                workspace_root: None,
+                bodies: BodyStore::new(root.join("bodies")),
+                sources: vec![RepositorySource {
+                    repository: repository.clone(),
+                    path: repo_dir,
+                }],
+                invariant_set: None,
+                budget: V2BudgetBounds {
+                    max_turns: 8,
+                    max_report_bytes: 1 << 20,
+                    max_log_bytes: 1 << 25,
+                    max_verification_commands: 4,
+                    max_continuation_refs: 4,
+                },
+                capabilities: vec![],
+                verification_egress_hosts: vec![],
+            });
+
+        let store = SqliteStore::in_memory(1).unwrap();
+        let spec = SpecSnapshot {
+            work_id: work_id.clone(),
+            revision: 1,
+            payload: SpecPayload {
+                intent: "adopted work".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: None,
+                required_checks: vec![],
+                lanes: LanePolicy::default(),
+                invariant_set: None,
+            },
+            digest: "d".repeat(64),
+            approved_by: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            recorded_seq: 1,
+        };
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertWork {
+                    work: work.clone(),
+                    spec,
+                    issue_refs: vec![],
+                    claims: vec![],
+                    usage: WorkUsage::new(&work_id),
+                })
+            })
+            .unwrap();
+        let before = store.transact(|tx| tx.alloc_seq()).unwrap();
+        let artifact_id = format!("adopted/{}/{}", work_id.0, produced);
+        let artifact = sup.mint_adopted_row(&store, &work, &artifact_id).unwrap();
+        let after = store.transact(|tx| tx.alloc_seq()).unwrap();
+        assert!(
+            artifact.recorded_seq > before && artifact.recorded_seq < after,
+            "the supervisor-minted adopted row's queue sequence {} must sit in the \
+             global event sequence domain ({}, {}): {artifact:?}",
+            artifact.recorded_seq,
+            before,
+            after
+        );
+        let row = store
+            .transact(|tx| tx.adopted_artifact(&artifact_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.recorded_seq, artifact.recorded_seq);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transient_ps_failures_retry_before_reporting_incomplete() {
+        let mut attempts = 0;
+        let value = retry_transient(|| {
+            attempts += 1;
+            if attempts <= PS_RETRIES {
+                Err(std::io::Error::other(
+                    "process table temporarily unavailable",
+                ))
+            } else {
+                Ok("complete".to_string())
+            }
+        })
+        .expect("a transient failure resolves inside the retry bound");
+        assert_eq!(value, "complete");
+        assert_eq!(attempts, PS_RETRIES + 1);
+
+        let mut exhausted = 0;
+        let error = retry_transient::<String>(|| {
+            exhausted += 1;
+            Err(std::io::Error::other("process table unavailable"))
+        })
+        .expect_err("persistent failures still surface, never an empty table");
+        assert_eq!(exhausted, PS_RETRIES + 1);
+        assert!(error.to_string().contains("process table unavailable"));
+    }
+
+    #[test]
+    fn group_member_retry_is_a_single_bounded_layer() {
+        let mut attempts = 0;
+        let error = group_members_reading(7, || {
+            attempts += 1;
+            Err(std::io::Error::other("process table unavailable"))
+        })
+        .expect_err("persistent failures surface, never an empty group");
+        assert_eq!(
+            attempts,
+            PS_RETRIES + 1,
+            "a failed ps read is retried by one layer, not nested over ps_output"
+        );
+        assert!(error.to_string().contains("process table unavailable"));
+
+        let mut attempts = 0;
+        let members = group_members_reading(7, || {
+            attempts += 1;
+            if attempts <= PS_RETRIES {
+                Ok("not-a-pid 7 Sat Oct 4 06:14:00 2026".to_string())
+            } else {
+                Ok("42 7 Sat Oct 4 06:14:00 2026".to_string())
+            }
+        })
+        .expect("a transient malformed row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].pid, 42);
+        assert_eq!(members[0].pgid, Some(7));
+    }
+
+    #[test]
+    fn every_table_reader_retries_malformed_rows_in_one_bounded_layer() {
+        // snapshot_descendants: a transient truncated row is re-read, and
+        // the eventual table yields the leader's descendants.
+        let mut attempts = 0;
+        let descendants = reading_table(
+            || {
+                attempts += 1;
+                if attempts <= PS_RETRIES {
+                    Ok("not-a-pid 10 10 Sat Oct 4 06:14:00 2026".to_string())
+                } else {
+                    Ok("11 10 10 Sat Oct 4 06:14:00 2026".to_string())
+                }
+            },
+            |table| descendants_from_table(10, table),
+        )
+        .expect("a transient malformed descendant row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(descendants.len(), 1);
+        assert_eq!(descendants[0].pid, 11);
+
+        // group_members: the group table parse rides the same layer.
+        let mut attempts = 0;
+        let members = group_members_reading(7, || {
+            attempts += 1;
+            if attempts <= PS_RETRIES {
+                Ok("not-a-pid 7 Sat Oct 4 06:14:00 2026".to_string())
+            } else {
+                Ok("42 7 Sat Oct 4 06:14:00 2026".to_string())
+            }
+        })
+        .expect("a transient malformed group row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].pid, 42);
+
+        // matching_processes: the command table parse rides the same layer.
+        let mut attempts = 0;
+        let rows = reading_table(
+            || {
+                attempts += 1;
+                if attempts <= PS_RETRIES {
+                    Ok("x sleep 60".to_string())
+                } else {
+                    Ok("42 sleep 60".to_string())
+                }
+            },
+            command_table_rows,
+        )
+        .expect("a transient malformed command row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(rows, vec![(42, "sleep 60".to_string())]);
+
+        // directory_occupants: the same-user uid table parse is covered.
+        let mut attempts = 0;
+        let pids = reading_table(
+            || {
+                attempts += 1;
+                if attempts <= PS_RETRIES {
+                    Ok("42".to_string())
+                } else {
+                    Ok("42 1000".to_string())
+                }
+            },
+            |table| same_user_pids_from_table(1000, table),
+        )
+        .expect("a transient truncated uid row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(pids, vec![42]);
+
+        // Persistent malformation still fails closed after the bounded burst.
+        let mut attempts = 0;
+        let error = reading_table(
+            || {
+                attempts += 1;
+                Ok("not-a-pid 10 10 Sat Oct 4 06:14:00 2026".to_string())
+            },
+            |table| descendants_from_table(10, table),
+        )
+        .expect_err("persistent malformed rows surface, never an empty table");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert!(error.to_string().contains("invalid process-table row"));
+
+        let mut attempts = 0;
+        let error = group_members_reading(7, || {
+            attempts += 1;
+            Ok("not-a-pid 7 Sat Oct 4 06:14:00 2026".to_string())
+        })
+        .expect_err("persistent malformed group rows surface");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert!(error.to_string().contains("invalid process-table row"));
+
+        let mut attempts = 0;
+        let error = reading_table(
+            || {
+                attempts += 1;
+                Ok("x sleep 60".to_string())
+            },
+            command_table_rows,
+        )
+        .expect_err("persistent malformed command rows surface");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert!(error.to_string().contains("invalid process-table row"));
+
+        let mut attempts = 0;
+        let error = reading_table(
+            || {
+                attempts += 1;
+                Ok("42".to_string())
+            },
+            |table| same_user_pids_from_table(1000, table),
+        )
+        .expect_err("persistent truncated uid rows surface");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert!(error.to_string().contains("incomplete process-table row"));
     }
 
     #[test]

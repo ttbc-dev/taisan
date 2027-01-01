@@ -214,6 +214,13 @@ impl ReadView for FailingTx<'_> {
     fn works(&self) -> Result<Vec<Work>, StoreError> {
         unimplemented!()
     }
+    fn works_bound_to_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<Work>, StoreError> {
+        unimplemented!()
+    }
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError> {
         unimplemented!()
     }
@@ -273,6 +280,12 @@ impl ReadView for FailingTx<'_> {
         &self,
         _work_id: &WorkId,
     ) -> Result<Option<ChangeBinding>, StoreError> {
+        unimplemented!()
+    }
+    fn change_bindings_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<ChangeBinding>, StoreError> {
         unimplemented!()
     }
     fn open_arm(

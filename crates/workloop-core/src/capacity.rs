@@ -7,13 +7,15 @@
 //! - The **global** pool is the `capacity_slots` table; which
 //!   [`crate::domain::ExecutionState`]s hold a row is the single rule
 //!   [`crate::domain::ExecutionState::holds_capacity`] names.
-//! - The **endpoint** pool is the bound executor's single execution
-//!   slot (`docs/remote-executor.md` §2.3): occupied while any peer
-//!   binding's recorded operations admit a possibly-live writer, or a
-//!   live verification run bound to the same endpoint stands in a
-//!   slot-holding phase. [`remote_slot_busy`] is that probe, run inside
-//!   the caller's own transaction so an admission decides the global
-//!   claim and the endpoint cap on one ledger snapshot.
+//! - The **endpoint** pool is the bound executor's bounded set of
+//!   execution slots (`docs/remote-executor.md` §2.3, sized by the
+//!   sealed `max_concurrent_invocations`, one when absent): a slot is
+//!   occupied by each peer binding whose recorded operations admit a
+//!   possibly-live writer, or each live verification run bound to the
+//!   same endpoint in a slot-holding phase. [`remote_slot_busy`] is
+//!   that probe, run inside the caller's own transaction so an
+//!   admission decides the global claim and the endpoint cap on one
+//!   ledger snapshot.
 //!
 //! Writer liveness is never taken from a status label: [`writer_state`]
 //! reads only durable operation records — a `stopped` receipt whose
@@ -22,6 +24,9 @@
 //! writer keeps both slots and is what the leak/attention surface
 //! reports as retained-pending-proof.
 
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{ADOPTED_ARTIFACT_PREFIX, WorkProvenance};
 use crate::executor::{
     ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, OperationKind, VerificationRunRecord,
 };
@@ -72,14 +77,16 @@ pub fn possibly_live(state: &WriterState) -> bool {
     )
 }
 
-/// Whether the bound endpoint's single execution slot may still be
+/// Whether every execution slot the bound endpoint admits may still be
 /// occupied — the coordinator-side capacity admission `docs/
-/// remote-executor.md` §2.3 assigns to every start mint. A peer bound
-/// request whose recorded ops still admit a possibly-live writer, or
-/// a live verification run bound to the same endpoint in a
-/// slot-holding phase, occupies it. The check is conservative over
-/// recorded state on purpose: deferring a start costs a pass, while
-/// racing the slot spends the one start record a request admits
+/// remote-executor.md` §2.3 assigns to every start mint. Each peer
+/// bound request whose recorded ops still admit a possibly-live
+/// writer, and each live verification run bound to the same endpoint
+/// in a slot-holding phase, occupies one slot; the pool is busy once
+/// `limit` (the bound `max_concurrent_invocations`) or more holders
+/// are counted (#696). The check is conservative over recorded state
+/// on purpose: deferring a start costs a pass, while racing the pool
+/// spends the one start record a request admits
 /// (`executor_operations` uniqueness) on a busy answer the reconcile
 /// pass must then re-drive.
 ///
@@ -94,11 +101,16 @@ pub fn possibly_live(state: &WriterState) -> bool {
 /// unverifiable binding, an unparseable body, an unreadable ops or
 /// run list can never disprove a possibly-live writer, so the probe
 /// fails closed to busy rather than admit a start it cannot bound.
-/// One corrupt row therefore defers only this endpoint's queued work
-/// instead of aborting the caller's dispatch scan; a store too dead
-/// to write still fails at the caller's own deferral apply, keeping
-/// the scan's per-item versus infrastructure distinction.
-pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str) -> bool {
+/// A zero bound can admit no slot and also answers `true` (validation
+/// refuses it at configuration load). One corrupt row therefore
+/// defers only this endpoint's queued work instead of aborting the
+/// caller's dispatch scan; a store too dead to write still fails at
+/// the caller's own deferral apply, keeping the scan's per-item versus
+/// infrastructure distinction.
+pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str, limit: u32) -> bool {
+    if limit == 0 {
+        return true;
+    }
     // The endpoint-scoped read is one query, not a per-binding
     // transaction: a missing or unmappable placement comes back as a
     // same-endpoint candidate so the probe fails closed rather than
@@ -135,6 +147,7 @@ pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str) -
                 .push(op);
         }
     }
+    let mut occupied = 0u64;
     for binding in &bindings {
         if binding.request_id == excluding {
             continue;
@@ -147,7 +160,7 @@ pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str) -
             return true;
         };
         if slot_holds_writer(ops, &fields.bound_incarnation_id) {
-            return true;
+            occupied += 1;
         }
     }
     let Ok(runs) = tx.live_verification_runs() else {
@@ -158,10 +171,10 @@ pub fn remote_slot_busy(tx: &dyn ReadView, endpoint_id: &str, excluding: &str) -
             continue;
         }
         if run_holds_execution_slot(&run) {
-            return true;
+            occupied += 1;
         }
     }
-    false
+    occupied >= u64::from(limit)
 }
 
 /// Whether one peer binding's recorded operations hold the endpoint's
@@ -202,6 +215,8 @@ pub fn slot_holds_writer(ops: &[ExecutorOperation], bound_incarnation_id: &str) 
 #[allow(dead_code)]
 struct RunSlotDetail {
     prepared_id: Option<String>,
+    max_concurrent_invocations: Option<u32>,
+    pending_start_command_body: Option<String>,
     stop_receipt: Option<String>,
     collection_id: Option<String>,
     op_counts: std::collections::BTreeMap<String, u64>,
@@ -216,6 +231,135 @@ struct RunSlotDetail {
     limits: Option<ExecutorLimits>,
     prepare_deadline_unix_seconds: Option<i64>,
     refused_before_remote_start: bool,
+    queue_seq: Option<i64>,
+    queued_unix_seconds: Option<i64>,
+    ready_unix_seconds: Option<i64>,
+    slot_acquired_unix_seconds: Option<i64>,
+    slot_released_unix_seconds: Option<i64>,
+    queue_wait_unix_seconds: Option<i64>,
+    service_unix_seconds: Option<i64>,
+    wait_reason: Option<String>,
+    queue_position: Option<u64>,
+    start_outcome_unproven: bool,
+    start_admission_refused: bool,
+    subject_produced: Option<String>,
+    subject_argv_digests: Vec<String>,
+    stop_fenced: bool,
+    stop_observe_attempted: bool,
+    stale_terminal_results: std::collections::BTreeMap<String, String>,
+}
+
+/// The verification queue / slot timing the run detail carries, read
+/// through the same fail-closed decode the slot probe uses. A run
+/// whose detail cannot decode yields no timing rather than fabricated
+/// metrics; the slot-holding decision still fails closed through
+/// [`run_holds_execution_slot`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerificationRunMetrics {
+    pub queue_seq: Option<i64>,
+    pub queued_unix_seconds: Option<i64>,
+    pub ready_unix_seconds: Option<i64>,
+    pub slot_acquired_unix_seconds: Option<i64>,
+    pub slot_released_unix_seconds: Option<i64>,
+    pub queue_wait_unix_seconds: Option<i64>,
+    pub service_unix_seconds: Option<i64>,
+    pub wait_reason: Option<String>,
+    pub queue_position: Option<u64>,
+    pub start_ops: u64,
+    pub start_outcome_unproven: bool,
+    pub start_admission_refused: bool,
+    pub stop_fenced: bool,
+    pub failure_reason: Option<String>,
+}
+
+/// Decode one run's queue/slot metrics from its durable detail — the
+/// readable mirror of the owning `remote_verify::RunDetail`, never a
+/// mutation path. A corrupt detail reads as an empty metric record so
+/// the capacity projection cannot fabricate timing it never recorded.
+pub fn verification_run_metrics(run: &VerificationRunRecord) -> VerificationRunMetrics {
+    let detail = run
+        .detail
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<RunSlotDetail>(raw).ok());
+    match detail {
+        Some(detail) => VerificationRunMetrics {
+            queue_seq: detail.queue_seq,
+            queued_unix_seconds: detail.queued_unix_seconds,
+            ready_unix_seconds: detail.ready_unix_seconds,
+            slot_acquired_unix_seconds: detail.slot_acquired_unix_seconds,
+            slot_released_unix_seconds: detail.slot_released_unix_seconds,
+            queue_wait_unix_seconds: detail.queue_wait_unix_seconds,
+            service_unix_seconds: detail.service_unix_seconds,
+            wait_reason: detail.wait_reason.clone(),
+            queue_position: detail.queue_position,
+            start_ops: detail
+                .op_counts
+                .get(OperationKind::Start.as_str())
+                .copied()
+                .unwrap_or(0),
+            start_outcome_unproven: detail.start_outcome_unproven,
+            start_admission_refused: detail.start_admission_refused,
+            stop_fenced: detail.stop_fenced,
+            failure_reason: detail.note.clone(),
+        },
+        None => VerificationRunMetrics::default(),
+    }
+}
+
+/// Why a live verification run's artifact subject cannot be driven —
+/// the single read-only driveability predicate shared by the capacity
+/// projection's wedge classification and the remote-verify FIFO queue
+/// audit. A driveable handoff needs the handoff row, invocation,
+/// execution, Work, request and the request's bound spec; a driveable
+/// adopted head needs an adopted provenance row under an
+/// adopted/change-bound Work with its approved spec and matching
+/// artifact prefix. `None` means the subject is driveable.
+pub fn verification_subject_orphan_reason(
+    tx: &dyn ReadView,
+    artifact_id: &str,
+) -> Result<Option<&'static str>, crate::store::StoreError> {
+    match tx.artifact_handoff(artifact_id)? {
+        Some(handoff) => match tx.invocation_for_request(&handoff.request_id)? {
+            None => Ok(Some("missing_invocation_subject")),
+            Some(invocation) => match tx.execution(&invocation.execution_id)? {
+                None => Ok(Some("missing_execution_subject")),
+                Some(execution) => match tx.work(&execution.work_id)? {
+                    None => Ok(Some("missing_work_subject")),
+                    Some(work) => match tx.request(&invocation.request_id)? {
+                        None => Ok(Some("missing_request_subject")),
+                        Some(request) => {
+                            if tx.spec(&work.id, Some(request.spec_revision))?.is_some() {
+                                Ok(None)
+                            } else {
+                                Ok(Some("missing_spec_subject"))
+                            }
+                        }
+                    },
+                },
+            },
+        },
+        None => match tx.adopted_artifact(artifact_id)? {
+            Some(adopted) => match tx.work(&adopted.work_id)? {
+                None => Ok(Some("missing_adopted_work_subject")),
+                Some(work) => {
+                    if work.provenance != WorkProvenance::Adopted && work.change_binding.is_none() {
+                        Ok(Some("non_adopted_work_subject"))
+                    } else if artifact_id
+                        .starts_with(&format!("{ADOPTED_ARTIFACT_PREFIX}{}/", work.id.0))
+                    {
+                        if tx.spec(&work.id, Some(work.approved_spec))?.is_some() {
+                            Ok(None)
+                        } else {
+                            Ok(Some("missing_adopted_spec"))
+                        }
+                    } else {
+                        Ok(Some("adopted_work_mismatch"))
+                    }
+                }
+            },
+            None => Ok(Some("missing_artifact_subject")),
+        },
+    }
 }
 
 /// Whether the run's endpoint request record may still hold the
@@ -242,12 +386,33 @@ pub fn run_holds_execution_slot(run: &VerificationRunRecord) -> bool {
         },
         "prepared" => match detail {
             Some(Some(detail)) => {
-                detail
+                // Mirror the drive's prepared-ledger fail-closed rule
+                // (#891): a detail with no recorded prepare ordinal
+                // cannot prove what the run spent, so an empty `{}` or
+                // `{"op_counts":{}}` shape holds the endpoint slot
+                // regardless of start flags. A proven ledger holds no
+                // slot when no start was spent, or when the last start
+                // received the endpoint's verified `limit_exceeded`
+                // transient backpressure answer (it admitted no
+                // writer). Any other spent/unreceipted start fails
+                // closed.
+                let prepare_proven = detail
                     .op_counts
-                    .get(OperationKind::Start.as_str())
+                    .get(OperationKind::Prepare.as_str())
                     .copied()
                     .unwrap_or(0)
-                    > 0
+                    > 0;
+                if !prepare_proven {
+                    true
+                } else {
+                    detail
+                        .op_counts
+                        .get(OperationKind::Start.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+                        && !detail.start_admission_refused
+                }
             }
             _ => true,
         },
@@ -255,17 +420,29 @@ pub fn run_holds_execution_slot(run: &VerificationRunRecord) -> bool {
     }
 }
 
-/// A `start` answer `refused`/`limit_exceeded` is the slot's transient
-/// backpressure (docs/remote-executor.md §2.3), never the operation's
-/// verdict: neither ledger stores it — the endpoint leaves the
-/// operation unanswered too — so the next replay re-runs admission
-/// under the same start identity instead of replaying a busy answer
-/// the request could never outlive (`executor_one_start` admits
-/// exactly one start record per request).
+/// The execution-slot bound one verification run sealed at mint —
+/// the same mint-time seal the verify drive reads (#696), or the
+/// documented single-slot default for a pre-#696 or undecodable
+/// record.
+pub fn run_max_concurrent_invocations(run: &VerificationRunRecord) -> u32 {
+    run.detail
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<RunSlotDetail>(raw).ok())
+        .and_then(|detail| detail.max_concurrent_invocations)
+        .unwrap_or(1)
+}
+
+/// A `start` answer `refused`/`limit_exceeded` scoped to the
+/// execution-slot bound is the slot's transient backpressure
+/// (docs/remote-executor.md §2.3), never the operation's verdict:
+/// neither ledger stores it — the endpoint leaves the operation
+/// unanswered too — so the next replay re-runs admission under the
+/// same start identity instead of replaying a busy answer the request
+/// could never outlive (`executor_one_start` admits exactly one start
+/// record per request). A `limit_exceeded` naming any other bound is a
+/// durable verdict — both ledgers store and replay it (contract §4).
 pub fn transient_admission_refusal(kind: OperationKind, receipt: &ExecutorReceiptV1) -> bool {
-    kind == OperationKind::Start
-        && receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
-        && receipt.result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+    kind == OperationKind::Start && crate::executor::receipt_is_slot_saturation(receipt)
 }
 
 /// The `refused` reasons that prove the start never ran — under any

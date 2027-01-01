@@ -10,9 +10,9 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
-    ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteCheckRun,
-    RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview, RemoteReviewFinding,
-    RemoteReviewThread, RemoteThreadComment, RepositoryPermissions,
+    ApiError, DeadlineCut, GitHubApi, PermissionEvidence, PullState, ReadyAttribution,
+    RemoteCheckRun, RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview,
+    RemoteReviewFinding, RemoteReviewThread, RemoteThreadComment, RepositoryPermissions,
 };
 use workloop_github::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
@@ -89,6 +89,18 @@ pub struct InMemoryGitHub {
     checks: Vec<(String, RemoteCheckRun)>,
     /// `(repository, change id)` → reviews, oldest first.
     reviews: BTreeMap<(String, String), Vec<RemoteReview>>,
+    /// `review id` → the inline review comments attached to that review
+    /// on the same POST (#904).
+    review_comments: BTreeMap<String, Vec<workloop_core::publication::InlineReviewComment>>,
+    /// Test control: override the inline comments stored as review
+    /// findings for the next published review — models a host that
+    /// drops/mutates comments although the POST succeeded (#904).
+    tamper_next_published_review_comments:
+        Option<Vec<workloop_core::publication::InlineReviewComment>>,
+    /// Test control: move the pull head to this revision right after
+    /// the next `publish_review` refusal — models a head move between
+    /// the refused inline POST and the degraded retry (#904).
+    move_head_after_publish_refusal: Option<String>,
     /// `thread id` → the stored review thread: identity, owning
     /// change, resolution state, and its comments (marker envelope
     /// included in `body`, as the wire stores it). Thread identities
@@ -523,6 +535,21 @@ impl InMemoryGitHub {
         commit_sha: &str,
         author: &str,
     ) {
+        self.seed_review_with_body(repository, change_id, review_id, commit_sha, author, "");
+    }
+
+    /// Test control: seed a non-blocking review carrying `body` — e.g.
+    /// an own verdict-publication review the poll must not ingest as
+    /// independent review evidence.
+    pub fn seed_review_with_body(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &str,
+        review_id: &str,
+        commit_sha: &str,
+        author: &str,
+        body: &str,
+    ) {
         self.reviews
             .entry((repository.to_string(), change_id.to_string()))
             .or_default()
@@ -530,7 +557,7 @@ impl InMemoryGitHub {
                 review_id: review_id.to_string(),
                 commit_sha: commit_sha.to_string(),
                 author: author.to_string(),
-                body: String::new(),
+                body: body.to_string(),
                 changes_requested: false,
             });
     }
@@ -585,9 +612,75 @@ impl InMemoryGitHub {
                 finding_id,
                 review_id: review_id.to_string(),
                 commit_sha: commit_sha.to_string(),
+                path: None,
+                line: None,
+                is_reply: false,
                 body: body.to_string(),
             },
         ));
+    }
+
+    /// Test control: store `comments` as the review findings for the
+    /// next published review instead of the POSTed comments — models a
+    /// host that drops or mutates attached inline comments (#904).
+    pub fn tamper_next_published_review_comments(
+        &mut self,
+        comments: Vec<workloop_core::publication::InlineReviewComment>,
+    ) {
+        self.tamper_next_published_review_comments = Some(comments);
+    }
+
+    /// Test control: seed one inline review finding with its anchor
+    /// path/line — the observed inline comment payload a review carries
+    /// (#904).
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_review_finding_at(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &str,
+        review_id: &str,
+        commit_sha: &str,
+        path: &str,
+        line: u64,
+        body: &str,
+    ) {
+        self.seed_review_finding(repository, change_id, review_id, commit_sha, body);
+        if let Some((_, _, finding)) = self.findings.iter_mut().rev().find(|(_, change, f)| {
+            change == change_id && f.review_id == review_id && f.body == body
+        }) {
+            finding.path = Some(path.to_string());
+            finding.line = Some(line);
+        }
+    }
+
+    /// Test control: seed one review-thread reply (`is_reply = true`)
+    /// attached to `review_id` — observed inline comments must ignore it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_review_reply_at(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &str,
+        review_id: &str,
+        commit_sha: &str,
+        path: &str,
+        line: u64,
+        body: &str,
+    ) {
+        self.seed_review_finding_at(
+            repository, change_id, review_id, commit_sha, path, line, body,
+        );
+        if let Some((_, _, finding)) = self.findings.iter_mut().rev().find(|(_, change, f)| {
+            change == change_id && f.review_id == review_id && f.body == body
+        }) {
+            finding.is_reply = true;
+        }
+    }
+
+    /// Test control: move the pull head right after the next
+    /// `publish_review` refusal (between inline POST refusal and the
+    /// degraded body-only retry).
+    pub fn move_head_after_next_publish_refusal(&mut self, new_head: &str) {
+        self.move_head_after_publish_refusal = Some(new_head.to_string());
     }
 
     /// Test control: the next call of `operation` is refused before
@@ -609,6 +702,7 @@ impl InMemoryGitHub {
             operation.to_string(),
             ApiError::Unknown {
                 reason: "response lost".into(),
+                deadline_cut: None,
             },
         );
     }
@@ -621,7 +715,23 @@ impl InMemoryGitHub {
             operation.to_string(),
             ApiError::Unknown {
                 reason: reason.to_string(),
+                deadline_cut: None,
             },
+        );
+    }
+
+    /// Test control: like `lose_response_with` but the lost call is
+    /// classified as a transport deadline cut under `cut` — the
+    /// structured cause the real transport reports (#881). One-shot.
+    pub fn lose_response_with_deadline_cut(
+        &mut self,
+        operation: &str,
+        reason: &str,
+        cut: DeadlineCut,
+    ) {
+        self.lost.insert(
+            operation.to_string(),
+            ApiError::deadline_cut(reason.to_string(), cut),
         );
     }
 
@@ -633,6 +743,7 @@ impl InMemoryGitHub {
             operation.to_string(),
             ApiError::Unknown {
                 reason: "request lost before the effect".into(),
+                deadline_cut: None,
             },
         );
     }
@@ -674,6 +785,14 @@ impl InMemoryGitHub {
 
     fn pull_key(repository: &RepositoryRef, change_id: &ChangeRequestId) -> (String, String) {
         (repository.to_string(), change_id.as_str().to_string())
+    }
+
+    /// Test control: the inline review comments stored with `review_id`.
+    pub fn stored_review_comments(
+        &self,
+        review_id: &str,
+    ) -> Option<&[workloop_core::publication::InlineReviewComment]> {
+        self.review_comments.get(review_id).map(Vec::as_slice)
     }
 }
 
@@ -1212,6 +1331,9 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
     ) -> Result<Vec<RemoteReviewFinding>, ApiError> {
+        if let Some(err) = self.take_refusal("review_findings") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("review_findings") {
             return Err(err);
         }
@@ -1230,11 +1352,20 @@ impl GitHubApi for InMemoryGitHub {
         change_id: &ChangeRequestId,
         head: &str,
         body: &str,
+        comments: &[workloop_core::publication::InlineReviewComment],
     ) -> Result<RemoteReview, ApiError> {
-        if let Some(err) = self.take_refusal("publish_review") {
+        if let Some(err) = self.take_later("publish_review") {
             return Err(err);
         }
         let key = Self::pull_key(repository, change_id);
+        if let Some(err) = self.take_refusal("publish_review") {
+            if let Some(new_head) = self.move_head_after_publish_refusal.take()
+                && let Some(pull) = self.pulls.get_mut(&key)
+            {
+                pull.head_sha = new_head;
+            }
+            return Err(err);
+        }
         if !self.pulls.contains_key(&key) {
             return Err(ApiError::Refused {
                 reason: "pull request not found".into(),
@@ -1251,6 +1382,27 @@ impl GitHubApi for InMemoryGitHub {
             body: body.to_string(),
             changes_requested: false,
         };
+        self.review_comments
+            .insert(stored.review_id.clone(), comments.to_vec());
+        let observed = self
+            .tamper_next_published_review_comments
+            .take()
+            .unwrap_or_else(|| comments.to_vec());
+        for (index, comment) in observed.iter().enumerate() {
+            self.findings.push((
+                repository.to_string(),
+                change_id.to_string(),
+                RemoteReviewFinding {
+                    finding_id: format!("rf-{}-{}", stored.review_id, index + 1),
+                    review_id: stored.review_id.clone(),
+                    commit_sha: head.to_string(),
+                    path: Some(comment.path.clone()),
+                    line: Some(comment.line),
+                    is_reply: false,
+                    body: comment.body.clone(),
+                },
+            ));
+        }
         self.reviews.entry(key).or_default().push(stored.clone());
         self.writes
             .push(format!("publish_review_feedback:{repository}:{change_id}"));

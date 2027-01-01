@@ -1125,9 +1125,10 @@ fn cancel_noop_reports_the_current_version() {
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("n1"), NOW).unwrap());
     force_state(&store, &e1, ExecutionState::Stopping);
-    // A failure stop already in flight retains its recorded cause: the
-    // contract's idempotent no-op covers only this and the repeat
-    // `desired=cancel` case — a repair-pause desire is overridden
+    // A failure stop already in flight retains its recorded cause; the
+    // first operator cancel still records durable Work-level terminal
+    // intent (#910), and a repeat cancel is the idempotent no-op that
+    // reports the stored version — a repair-pause desire is overridden
     // instead (see cancel_during_repair_stop_* below).
     let mut stopping = read_execution(&store, &e1);
     stopping.desired_action = Some(DesiredAction::Fail);
@@ -1138,14 +1139,41 @@ fn cancel_noop_reports_the_current_version() {
             expected_state: ExecutionState::Stopping,
         }],
     );
-    let d = handle_command(
+    let first = handle_command(
         &store,
         &config(),
         &req(
             "n2",
             CommandBody::Cancel {
-                work_id,
+                work_id: work_id.clone(),
                 expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match first {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(
+                work_version,
+                Some(2),
+                "the first cancel records terminal intent and advances the version"
+            );
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let stored = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(stored.version, 2);
+    assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "n3",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 2,
                 execution_id: None,
             },
         ),
@@ -1156,7 +1184,7 @@ fn cancel_noop_reports_the_current_version() {
         CommandDecision::Accepted { work_version, .. } => {
             assert_eq!(
                 work_version,
-                Some(1),
+                Some(2),
                 "an accepted no-op carries no new version"
             );
         }
@@ -2377,6 +2405,41 @@ fn config_with_reviewer() -> WorkloopConfig {
         credential_ref: CredentialRef::trusted("cred-review"),
     });
     cfg
+}
+
+/// The adapter-generated complete-empty stream fact
+/// (`source = "github.reviews"`, zero occurrences) is the complete-empty
+/// round for the examined head even with a bound reviewer identity;
+/// foreign non-empty review sources still never seal.
+#[test]
+fn an_empty_review_stream_round_seals_for_the_bound_reviewer_actor() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config_with_reviewer();
+    let (w, _e) =
+        accepted_with_execution(&handle_command(&store, &cfg, &submit("revempty"), NOW).unwrap());
+    workloop_core::work::handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target("head-1"),
+                source: "github.reviews".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let rounds = store.transact(|tx| tx.rounds_for_work(&w)).unwrap();
+    assert_eq!(rounds.len(), 1, "the complete-empty stream seals the round");
+    assert_eq!(rounds[0].completeness, "complete");
+    assert_eq!(rounds[0].source, "github.reviews");
 }
 
 /// S-5 (#149): the review lane binds the configured reviewer App
@@ -4456,11 +4519,14 @@ fn a_cancelled_paused_execution_releases_its_capacity_slot() {
 }
 
 /// #710: cancelling while `paused` deliberately does NOT fold the open
-/// pause span — the terminal row keeps `paused_since` recorded and
-/// `paused_seconds_total` untouched, mirroring `human_wait_seconds_total`
-/// (which is likewise not charged on cancel). A cancelled row is never
-/// swept, so the open marker can never leak into a later active-time
-/// check.
+/// pause span on the Execution row — the terminal row keeps
+/// `paused_since` recorded and `paused_seconds_total` untouched. A
+/// cancelled row is never swept, so the open marker can never leak into
+/// a later active-time check. The Work-side ledger closes differently
+/// (#831): the wait the span recorded was human-decision waiting, and
+/// `cancelled` ends it — the same commit folds the span into
+/// `human_wait_seconds_total` and opens the execution-less wait marker,
+/// since nothing remains that could still mint a successor.
 #[test]
 fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -4472,7 +4538,7 @@ fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
             &req(
                 "cpn2",
                 CommandBody::Cancel {
-                    work_id,
+                    work_id: work_id.clone(),
                     expected_work_version: 1,
                     execution_id: None,
                 },
@@ -4490,7 +4556,23 @@ fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
     );
     assert_eq!(
         e.paused_seconds_total, 0,
-        "cancel does not fold the pause span"
+        "cancel does not fold the pause span on the Execution row"
+    );
+    // The Work-side ledger closes what the row leaves open: the ended
+    // pause span joins human-decision waiting and the execution-less
+    // wait marker opens at the settle instant (#831).
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total, 3600,
+        "the ended pause span folds into human wait at cancel"
+    );
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW + 3600),
+        "nothing left to act — the execution-less wait opens"
     );
     // A terminal row is never re-evaluated: sweeping past the wall
     // deadline leaves it cancelled, not failed.
@@ -5237,6 +5319,80 @@ fn sweep_pauses_a_waiting_execution_with_undispositioned_findings() {
     );
 }
 
+/// Finding (work.rs:13934 / 17953): a legacy nonterminal Waiting
+/// Execution under a durably cancelled Work never reaches the sweep's
+/// `maybe_publish` / `assess_completion` paths — it neither pauses on
+/// undispositioned findings nor settles `succeeded`, and mints no host
+/// intents.
+#[test]
+fn sweep_skips_publish_and_completion_for_a_cancelled_works_legacy_waiting_execution() {
+    // (a) The findings gate in maybe_publish must not pause the legacy
+    // Waiting Execution under a cancelled Work.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &work_id);
+    sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "a cancelled Work's legacy Waiting Execution is not paused: {e:?}"
+    );
+    assert_eq!(
+        e.pause_reason, None,
+        "the sweep mints no repair pause on a cancelled Work"
+    );
+
+    // (b) Evidence complete off-path must not settle it `succeeded`.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw2"), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(&store, &w, &e1, "cw2");
+    record_unassessed_observation(&store, &w, positive_assessment("sha-1"));
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the completion evidence is ready before the Work is marked cancelled"
+    );
+    mark_work_cancelled(&store, &w);
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        report.completed, 0,
+        "the cancelled Work's legacy Execution never completes: {report:?}"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the cancelled Work's legacy Waiting Execution stays waiting: {e:?}"
+    );
+    assert!(
+        e.outcome.is_none(),
+        "no completion outcome is recorded on the cancelled Work"
+    );
+}
+
+/// Simulate the v45 upgrade backfill on an existing Work: durable
+/// operator terminal intent without running `cancel` on the legacy
+/// nonterminal Execution.
+fn mark_work_cancelled(store: &SqliteStore, work_id: &WorkId) {
+    store
+        .transact(|tx| {
+            let mut work = tx.work(work_id)?.expect("work exists");
+            let expected = work.version;
+            let seq = tx.alloc_seq()?;
+            work.version += 1;
+            work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            work.terminal_intent_seq = Some(seq);
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+}
+
 /// #574/G25 on the shape CV-1 hit it: the adopted Work's diff target
 /// resolves through its recorded binding — `applied_opened_change`
 /// returns the binding pair without an open receipt, and the head
@@ -5659,11 +5815,16 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
                 expected_work_version,
                 ..
             }
+            | CommandBody::ExtendTransportBudget {
+                expected_work_version,
+                ..
+            }
             | CommandBody::Cancel {
                 expected_work_version,
                 ..
             } => *expected_work_version = 99,
             CommandBody::Acknowledge { attention_id, .. } => *attention_id = "att-other".into(),
+            CommandBody::AcknowledgeMany { reason, .. } => *reason = Some("other_reason".into()),
             CommandBody::JudgeFindings { decisions, .. } => decisions.push(FindingDecision {
                 occurrence_id: "occ-other".into(),
                 choice: FindingChoice::Wait,
@@ -5800,6 +5961,24 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
     }
     {
         let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-ackmany-seed"), NOW).unwrap(),
+        );
+        // A paused Execution derives an open Attention the class
+        // sweep retires.
+        force_state(&store, &e1, ExecutionState::Paused);
+        let (original, mutant) = pair(req(
+            "mx-ackmany",
+            CommandBody::AcknowledgeMany {
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
+                reason: Some("paused_judgment".into()),
+            },
+        ));
+        cases.push(("acknowledge_many", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
         let (work_id, _) = accepted_with_execution(
             &handle_command(&store, &config(), &submit("mx-judge-seed"), NOW).unwrap(),
         );
@@ -5860,10 +6039,24 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
     }
     {
         let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, _) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-extend-transport-seed"), NOW).unwrap(),
+        );
+        let (original, mutant) = pair(extend_transport_budget(
+            "mx-extend-transport",
+            &work_id,
+            1,
+            2,
+            "reason",
+        ));
+        cases.push(("extend_transport_budget", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
         let (original, mutant) = pair(adopt("mx-adopt", 'a', "cr-1"));
         cases.push(("adopt", store, original, mutant));
     }
-    assert_eq!(cases.len(), 12, "one case per CommandBody kind");
+    assert_eq!(cases.len(), 14, "one case per CommandBody kind");
 
     for (label, store, original, mutant) in cases {
         let first = handle_command(&store, &config(), &original, NOW).unwrap();
@@ -6081,9 +6274,10 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
         "the unattempted write is tombstoned with the cancel decision"
     );
     // The window the override creates: between the recorded cancel and
-    // writer-stop proof the Execution is still `stopping`. A due
-    // recovery pass must hold the pause's requeue schedule — firing it
-    // mid-stop would be the same leak class this fix closes.
+    // writer-stop proof the Execution is still `stopping`, but the Work
+    // is durably cancelled (#910). A due recovery pass retires the
+    // pause's requeue schedule as `work_cancelled` instead of firing it
+    // mid-stop or holding it pending forever.
     fire_due_recovery(&store, NOW);
     let held = store
         .transact(|tx| {
@@ -6091,19 +6285,22 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
                 .recovery_intents()?
                 .into_iter()
                 .find(|i| i.intent_id == "ri-rs")
-                .map(|i| i.state))
+                .map(|i| (i.state, i.retirement_reason)))
         })
         .unwrap()
         .expect("recovery intent exists");
     assert_eq!(
         held,
-        RecoveryIntentState::Pending,
-        "the stopping window holds the requeue intent"
+        (
+            RecoveryIntentState::Retired,
+            Some("work_cancelled".to_string())
+        ),
+        "a cancelled Work retires the due requeue intent"
     );
     assert_eq!(
         read_execution(&store, &e1).state,
         ExecutionState::Stopping,
-        "a held recovery pass does not disturb the in-flight stop"
+        "retiring the due intent does not disturb the in-flight stop"
     );
     // Writer-stop proof lands the recorded desire — `cancelled`, never
     // `paused` holding live writes.
@@ -6157,14 +6354,13 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
         .expect("recovery intent exists");
     assert_eq!(intent.state, RecoveryIntentState::Retired);
 }
-/// Contract: a cancel accepted while the Execution is `stopping` under
-/// a recorded `fail` desire is an idempotent no-op — the failure cause
-/// is retained and the stop continues (lifecycle.md). `pending` writes
-/// stay live until the terminal record: the drain's gate refuses them
-/// under the non-live parent, so the writer-gone settle retires them
-/// in the same commit rather than draining them (#453).
+/// Contract (#910): a cancel accepted while the Execution is `stopping`
+/// under a recorded `fail` desire records durable Work-level terminal
+/// intent and retires `pending` writes with the decision, while the
+/// recorded failure cause is retained and the stop continues
+/// (lifecycle.md). A repeat cancel is then an idempotent no-op.
 #[test]
-fn cancel_during_fail_stop_is_idempotent_noop() {
+fn cancel_during_fail_stop_records_intent_and_retires_pending() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("fs1"), NOW).unwrap());
@@ -6219,11 +6415,11 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         CommandDecision::Accepted { work_version, .. } => {
             assert_eq!(
                 *work_version,
-                Some(1),
-                "an idempotent no-op reports the stored version"
+                Some(2),
+                "the first operator cancel records intent and the new version"
             );
         }
-        other => panic!("expected accepted no-op, got {other:?}"),
+        other => panic!("expected accepted, got {other:?}"),
     }
     let e = read_execution(&store, &e1);
     assert_eq!(
@@ -6231,15 +6427,9 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         Some(DesiredAction::Fail),
         "the recorded failure cause is retained"
     );
-    assert_eq!(
-        store
-            .transact(|tx| tx.work(&work_id))
-            .unwrap()
-            .unwrap()
-            .version,
-        1,
-        "a no-op produced no version bump"
-    );
+    let stored = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(stored.version, 2);
+    assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
     let status = store
         .transact(|tx| {
             Ok(tx
@@ -6252,9 +6442,35 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         .expect("intent exists");
     assert_eq!(
         status,
-        HostActionStatus::Pending,
-        "outstanding effects drain before the terminal record under desired=fail"
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the cancel decision retires unattempted writes with the terminal intent"
     );
+    let repeat = handle_command(
+        &store,
+        &config(),
+        &req(
+            "fs3",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 2,
+                execution_id: None,
+            },
+        ),
+        NOW + 100,
+    )
+    .unwrap();
+    match repeat {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(
+                work_version,
+                Some(2),
+                "a repeat cancel is the idempotent no-op at the stored version"
+            );
+        }
+        other => panic!("expected accepted no-op, got {other:?}"),
+    }
 }
 /// Regression (#453 verdict): a `pending` intent under a `stopping`
 /// Execution with a recorded `fail` desire can never be attempted —
@@ -6391,6 +6607,241 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
         "the failed settle releases the Work's issue claims"
     );
 }
+
+/// #864 fixture: a submitted Work (no request minted) with one
+/// writerless `stopping` Execution holding its slot, both reservations
+/// and one issue claim.
+fn writerless_stopping_fixture(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(store, &config(), &submit(key), NOW).unwrap());
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    let mut effects = vec![Effect::ClaimSlot {
+        execution_id: e1.clone(),
+    }];
+    for resource in workloop_core::work::work_resources(&work) {
+        effects.push(Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: resource.key(),
+                resource,
+                holder: ReservationHolder::Execution {
+                    execution_id: e1.clone(),
+                },
+                expires_at_unix_seconds: None,
+            },
+        });
+    }
+    effects.push(Effect::InsertIssueClaims {
+        work_id: work_id.clone(),
+        issues: vec![issue(864)],
+    });
+    let mut parked = read_execution(store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    effects.push(Effect::UpdateExecution {
+        execution: parked,
+        expected_state: from,
+    });
+    apply_effects(store, &effects);
+    (work_id, e1)
+}
+
+/// #864: the sweep is the level-triggered owner of the writerless stop:
+/// a `stopping` Execution with no request or Invocation row settles
+/// `failed` under its recorded stop_cause, releases its slot,
+/// reservations and claim, and a following sweep finds no stopping row.
+#[test]
+fn writerless_stopping_execution_settles_on_sweep_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) = writerless_stopping_fixture(&store, "wl864");
+    assert!(
+        store
+            .transact(|tx| tx.requests_for_execution(&e1))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&e1))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    assert_eq!(store.transact(|tx| tx.reservations()).unwrap().len(), 2);
+    assert!(
+        store
+            .transact(|tx| tx.issue_claim(&issue(864)))
+            .unwrap()
+            .is_some()
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.terminal_failures, 1, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        e.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("automatic_time_exhausted")
+    );
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+    assert!(store.transact(|tx| tx.reservations()).unwrap().is_empty());
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(864))).unwrap(),
+        None
+    );
+
+    let next = sweep(&store, &config(), NOW + 1).unwrap();
+    assert_eq!(
+        next.examined, 0,
+        "the terminal row is no longer listed: {next:?}"
+    );
+    assert_eq!(next.terminal_failures, 0);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+}
+
+/// #864/INV-003: the writerless settle still defers on a blocking outbox
+/// obligation — an `unknown` host action keeps a zero-row stopping
+/// Execution in `stopping` with its slot, reservations and claim held.
+#[test]
+fn writerless_stopping_settles_defer_on_blocking_outbox_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = writerless_stopping_fixture(&store, "wl864out");
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-wl864-unknown".into(),
+                work_id,
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: "work/wl864".into(),
+                    produced: rev("produced-wl864"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Unknown {
+                    reason: "transport lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Stopping);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    assert_eq!(store.transact(|tx| tx.reservations()).unwrap().len(), 2);
+    assert!(
+        store
+            .transact(|tx| tx.issue_claim(&issue(864)))
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// #864 guard: an Invocation row — even with no request row — is a
+/// writer record, so the writerless sweep settle must skip it and keep
+/// the stopping Execution and its slot held.
+#[test]
+fn stopping_with_unresolved_writer_is_not_settled_by_sweep_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("wl864inv"), NOW).unwrap(),
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-wl864"),
+        }],
+    );
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    assert!(
+        store
+            .transact(|tx| tx.requests_for_execution(&e1))
+            .unwrap()
+            .is_empty(),
+        "the fixture has no request row"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&e1))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Stopping);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+}
+
+/// #864 data finding: a terminal writerless settle must clear a stale
+/// deferral row exactly like `fail_terminal` and the other terminal
+/// settles — a terminal Execution is never a deferred one, and the
+/// capacity Query must not keep surfacing the old stall explanation.
+#[test]
+fn writerless_terminal_settle_clears_stale_deferral_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) = writerless_stopping_fixture(&store, "wl864def");
+    apply_effects(
+        &store,
+        &[Effect::RecordDeferral {
+            execution_id: e1.clone(),
+            reason: "capacity_exhausted".into(),
+            diagnostic: "stale stall explanation".into(),
+        }],
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e1)
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.terminal_failures, 1, "{report:?}");
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .all(|d| d.execution_id != e1),
+        "a terminal Execution is never a deferred one"
+    );
+}
+
 /// #816: a `fail` stop intent recorded without a cause — a row
 /// predating `stop_cause`, or a `stopping` record that never named one
 /// — still settles `failed`, but the terminal code keeps `stopped`,
@@ -6722,16 +7173,32 @@ fn cancel_during_cancel_stop_is_idempotent_noop() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("cs1"), NOW).unwrap());
-    let mut parked = read_execution(&store, &e1);
-    parked.state = ExecutionState::Stopping;
-    parked.desired_action = Some(DesiredAction::Cancel);
-    apply_effects(
+    force_state(&store, &e1, ExecutionState::Running);
+    // The real flow: the first cancel records Work terminal intent and
+    // moves the running Execution to `stopping` with desired `cancel`.
+    let first = handle_command(
         &store,
-        &[Effect::UpdateExecution {
-            execution: parked,
-            expected_state: ExecutionState::Queued,
-        }],
-    );
+        &config(),
+        &req(
+            "cs-first",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match first {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let parked = read_execution(&store, &e1);
+    assert_eq!(parked.state, ExecutionState::Stopping);
+    assert_eq!(parked.desired_action, Some(DesiredAction::Cancel));
     let d = handle_command(
         &store,
         &config(),
@@ -6739,7 +7206,7 @@ fn cancel_during_cancel_stop_is_idempotent_noop() {
             "cs2",
             CommandBody::Cancel {
                 work_id: work_id.clone(),
-                expected_work_version: 1,
+                expected_work_version: 2,
                 execution_id: None,
             },
         ),
@@ -6750,7 +7217,7 @@ fn cancel_during_cancel_stop_is_idempotent_noop() {
         CommandDecision::Accepted { work_version, .. } => {
             assert_eq!(
                 *work_version,
-                Some(1),
+                Some(2),
                 "a repeat cancel is an idempotent no-op"
             );
         }
@@ -7550,6 +8017,129 @@ fn launch_refused_rearms_the_judged_role_for_resume() {
     );
 }
 
+/// #867: a workspace-preparation launch refusal is a pre-spawn
+/// `LaunchRefused`: the Fix role account refunds exactly once, the
+/// charged invocation-attempt counter stays counted, and resume mints
+/// a fresh request id under the re-armed Fix role.
+#[test]
+fn issue_867_workspace_preparation_refusal_refunds_the_fix_account_once_and_mints_a_new_request_id()
+{
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("lr-ws-prep-867"), NOW).unwrap(),
+    );
+    admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    let refused_rid = format!("{}:inv:0", e1.0);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.invocations_used, 1);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w))
+            .unwrap()
+            .unwrap()
+            .fix_invocations_used,
+        1,
+        "admission charged the fix account"
+    );
+
+    let mut inv = recorded_invocation(&e1, "inv-lr-ws-prep-867");
+    inv.role = InvocationRole::Fix;
+    inv.request_id = refused_rid.clone();
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: inv.clone(),
+        }],
+    );
+    abandon_invocation(&store, &inv);
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::LaunchRefused {
+                invocation_id: inv.id.clone(),
+                reason: "workspace preparation refused: missing base: base object is not \
+                         present in the source; refresh failed at fetch_refs: exit 128: \
+                         fatal: origin unreachable"
+                    .into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.invocations_used, 1,
+        "the workspace-preparation refusal keeps the attempt charged"
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w))
+            .unwrap()
+            .unwrap()
+            .fix_invocations_used,
+        0,
+        "the refused Fix attempt refunds its role account"
+    );
+
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let d = handle_command(
+        &store,
+        &config,
+        &req(
+            "lr-ws-prep-867-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 10)?.is_some(),
+                "the resumed Execution readmits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    let reissued = requests
+        .iter()
+        .find(|r| r.request_id != refused_rid)
+        .expect("resume mints a fresh request id");
+    assert_eq!(reissued.role, InvocationRole::Fix);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.invocations_used, 2,
+        "the resumed attempt gets a fresh request id and charges a new attempt"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w))
+            .unwrap()
+            .unwrap()
+            .fix_invocations_used,
+        1,
+        "the re-issued dispatch charges the refunded account exactly once"
+    );
+}
+
 /// The same refund for a refused dispatch: the request was minted but
 /// never materialized a body, so its role's charge comes back.
 #[test]
@@ -7912,6 +8502,3621 @@ fn a_stale_launch_refusal_during_a_new_ready_window_never_refunds_twice() {
     assert_eq!(
         usage.fix_invocations_used, 1,
         "a stale refusal never refunds the live attempt's charge"
+    );
+}
+
+/// A Review dispatch refused because the target-branch revision has
+/// not been observed yet waits for the next `branch_state` observation
+/// instead of pausing for an operator decision; repeated admission
+/// while unobserved mints nothing, and the next observation admits a
+/// fresh Review request automatically.
+#[test]
+fn target_unobserved_review_refusal_waits_for_observation() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-wait"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    assert_eq!(read_execution(&store, &e1).review_rounds_used, 1);
+
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    assert_eq!(
+        e.review_rounds_used, 0,
+        "the refused Review attempt refunds its round charge"
+    );
+    assert!(
+        e.repair_prerequisites.is_empty(),
+        "a transient target observation is not an operator decision: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the refused request is consumed and no replacement mints before the observation"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let wait = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "target_observation_wait")
+        .expect("the bounded wait decision is recorded");
+    assert_eq!(wait.execution_id.as_ref(), Some(&e1));
+    assert_eq!(wait.prerequisites, vec![]);
+    let signature: serde_json::Value =
+        serde_json::from_str(wait.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature
+            .get("deadline_unix_seconds")
+            .and_then(|v| v.as_i64()),
+        Some(NOW + config.policy.target_observation_wait_seconds as i64)
+    );
+    assert_eq!(
+        signature.get("branch").and_then(|v| v.as_str()),
+        Some("main")
+    );
+
+    // Any admission attempt while the revision is still unobserved
+    // leaves the wait intact and mints nothing.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 1)?.is_none(),
+                "no Review request mints while the target revision is unobserved"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+
+    // The next source refresh's BranchState observation releases the
+    // wait and admits a fresh Review request without any operator action.
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.waiting_reason, None);
+    assert_eq!(e.next_role, None);
+    assert_eq!(e.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].request_id, format!("{}:inv:1", e1.0));
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_resolved"),
+        "the resolved wait records its closure: {decisions:?}"
+    );
+}
+
+/// The target-observation wait is bounded: if no `branch_state`
+/// observation arrives by the Work's wait deadline, the timed sweep
+/// escalates the Execution to an operator decision.
+#[test]
+fn target_observation_wait_deadline_escalates_to_operator() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-timeout"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+
+    sweep(&store, &config, NOW + 29).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the wait holds inside its deadline"
+    );
+
+    sweep(&store, &config, NOW + 30).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(e.waiting_reason, None, "the timeout clears the wait state");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("target-branch revision")),
+        "the pause names the unobserved target-branch revision: {:?}",
+        e.pause_reason
+    );
+    assert!(
+        store
+            .transact(|tx| Ok(tx.slot_holders()?.is_empty()))
+            .unwrap(),
+        "the timeout pause releases the capacity slot"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "target_observation_timeout"
+                && d.execution_id.as_ref() == Some(&e1)
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the timeout decision records the operator escalation: {decisions:?}"
+    );
+}
+
+/// Finding (work.rs:17763): the sweep's target-observation wait expiry
+/// skips a durably cancelled Work's legacy nonterminal Execution — no
+/// timeout pause, failure, or operator escalation on a cancelled Work.
+#[test]
+fn cancelled_work_legacy_target_observation_wait_does_not_expire_in_sweep() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("cancel-target-wait"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    assert_eq!(
+        read_execution(&store, &e1).waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    mark_work_cancelled(&store, &w);
+
+    sweep(&store, &config, NOW + 30).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the cancelled Work's legacy wait is not paused or failed: {e:?}"
+    );
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "the legacy wait is untouched by expiry"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .all(|d| d.classification != "target_observation_timeout"),
+        "no timeout escalation decision lands on the cancelled Work: {decisions:?}"
+    );
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW + 30))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention resolves")
+    };
+    assert!(
+        views.is_empty(),
+        "the cancelled Work's legacy wait derives no operator Attention: {views:?}"
+    );
+}
+
+/// A huge configured target-observation wait is clamped into the i64
+/// wall-clock domain instead of wrapping negative and expiring at once.
+#[test]
+fn huge_target_observation_wait_seconds_is_clamped_not_wrapped() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = u64::MAX;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "huge-target-wait");
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let wait = decisions
+        .iter()
+        .find(|d| d.classification == "target_observation_wait")
+        .expect("the target-observation wait decision exists");
+    let signature: serde_json::Value =
+        serde_json::from_str(wait.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature
+            .get("deadline_unix_seconds")
+            .and_then(|v| v.as_i64()),
+        Some(i64::MAX),
+        "the deadline clamps to the far-future bound: {signature:?}"
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the clamped far-future wait does not expire: {e:?}"
+    );
+    assert_eq!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+}
+
+/// An old empty-produce re-drive cannot displace a Waiting
+/// Execution's active target-observation wait: the wait and its
+/// decision stay intact instead of requeueing a producing role.
+#[test]
+fn empty_produce_requeue_does_not_displace_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "empty-produce-wait");
+    let mut coding = recorded_invocation(&e1, "empty-produce-wait-coding");
+    coding.state = InvocationState::Done;
+    coding.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: coding.clone(),
+            },
+            Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "empty-produce-wait-coding/artifact.json".into(),
+                    invocation_id: coding.id.clone(),
+                    request_id: coding.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e1.clone(),
+                    base: "base-sha".into(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::Invalid,
+                    invalid_reason: Some("nothing_produced".into()),
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
+            },
+        ],
+    );
+    sweep(&store, &config, NOW + 1).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "the target-observation wait is not displaced by the empty-produce lane: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no producing request is minted past the active target-observation wait"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let latest_wait = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            matches!(
+                d.classification.as_str(),
+                "target_observation_wait"
+                    | "target_observation_resolved"
+                    | "target_observation_timeout"
+                    | "target_observation_superseded"
+            )
+        })
+        .expect("a target-observation decision exists");
+    assert_eq!(
+        latest_wait.classification, "target_observation_wait",
+        "the active wait decision remains open: {decisions:?}"
+    );
+}
+
+/// The assessment path enforces the same wait deadline as the timed
+/// sweep: a post-deadline observation with no target-branch revision
+/// still escalates to the operator pause without any sweep pass.
+#[test]
+fn target_observation_wait_deadline_expires_during_assessment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-assess-timeout"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+
+    // A later observation that still records no target-branch revision
+    // re-runs assessment after the deadline; no sweep is called.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: "main".into(),
+                state: BranchState::Absent,
+            },
+            observed_unix_seconds: NOW + 30,
+        },
+        NOW + 30,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "assessment records the same timeout escalation: {decisions:?}"
+    );
+}
+
+/// A target-branch observation arriving after the wait deadline does
+/// not bypass the bound: the expired wait escalates to the operator
+/// pause instead of admitting the late Review.
+#[test]
+fn target_observation_arriving_after_deadline_still_escalates() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-late-obs"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+
+    emit_branch_state(&store, &w, "r-late", NOW + 31);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a post-deadline observation does not admit a late Review: {e:?}"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "the expired wait still records the timeout decision: {decisions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review request is minted after the wait deadline"
+    );
+}
+
+/// When a target observation resolves the revision but admission is
+/// deferred by another gate (source_check), the wait stays pending
+/// rather than resolving and remains bounded by its timeout.
+#[test]
+fn target_observation_wait_pending_admission_stays_pending() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-sweep-bounds"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    // Force the resolved-time admission onto a non-admitting gate so
+    // the wait stays Pending rather than resolving.
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.expect("work");
+            let expected = work.version;
+            work.source_gate = SourceGate::NeedsCheck;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    sweep(&store, &config, NOW + 2).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "a deferred admission leaves the target-observation wait pending"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_resolved"),
+        "a deferred admission does not resolve the wait: {decisions:?}"
+    );
+    // The pending wait remains bounded: its deadline still escalates.
+    sweep(&store, &config, NOW + 30).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+}
+
+/// A genuine target-head move still keeps the existing
+/// `request.head_stale` refusal and operator pause, and a later
+/// target-branch observation never resumes it automatically.
+#[test]
+fn moved_target_head_refusal_keeps_operator_pause() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-moved"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    emit_branch_state(&store, &w, "r1", NOW + 1);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW + 1,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.head_stale".into(),
+                detail: "the current target head h2 moved past the produced commit h1 \
+                         the workspace pins"
+                    .into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_ne!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_wait"),
+        "a genuine head move never enters the target-observation wait: {decisions:?}"
+    );
+
+    emit_branch_state(&store, &w, "r2", NOW + 3);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a later revision observation does not silently resume the operator hold: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Redelivered refusals never move an already-waiting Execution into
+/// the operator-pause path, and after resolution a stale refusal naming
+/// the old request is ignored rather than pausing the fresh attempt.
+#[test]
+fn redelivered_target_unobserved_refusal_keeps_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-wait-redeliver"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    for (at, code) in [
+        (NOW, "request.target_unobserved"),
+        (NOW + 1, "request.head_stale"),
+    ] {
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::DispatchRefused {
+                    request_id: refused_rid.clone(),
+                    code: code.into(),
+                    detail: "the target-branch revision is not yet observed".into(),
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    }
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+    let waiting = read_execution(&store, &e1);
+    assert_eq!(waiting.state, ExecutionState::Waiting, "{waiting:?}");
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    assert_eq!(waiting.review_rounds_used, 0, "one refund only");
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.classification == "target_observation_wait")
+            .count(),
+        1,
+        "redelivery never opens a second wait: {decisions:?}"
+    );
+
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let resolved = read_execution(&store, &e1);
+    assert_eq!(resolved.state, ExecutionState::Ready, "{resolved:?}");
+    let fresh_rid = format!("{}:inv:1", e1.0);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.request_id == fresh_rid)
+    );
+
+    // A late delivery naming the refused request while the fresh
+    // attempt is Ready must not refund or pause the live attempt.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid,
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e1);
+    assert_eq!(after.state, ExecutionState::Ready, "{after:?}");
+    assert_eq!(after.review_rounds_used, 1);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.request_id == fresh_rid),
+        "the fresh Review request survives the stale redelivery"
+    );
+}
+
+/// A target-bound Fix with the same unobserved revision refuses the new
+/// code too, but non-Review roles keep the existing operator pause.
+#[test]
+fn unobserved_fix_review_refuses_and_keeps_operator_pause() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-fix-unobs"), NOW).unwrap(),
+    );
+    admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    let refused_rid = format!("{}:inv:0", e1.0);
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(usage.fix_invocations_used, 1);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_ne!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(
+        usage.fix_invocations_used, 0,
+        "the refused Fix attempt refunds its charge"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_wait"),
+        "the Fix path never enters the Review target-observation wait: {decisions:?}"
+    );
+}
+
+/// While a Review waits for the target-branch observation, its armed
+/// review arm still owns the head so coverage does not re-arm a
+/// duplicate review or burn the per-change arm bound.
+#[test]
+fn armed_review_stays_outstanding_while_target_observation_waits() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-wait-arm"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+    apply_effects(
+        &store,
+        &[Effect::UpsertReviewArm {
+            arm: workloop_core::arm::ReviewArm {
+                arm_id: "arm-target-wait".into(),
+                change: change(),
+                event_head: rev("h1"),
+                resolved_head: Some(rev("h1")),
+                source: workloop_core::arm::ArmSource::Reconciler,
+                author: None,
+                delivery: None,
+                emitted_at_unix_seconds: Some(NOW),
+                source_branch: None,
+                target_branch: Some("main".into()),
+                base: None,
+                target_revision: None,
+                state: workloop_core::arm::ArmState::Armed,
+                hold_reason: None,
+                bound_work_id: Some(w.clone()),
+                bound_execution_id: Some(e1.clone()),
+                deferred_since_unix_seconds: None,
+                revisit_count: 0,
+                next_revisit_unix_seconds: None,
+                last_head_update_unix_seconds: NOW,
+                recorded_seq: 0,
+                armed_seq: Some(1),
+                armed_execution_id: Some(e1.clone()),
+                armed_request_id: Some(refused_rid),
+                closed_reason: None,
+            },
+            expected_seq: 0,
+        }],
+    );
+    let coverage = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 1,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
+        "the waiting review still covers the head: {coverage:?}"
+    );
+}
+
+fn seed_armed_target_observation_review(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    key: &str,
+) -> (WorkId, ExecutionId) {
+    let (w, e1) =
+        accepted_with_execution(&handle_command(store, config, &submit(key), NOW).unwrap());
+    seed_change(store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+    apply_effects(
+        store,
+        &[Effect::UpsertReviewArm {
+            arm: workloop_core::arm::ReviewArm {
+                arm_id: format!("arm-{key}"),
+                change: change(),
+                event_head: rev("h1"),
+                resolved_head: Some(rev("h1")),
+                source: workloop_core::arm::ArmSource::Reconciler,
+                author: None,
+                delivery: None,
+                emitted_at_unix_seconds: Some(NOW),
+                source_branch: None,
+                target_branch: Some("main".into()),
+                base: None,
+                target_revision: None,
+                state: workloop_core::arm::ArmState::Armed,
+                hold_reason: None,
+                bound_work_id: Some(w.clone()),
+                bound_execution_id: Some(e1.clone()),
+                deferred_since_unix_seconds: None,
+                revisit_count: 0,
+                next_revisit_unix_seconds: None,
+                last_head_update_unix_seconds: NOW,
+                recorded_seq: 0,
+                armed_seq: Some(1),
+                armed_execution_id: Some(e1.clone()),
+                armed_request_id: Some(refused_rid),
+                closed_reason: None,
+            },
+            expected_seq: 0,
+        }],
+    );
+    (w, e1)
+}
+
+/// After the BranchState observation resolves the wait and the fresh
+/// Review request is pending, coverage still treats the same arm as
+/// outstanding while its old request id is consumed.
+#[test]
+fn armed_review_stays_outstanding_after_target_observation_resolution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "resolved-arm");
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.execution_id == e1 && r.role == InvocationRole::Review),
+        "the resolved wait admitted a fresh Review request"
+    );
+    let coverage = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
+        "the freshly admitted Review still covers the head: {coverage:?}"
+    );
+}
+
+/// Once the freshly admitted Review request is consumed and its
+/// Invocation runs, the arm points at that request so coverage still
+/// treats the review as outstanding rather than re-arming a duplicate.
+#[test]
+fn armed_review_stays_outstanding_while_fresh_review_invocation_runs() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "running-arm");
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let fresh = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("resolved wait admitted fresh Review");
+    apply_effects(
+        &store,
+        &[
+            Effect::MarkRequestConsumed {
+                request_id: fresh.request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-fresh-review".into()),
+                    request_id: fresh.request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Running,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    assert_eq!(
+        arms[0].armed_request_id.as_deref(),
+        Some(fresh.request_id.as_str()),
+        "the arm follows the freshly admitted Review request"
+    );
+    assert!(
+        arms[0].recorded_seq > 0,
+        "the arm rebind advances the optimistic version: {}",
+        arms[0].recorded_seq
+    );
+    let coverage = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 3,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
+        "the running fresh Review still covers the head: {coverage:?}"
+    );
+}
+
+/// If the change head moves while waiting for the target-branch
+/// observation, the resolved Review binds the new head: the arm moves
+/// its resolved head and request id together, and coverage no longer
+/// treats the old head as covered by the new Review request.
+#[test]
+fn armed_review_rebinds_to_moved_head_after_target_observation_resolution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "moved-head-arm");
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change(),
+                head: rev("h2"),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "the head move alone does not resolve the target-branch observation wait"
+    );
+    let stale_head_while_waiting = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 1,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(
+            stale_head_while_waiting,
+            workloop_core::coverage::CoverageClass::Covered
+        ),
+        "an arm for the old head does not cover it while the wait will bind the new head: {stale_head_while_waiting:?}"
+    );
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    assert_eq!(
+        arms[0].resolved_head.as_ref(),
+        Some(&rev("h2")),
+        "the arm follows the current target head the fresh Review binds"
+    );
+    let new_head = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h2"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(new_head, workloop_core::coverage::CoverageClass::Covered),
+        "the new head is covered by the fresh Review: {new_head:?}"
+    );
+    let old_head = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(old_head, workloop_core::coverage::CoverageClass::Covered),
+        "the new Review request never covers the old head: {old_head:?}"
+    );
+}
+
+/// An armed arm created from a paused-dispatch vehicle
+/// (`armed_request_id = None`) still rebinds to the fresh Review
+/// request and current target head when the wait resolves.
+#[test]
+fn paused_dispatch_arm_rebinds_to_fresh_review_after_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "paused-vehicle-arm");
+    store
+        .transact(|tx| {
+            let mut arm = tx.arms_for_work(&w)?.into_iter().next().expect("arm");
+            let expected_seq = arm.recorded_seq;
+            arm.recorded_seq = tx.alloc_seq()?;
+            arm.armed_request_id = None;
+            arm.resolved_head = Some(rev("h1"));
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change(),
+                head: rev("h2"),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let fresh_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("fresh Review request")
+        .request_id;
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    assert_eq!(
+        arms[0].armed_request_id.as_deref(),
+        Some(fresh_rid.as_str()),
+        "a paused-dispatch arm with no request id still binds the fresh Review request"
+    );
+    assert_eq!(
+        arms[0].resolved_head.as_ref(),
+        Some(&rev("h2")),
+        "the paused-dispatch arm follows the current target head"
+    );
+    let covered = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h2"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(covered, workloop_core::coverage::CoverageClass::Covered),
+        "the rebound paused-dispatch arm covers the new head: {covered:?}"
+    );
+}
+
+/// Rebind is scoped to the current target's change: an armed arm for a
+/// different change on the same shared Work/Execution is untouched and
+/// cannot claim the fresh Review request as its own coverage.
+#[test]
+fn armed_review_rebind_is_scoped_to_the_current_change() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "multi-change-arm");
+    let other_change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-2"),
+        display_number: Some(2),
+    };
+    apply_effects(
+        &store,
+        &[Effect::UpsertReviewArm {
+            arm: workloop_core::arm::ReviewArm {
+                arm_id: "arm-other-change".into(),
+                change: other_change.clone(),
+                event_head: rev("h1"),
+                resolved_head: Some(rev("h1")),
+                source: workloop_core::arm::ArmSource::Reconciler,
+                author: None,
+                delivery: None,
+                emitted_at_unix_seconds: Some(NOW),
+                source_branch: None,
+                target_branch: Some("main".into()),
+                base: None,
+                target_revision: None,
+                state: workloop_core::arm::ArmState::Armed,
+                hold_reason: None,
+                bound_work_id: Some(w.clone()),
+                bound_execution_id: Some(e1.clone()),
+                deferred_since_unix_seconds: None,
+                revisit_count: 0,
+                next_revisit_unix_seconds: None,
+                last_head_update_unix_seconds: NOW,
+                recorded_seq: 0,
+                armed_seq: Some(1),
+                armed_execution_id: Some(e1.clone()),
+                armed_request_id: Some("other-consumed-request".into()),
+                closed_reason: None,
+            },
+            expected_seq: 0,
+        }],
+    );
+    let waiting_other = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &other_change,
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 1,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(
+            waiting_other,
+            workloop_core::coverage::CoverageClass::Covered
+        ),
+        "while the current change waits, another change's arm is not Covered: {waiting_other:?}"
+    );
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    let refreshed = arms
+        .iter()
+        .find(|a| a.arm_id == "arm-multi-change-arm")
+        .expect("current change arm");
+    assert_ne!(
+        refreshed.armed_request_id.as_deref(),
+        Some("other-consumed-request"),
+        "the current change's arm is rebound to its fresh Review request"
+    );
+    let other = arms
+        .iter()
+        .find(|a| a.arm_id == "arm-other-change")
+        .expect("other change arm");
+    assert_eq!(
+        other.armed_request_id.as_deref(),
+        Some("other-consumed-request"),
+        "another change's arm is not rebound"
+    );
+    assert_eq!(other.resolved_head.as_ref(), Some(&rev("h1")));
+    assert_eq!(
+        other.recorded_seq, 0,
+        "another change's arm version is untouched"
+    );
+    let coverage = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &other_change,
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
+        "the fresh Review for the current change cannot cover the other change's head: {coverage:?}"
+    );
+}
+
+/// A wait-preserving source/spec pause keeps paused_waiting_reason =
+/// TargetObservation, and restore_paused_waiting restores Waiting with
+/// no next_role; the arm still owns the head in both shapes.
+#[test]
+fn armed_review_stays_outstanding_across_wait_preserving_pause_and_restore() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "wait-preserve-arm");
+    // Restored Waiting(TargetObservation) with next_role cleared.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.next_role = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let restored = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 1,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(restored, workloop_core::coverage::CoverageClass::Covered),
+        "restored Waiting(TargetObservation) still covers the head: {restored:?}"
+    );
+    // Wait-preserving pause carries paused_waiting_reason = TargetObservation.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.waiting_reason = None;
+            e.paused_waiting_reason = Some(WaitingReason::TargetObservation);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let paused = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(paused, workloop_core::coverage::CoverageClass::Covered),
+        "wait-preserving pause still covers the head: {paused:?}"
+    );
+}
+
+/// A Review admission from another path (arm/coverage dispatch) also
+/// sees the expired target-observation wait: it defers once the
+/// revision appears past the deadline, and the wait then escalates to
+/// the operator timeout instead of being resolved.
+#[test]
+fn expired_target_observation_wait_blocks_admission_until_timeout() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("expired-admission"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    // Record the BranchState directly so current_target sees the
+    // revision without running the assessment/settle path first.
+    apply_effects(
+        &store,
+        &[Effect::InsertObservation {
+            observation: Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::BranchState {
+                    repository: repo(),
+                    branch: "main".into(),
+                    state: BranchState::At {
+                        revision: rev("r-late"),
+                    },
+                },
+                observed_unix_seconds: NOW + 31,
+            },
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW + 31,
+                )?
+                .is_none(),
+                "an expired wait blocks Review admission even after the revision appears"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_resolved"),
+        "no admission path may resolve an expired wait: {decisions:?}"
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+}
+
+/// Rebind targets only the armed arm whose refused request opened the
+/// target-observation wait; an older armed arm for the same change and
+/// Execution keeps its original head and request binding.
+#[test]
+fn armed_review_rebind_targets_only_the_refused_opener_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "opener-arm");
+    apply_effects(
+        &store,
+        &[Effect::UpsertReviewArm {
+            arm: workloop_core::arm::ReviewArm {
+                arm_id: "arm-older-head".into(),
+                change: change(),
+                event_head: rev("h0"),
+                resolved_head: Some(rev("h0")),
+                source: workloop_core::arm::ArmSource::Reconciler,
+                author: None,
+                delivery: None,
+                emitted_at_unix_seconds: Some(NOW),
+                source_branch: None,
+                target_branch: Some("main".into()),
+                base: None,
+                target_revision: None,
+                state: workloop_core::arm::ArmState::Armed,
+                hold_reason: None,
+                bound_work_id: Some(w.clone()),
+                bound_execution_id: Some(e1.clone()),
+                deferred_since_unix_seconds: None,
+                revisit_count: 0,
+                next_revisit_unix_seconds: None,
+                last_head_update_unix_seconds: NOW,
+                recorded_seq: 0,
+                armed_seq: Some(1),
+                armed_execution_id: Some(e1.clone()),
+                armed_request_id: Some("older-request".into()),
+                closed_reason: None,
+            },
+            expected_seq: 0,
+        }],
+    );
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    let opener = arms
+        .iter()
+        .find(|a| a.arm_id == "arm-opener-arm")
+        .expect("opener arm");
+    assert_eq!(
+        opener.armed_request_id.as_deref(),
+        Some(format!("{}:inv:1", e1.0).as_str()),
+        "the opener arm follows the fresh Review request"
+    );
+    let older = arms
+        .iter()
+        .find(|a| a.arm_id == "arm-older-head")
+        .expect("older arm");
+    assert_eq!(
+        older.armed_request_id.as_deref(),
+        Some("older-request"),
+        "an older arm for the same change keeps its original request binding"
+    );
+    assert_eq!(older.resolved_head.as_ref(), Some(&rev("h0")));
+    assert_eq!(older.recorded_seq, 0);
+}
+
+/// The wire-target rebind used at Review request consume is scoped to
+/// the arm that already recorded that request id: a request-less paused
+/// arm keeps its continuation semantics and an older armed arm for a
+/// different request/head keeps its own binding untouched.
+#[test]
+fn bind_armed_review_target_scopes_to_request_owner_and_preserves_paused_and_older_arms() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("bind-target-scope"), NOW).unwrap(),
+    );
+    let arm = |arm_id: &str, request_id: Option<&str>, head: &str| workloop_core::arm::ReviewArm {
+        arm_id: arm_id.into(),
+        change: change(),
+        event_head: rev(head),
+        resolved_head: Some(rev(head)),
+        source: workloop_core::arm::ArmSource::Reconciler,
+        author: None,
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: None,
+        target_branch: Some("main".into()),
+        base: None,
+        target_revision: None,
+        state: workloop_core::arm::ArmState::Armed,
+        hold_reason: None,
+        bound_work_id: Some(w.clone()),
+        bound_execution_id: Some(e1.clone()),
+        deferred_since_unix_seconds: None,
+        revisit_count: 0,
+        next_revisit_unix_seconds: None,
+        last_head_update_unix_seconds: NOW,
+        recorded_seq: 0,
+        armed_seq: Some(1),
+        armed_execution_id: Some(e1.clone()),
+        armed_request_id: request_id.map(str::to_string),
+        closed_reason: None,
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::UpsertReviewArm {
+                arm: arm("arm-owner", Some("owner-request"), "h1"),
+                expected_seq: 0,
+            },
+            Effect::UpsertReviewArm {
+                arm: arm("arm-paused", None, "h1"),
+                expected_seq: 0,
+            },
+            Effect::UpsertReviewArm {
+                arm: arm("arm-older", Some("older-request"), "h0"),
+                expected_seq: 0,
+            },
+        ],
+    );
+    let target = workloop_core::worker_v2::DiffTarget {
+        change: change().change_request.as_str().to_string(),
+        base: "b".repeat(40),
+        head: "h2".into(),
+        diff_digest: "d".repeat(64),
+        target_revision: None,
+    };
+    store
+        .transact(|tx| {
+            workloop_core::work::bind_armed_review_request_target(
+                tx,
+                &w,
+                &e1,
+                "owner-request",
+                &target,
+            )
+        })
+        .unwrap();
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    let owner = arms.iter().find(|a| a.arm_id == "arm-owner").unwrap();
+    assert_eq!(owner.armed_request_id.as_deref(), Some("owner-request"));
+    assert_eq!(owner.resolved_head.as_ref(), Some(&rev("h2")));
+    let paused = arms.iter().find(|a| a.arm_id == "arm-paused").unwrap();
+    assert_eq!(paused.armed_request_id, None);
+    assert_eq!(paused.resolved_head.as_ref(), Some(&rev("h1")));
+    assert_eq!(paused.recorded_seq, 0);
+    let older = arms.iter().find(|a| a.arm_id == "arm-older").unwrap();
+    assert_eq!(older.armed_request_id.as_deref(), Some("older-request"));
+    assert_eq!(older.resolved_head.as_ref(), Some(&rev("h0")));
+    assert_eq!(older.recorded_seq, 0);
+
+    // A request id no armed arm claims never rebinds the request-less
+    // paused arm either: the wire-target sync is owner-only.
+    let unrelated = workloop_core::worker_v2::DiffTarget {
+        change: change().change_request.as_str().to_string(),
+        base: "b".repeat(40),
+        head: "h3".into(),
+        diff_digest: "d".repeat(64),
+        target_revision: None,
+    };
+    store
+        .transact(|tx| {
+            workloop_core::work::bind_armed_review_request_target(
+                tx,
+                &w,
+                &e1,
+                "unrelated-request",
+                &unrelated,
+            )
+        })
+        .unwrap();
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    let owner = arms.iter().find(|a| a.arm_id == "arm-owner").unwrap();
+    assert_eq!(owner.armed_request_id.as_deref(), Some("owner-request"));
+    assert_eq!(owner.resolved_head.as_ref(), Some(&rev("h2")));
+    let paused = arms.iter().find(|a| a.arm_id == "arm-paused").unwrap();
+    assert_eq!(paused.armed_request_id, None);
+    assert_eq!(paused.resolved_head.as_ref(), Some(&rev("h1")));
+    assert_eq!(paused.recorded_seq, 0);
+    let older = arms.iter().find(|a| a.arm_id == "arm-older").unwrap();
+    assert_eq!(older.armed_request_id.as_deref(), Some("older-request"));
+    assert_eq!(older.resolved_head.as_ref(), Some(&rev("h0")));
+}
+
+/// A wait-preserving source/spec pause on a TargetObservation wait
+/// requeues back into Waiting(TargetObservation) rather than minting
+/// the stale Review continuation, and the expired wait still escalates.
+#[test]
+fn wait_preserving_pause_requeue_restores_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("wait-preserve-requeue"), NOW).unwrap(),
+    );
+    // Reuse the armed-wait seed with this config's work; create the
+    // wait with a refused Review on the new Work directly.
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    // The wait-preserving pause shape (source/spec pause on a waiting
+    // TargetObservation row keeps next_role = Review).
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.waiting_reason = None;
+            e.paused_waiting_reason = Some(WaitingReason::TargetObservation);
+            e.pause_reason = Some("source_unavailable".into());
+            e.paused_since_unix_seconds = Some(NOW + 1);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let d = handle_command(
+        &store,
+        &config,
+        &req(
+            "wait-preserve-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 31,
+    )
+    .unwrap();
+    accepted(&d);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(
+        queued.next_role, None,
+        "the wait, not the stale Review role, is the requeued continuation"
+    );
+    assert_eq!(
+        queued.paused_waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 31)?.is_some(),
+                "admission restores the waiting target-observation row"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let restored = read_execution(&store, &e1);
+    assert_eq!(restored.state, ExecutionState::Waiting, "{restored:?}");
+    assert_eq!(
+        restored.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no doomed Review request is minted before the observation"
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "the expired wait still escalates to timeout: {decisions:?}"
+    );
+}
+
+/// A requeued preserved target-observation wait sits in `queued` with
+/// `paused_waiting_reason == TargetObservation`. Direct Review admission
+/// from that row (the arm-dispatch path on an adopted Work) must defer
+/// instead of minting past the wait or recording a false resolution while
+/// the target revision is unobserved/expired; the ordinary restore path
+/// still owns the wait and its timeout escalation.
+#[test]
+fn queued_preserved_wait_blocks_direct_review_admission_and_resolution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "queued-preserved-wait");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.waiting_reason = None;
+            e.paused_waiting_reason = Some(WaitingReason::TargetObservation);
+            e.pause_reason = Some("source_unavailable".into());
+            e.paused_since_unix_seconds = Some(NOW + 1);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "queued-preserved-wait-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 2,
+    )
+    .unwrap();
+    accepted(&resumed);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(
+        queued.paused_waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    assert_eq!(queued.next_role, None);
+
+    for intake in [NOW + 2, NOW + 31] {
+        store
+            .transact(|tx| {
+                assert!(
+                    workloop_core::work::admit_queued_role(
+                        tx,
+                        &config,
+                        &e1,
+                        InvocationRole::Review,
+                        intake,
+                    )?
+                    .is_none(),
+                    "a preserved target-observation wait must not admit Review directly from queued"
+                );
+                Ok(())
+            })
+            .unwrap();
+        let held = read_execution(&store, &e1);
+        assert_eq!(held.state, ExecutionState::Queued, "{held:?}");
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .is_empty(),
+            "no Review request is minted past the preserved wait"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+        assert!(
+            !decisions
+                .iter()
+                .any(|d| d.classification == "target_observation_resolved"),
+            "the preserved wait is not falsely resolved: {decisions:?}"
+        );
+    }
+
+    // The ordinary restore path re-enters waiting, and the expired wait
+    // still escalates to its operator timeout.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 31)?.is_some(),
+                "admit_queued restores the preserved waiting row"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let restored = read_execution(&store, &e1);
+    assert_eq!(restored.state, ExecutionState::Waiting, "{restored:?}");
+    assert_eq!(
+        restored.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let expired = read_execution(&store, &e1);
+    assert_eq!(expired.state, ExecutionState::Paused, "{expired:?}");
+    assert_eq!(
+        expired.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "the expired preserved wait escalates to the operator timeout: {decisions:?}"
+    );
+}
+
+/// A non-Review admission (e.g. InvariantCheck) cannot resolve or
+/// bypass the target-observation Review wait: it defers, leaves the
+/// wait and arm binding intact, and mints no request.
+#[test]
+fn non_review_admission_does_not_resolve_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "non-review-admission");
+    let old_request = store.transact(|tx| tx.arms_for_work(&w)).unwrap()[0]
+        .armed_request_id
+        .clone();
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::InvariantCheck,
+                    NOW + 1,
+                )?
+                .is_none(),
+                "a non-Review admission must not clear the Review target-observation wait"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    assert_eq!(arms[0].armed_request_id, old_request);
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_resolved"),
+        "a non-Review admission never resolves the wait: {decisions:?}"
+    );
+}
+
+/// Expired target-observation waits obey the budget-gate-first rule:
+/// a spent invocation, runtime, or automatic-time bound settles the
+/// Execution terminally instead of pausing it for an operator decision.
+#[test]
+fn expired_target_observation_wait_settles_terminal_before_operator_pause() {
+    let mut invocations = budget_config(1, 5);
+    invocations.policy.target_observation_wait_seconds = 30;
+    let mut runtime = budget_config(10, 5);
+    runtime.policy.target_observation_wait_seconds = 30;
+    runtime.budget.runtime_limit_seconds = 1;
+    let mut automatic = budget_config(10, 5);
+    automatic.policy.target_observation_wait_seconds = 30;
+    automatic.policy.automatic_time_limit_seconds = 1;
+    for (key, config, expected_code) in [
+        (
+            "expired-wait-invocations",
+            invocations,
+            "invocation_budget_exhausted",
+        ),
+        ("expired-wait-runtime", runtime, "runtime_budget_exhausted"),
+        (
+            "expired-wait-automatic",
+            automatic,
+            "automatic_time_exhausted",
+        ),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e1) = seed_armed_target_observation_review(&store, &config, key);
+        sweep(&store, &config, NOW + 31).unwrap();
+        let e = read_execution(&store, &e1);
+        assert_eq!(
+            e.state,
+            ExecutionState::Failed,
+            "{key}: a spent budget settles terminally: {e:?}"
+        );
+        assert_eq!(
+            e.terminal_code.as_deref(),
+            Some(expected_code),
+            "{key}: the spent bound names its terminal code: {e:?}"
+        );
+        assert!(
+            e.repair_prerequisites.is_empty(),
+            "{key}: no operator hold is recorded: {e:?}"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&_w)).unwrap();
+        assert!(
+            !decisions
+                .iter()
+                .any(|d| d.classification == "target_observation_timeout"),
+            "{key}: the timeout operator pause never records: {decisions:?}"
+        );
+    }
+}
+
+/// When an expired wait and a spent budget coincide on the observation
+/// path (BranchState arrives past the deadline), the Execution settles
+/// terminally and no Review request is minted.
+#[test]
+fn expired_target_observation_wait_budget_fails_observation_path_without_minting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(1, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "expired-wait-obs");
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: "main".into(),
+                state: BranchState::At {
+                    revision: rev("r-late"),
+                },
+            },
+            observed_unix_seconds: NOW + 31,
+        },
+        NOW + 31,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review request is minted for a terminally failed expired wait"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "budget terminal settle precedes the operator timeout: {decisions:?}"
+    );
+}
+
+/// A spent review-round bound also settles terminally before any
+/// target-observation operator timeout.
+#[test]
+fn expired_target_observation_wait_settles_terminal_on_review_round_exhaustion() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 1);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "expired-wait-review");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            assert_eq!(e.review_rounds_used, 0);
+            e.review_rounds_used = 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("review_budget_exhausted"));
+    assert!(e.repair_prerequisites.is_empty());
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "review-round exhaustion settles terminal without an operator timeout: {decisions:?}"
+    );
+}
+
+/// A credited target-move reassessment retains the stale round's
+/// `review_rounds_used` charge, so at the raw bound an expired wait must
+/// not terminally fail `review_budget_exhausted`: the effective-ledger
+/// relaxation keeps the documented operator timeout pause.
+#[test]
+fn expired_credited_reassessment_wait_pauses_instead_of_review_budget_terminal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 1);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("expired-credited-wait"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_for_target(&store, &config, &w, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Queued, 1, 1);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW + 1,
+                )?
+                .is_some(),
+                "the credited reassessment admits at max_review_rounds=1"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(
+        admitted.review_rounds_used, 1,
+        "the credited reassessment retains the stale round's charge"
+    );
+    let refused_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("the credited reassessment minted a Review request")
+        .request_id;
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    let waiting = read_execution(&store, &e1);
+    assert_eq!(waiting.state, ExecutionState::Waiting, "{waiting:?}");
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    assert_eq!(waiting.review_rounds_used, 1);
+
+    sweep(&store, &config, NOW + 31).unwrap();
+    let expired = read_execution(&store, &e1);
+    assert_eq!(expired.state, ExecutionState::Paused, "{expired:?}");
+    assert_eq!(
+        expired.terminal_code, None,
+        "the credited reassessment must not terminally exhaust the review budget on timeout: {expired:?}"
+    );
+    assert_eq!(
+        expired.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "target_observation_timeout"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the expired credited wait pauses for an operator decision: {decisions:?}"
+    );
+}
+
+/// An outstanding host write defers the terminal budget settle of an
+/// expired target-observation wait; once the write reconciles, the next
+/// sweep records the terminal budget code.
+#[test]
+fn expired_target_observation_wait_defers_terminal_while_outstanding_write() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(1, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "expired-wait-outbox");
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-wait-outstanding".into(),
+                work_id: w.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", w.0),
+                    produced: rev("artifact-digest"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Pending,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.terminal_code, None);
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e1 && d.reason == "outbox_reconciliation"),
+        "the terminal budget settle defers behind the pending host write"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "the deferred settle never escalates to operator timeout: {decisions:?}"
+    );
+    apply_effects(
+        &store,
+        &[Effect::UpdateHostActionIntent {
+            action_id: "act-wait-outstanding".into(),
+            status: HostActionStatus::Applied,
+            authenticated_actor: Some(publisher()),
+            effects: vec![],
+        }],
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+}
+
+/// Drive a fresh Review wait episode on the same Execution after a
+/// superseded wait and assert the new wait decision has a fresh deadline
+/// and opener request id.
+fn assert_superseded_wait_does_not_leak_to_next_episode(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    work_id: &WorkId,
+    e1: &ExecutionId,
+) {
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Queued;
+            e.next_role = Some(InvocationRole::Review);
+            e.waiting_reason = None;
+            e.paused_waiting_reason = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    config,
+                    e1,
+                    InvocationRole::Review,
+                    NOW + 10,
+                )?
+                .is_some(),
+                "fresh Review admission succeeds after supersede"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let fresh_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|r| r.execution_id == *e1 && r.role == InvocationRole::Review)
+        .expect("fresh Review request")
+        .request_id;
+    handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: fresh_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    let decisions = store.transact(|tx| tx.recovery_decisions(work_id)).unwrap();
+    let wait = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "target_observation_wait")
+        .expect("fresh wait decision");
+    let signature: serde_json::Value =
+        serde_json::from_str(wait.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature
+            .get("deadline_unix_seconds")
+            .and_then(|v| v.as_i64()),
+        Some(NOW + 100 + config.policy.target_observation_wait_seconds as i64),
+        "the next wait episode gets a fresh deadline, not the superseded one"
+    );
+    assert_eq!(
+        signature.get("request_id").and_then(|v| v.as_str()),
+        Some(fresh_rid.as_str()),
+        "the next wait episode records its own opener request"
+    );
+}
+
+/// Conflict repair's queued rewrite closes the active target-observation
+/// wait decision before it admits the Fix continuation, so the old
+/// deadline/opener binding cannot leak into a later wait episode.
+#[test]
+fn conflict_repair_queued_rewrite_supersedes_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "conflict-supersede");
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Mergeability {
+                target: DiffTarget {
+                    change: change(),
+                    head: rev("h1"),
+                    base: Some(rev("b1")),
+                    target_revision: Some(rev("r1")),
+                },
+                state: workloop_core::mergeability::MergeabilityState::Conflicting,
+                conflicting_paths: vec!["src/a.rs".into()],
+                reason: None,
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        requests.last().map(|r| r.role.clone()),
+        Some(InvocationRole::Fix)
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            matches!(
+                d.classification.as_str(),
+                "target_observation_wait"
+                    | "target_observation_resolved"
+                    | "target_observation_timeout"
+                    | "target_observation_superseded"
+            )
+        })
+        .expect("wait lifecycle decision exists");
+    assert_eq!(
+        latest.classification, "target_observation_superseded",
+        "the conflict repair rewrite closes the active wait: {decisions:?}"
+    );
+    assert_superseded_wait_does_not_leak_to_next_episode(&store, &config, &w, &e1);
+}
+
+/// Conflict repair on a queued preserved target-observation wait clears
+/// the preserved wait marker it abandons, so the Fix continuation is not
+/// deferred indefinitely by the preserved-wait admission guard.
+#[test]
+fn conflict_repair_on_queued_preserved_wait_clears_wait_and_admits_fix() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "conflict-preserved-wait");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.waiting_reason = None;
+            e.paused_waiting_reason = Some(WaitingReason::TargetObservation);
+            e.pause_reason = Some("source_unavailable".into());
+            e.paused_since_unix_seconds = Some(NOW + 1);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &req(
+                "conflict-preserved-wait-resume",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
+                    work_id: w.clone(),
+                    expected_work_version: version,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW + 2,
+        )
+        .unwrap(),
+    );
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(
+        queued.paused_waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Mergeability {
+                target: DiffTarget {
+                    change: change(),
+                    head: rev("h1"),
+                    base: Some(rev("b1")),
+                    target_revision: Some(rev("r1")),
+                },
+                state: workloop_core::mergeability::MergeabilityState::Conflicting,
+                conflicting_paths: vec!["src/a.rs".into()],
+                reason: None,
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.paused_waiting_reason, None);
+    assert_eq!(admitted.next_role, None);
+    assert_eq!(admitted.invocations_used, 2);
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        requests.last().map(|r| r.role.clone()),
+        Some(InvocationRole::Fix),
+        "the conflict repair Fix request is admitted instead of wedging: {requests:?}"
+    );
+}
+
+/// Release-judgment's queued rewrite also closes the active
+/// target-observation wait before requeueing the judged role.
+#[test]
+fn release_judgment_queued_rewrite_supersedes_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "release-supersede");
+    seal_review(&store, &w, "h1", &["f1"]);
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(
+                &store,
+                "release-sup-judge",
+                &w,
+                version,
+                "h1",
+                FindingChoice::Fix,
+            ),
+            NOW + 1,
+        )
+        .unwrap(),
+    );
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &release_request("release-sup", &w, version, "h1"),
+            NOW + 1,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued, "{e:?}");
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            matches!(
+                d.classification.as_str(),
+                "target_observation_wait"
+                    | "target_observation_resolved"
+                    | "target_observation_timeout"
+                    | "target_observation_superseded"
+            )
+        })
+        .expect("wait lifecycle decision exists");
+    assert_eq!(
+        latest.classification, "target_observation_superseded",
+        "the release judgment rewrite closes the active wait: {decisions:?}"
+    );
+    assert_superseded_wait_does_not_leak_to_next_episode(&store, &config, &w, &e1);
+}
+
+/// A target-move reassessment refused before dispatch with
+/// `request.target_unobserved` refunds its automatic reassessment slot
+/// so the wait-resolution admission does not trip max_review_arms_per_change.
+#[test]
+fn refused_target_move_reassessment_does_not_consume_wait_resolution_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 1);
+    config.policy.max_review_arms_per_change = 1;
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("reassess-wait-bound"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_for_target(&store, &config, &w, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW + 1,
+                )?
+                .is_some(),
+                "the first target-move reassessment admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("reassessment Review request")
+        .request_id;
+    assert_eq!(refused_rid, format!("{}:inv:0", e1.0));
+    assert_eq!(read_execution(&store, &e1).review_rounds_used, 1);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+    let waiting = read_execution(&store, &e1);
+    assert_eq!(waiting.state, ExecutionState::Waiting);
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let refund = decisions
+        .iter()
+        .find(|d| d.classification == "review_target_moved_reassessment_refunded")
+        .unwrap_or_else(|| panic!("the refused reassessment slot is refunded: {decisions:?}"));
+    let signature: serde_json::Value =
+        serde_json::from_str(refund.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature.get("request_id").and_then(|v| v.as_str()),
+        Some(refused_rid.as_str()),
+        "the refund binds exactly the refused request"
+    );
+
+    emit_branch_state(&store, &w, "r2", NOW + 2);
+    let resumed = read_execution(&store, &e1);
+    assert_eq!(
+        resumed.state,
+        ExecutionState::Ready,
+        "the wait-resolution admission is not blocked by max_review_arms_per_change=1: {resumed:?}"
+    );
+    assert_eq!(resumed.terminal_code, None);
+    assert_eq!(resumed.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending.iter().any(|r| {
+            r.execution_id == e1
+                && r.role == InvocationRole::Review
+                && r.request_id == format!("{}:inv:1", e1.0)
+        }),
+        "a fresh Review request is minted after the refund: {pending:?}"
+    );
+    // A stale redelivery naming the refused old request cannot refund
+    // again or pause the fresh Ready attempt.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    let refunds = store
+        .transact(|tx| tx.recovery_decisions(&w))
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.classification == "review_target_moved_reassessment_refunded")
+        .count();
+    assert_eq!(refunds, 1, "stale refusal never records a second refund");
+}
+
+/// An operator-authorized target-move reassessment refused
+/// `request.target_unobserved` keeps its authorization across the
+/// target-observation wait: wait-resolution re-admission must not
+/// re-pause at the spent per-change bound or consume a new automatic
+/// slot, and the refund records the restored operator authorization.
+#[test]
+fn operator_authorized_reassessment_refused_target_unobserved_keeps_authorization_across_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            target_observation_wait_seconds: 30,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 1)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w905-op-wait"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // The first automatic reassessment spends the per-change bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+
+    // The next target move pauses at the bound for an operator decision
+    // with a Review continuation.
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w905-op-wait-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 4,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_some(),
+                "the operator-authorized reassessment admits from queued"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("the operator-authorized reassessment minted a Review request")
+        .request_id;
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Ready,
+        "the operator-authorized reassessment is admitted before dispatch"
+    );
+
+    // The dispatch is refused before spawn because the target-branch
+    // revision is not observed yet: it enters the bounded wait and the
+    // refusal refunds the reassessment while preserving the operator
+    // authorization for the wait resolution.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 6,
+        },
+        NOW + 6,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+    let waiting = read_execution(&store, &e1);
+    assert_eq!(waiting.state, ExecutionState::Waiting);
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let refund = decisions
+        .iter()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment_refunded"
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|v| v.as_str()) == Some(refused_rid.as_str())
+                })
+        })
+        .unwrap_or_else(|| panic!("the refused reassessment is refunded: {decisions:?}"));
+    let refund_signature: serde_json::Value =
+        serde_json::from_str(refund.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        refund_signature
+            .get("operator_authorized")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "the refund restores the operator authorization: {refund:?}"
+    );
+
+    // The branch observation resolves the wait; the restored decision
+    // keeps the re-admission from re-pausing at the spent bound or
+    // consuming another automatic reassessment slot.
+    emit_branch_state(&store, &work_id, "r4", NOW + 7);
+    let resumed = read_execution(&store, &e1);
+    assert_eq!(resumed.state, ExecutionState::Ready, "{resumed:?}");
+    assert_eq!(resumed.terminal_code, None);
+    assert_eq!(resumed.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    let fresh = pending
+        .iter()
+        .find(|r| {
+            r.execution_id == e1 && r.role == InvocationRole::Review && r.request_id != refused_rid
+        })
+        .unwrap_or_else(|| panic!("wait resolution mints a fresh Review: {pending:?}"));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && recovery_decision_request_id_for_test(d).as_deref()
+                    == Some(fresh.request_id.as_str())
+        }),
+        "wait resolution keeps the operator-authorized reassessment decision: {decisions:?}"
+    );
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        1,
+        "wait resolution consumes no new automatic slot: {decisions:?}"
+    );
+
+    // The authorization does not leak to a later automatic target move:
+    // the spent bound still pauses that reassessment for the operator.
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r4"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 7, 1);
+    emit_branch_state(&store, &work_id, "r5", NOW + 8);
+    let paused_again = read_execution(&store, &e1);
+    assert_eq!(
+        paused_again.state,
+        ExecutionState::Paused,
+        "{paused_again:?}"
+    );
+    assert_eq!(
+        paused_again.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the later automatic target move stays bounded"
+    );
+}
+
+fn recovery_decision_request_id_for_test(decision: &RecoveryDecision) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(decision.signature.as_deref()?)
+        .ok()?
+        .get("request_id")
+        .and_then(|id| id.as_str())
+        .map(str::to_string)
+}
+
+/// A non-preserving pause of a Waiting(TargetObservation) Execution closes
+/// the active wait decision, so a later wait episode starts a fresh bounded
+/// wait with its own deadline and opener request.
+#[test]
+fn non_preserving_pause_closes_target_observation_wait_for_next_episode() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "pause-supersede-wait");
+    let old_request = format!("{}:inv:0", e1.0);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the refused Review waits for the target-branch observation"
+    );
+
+    // A remote fence pauses the waiting Execution without preserving the
+    // target-observation continuation.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::RemoteFence {
+                request_id: old_request.clone(),
+                invocation_id: None,
+                class: RemoteFenceClass::TransportExhausted,
+                detail: "remote fence pause while waiting for target observation".into(),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    let stopping = read_execution(&store, &e1);
+    assert_eq!(stopping.state, ExecutionState::Stopping, "{stopping:?}");
+    assert_eq!(
+        stopping.desired_action,
+        Some(DesiredAction::Pause),
+        "the fence recorded a pause desire: {stopping:?}"
+    );
+    // Simulate the writer-stop settlement to paused for this pre-spawn
+    // Execution (its consumed request row keeps the writerless sweep arm
+    // from settling it).
+    let mut paused = stopping.clone();
+    paused.state = ExecutionState::Paused;
+    paused.desired_action = None;
+    paused.paused_since_unix_seconds = Some(NOW + 1);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: paused,
+            expected_state: ExecutionState::Stopping,
+        }],
+    );
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused, "{paused:?}");
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some(
+            "repair: remote fence transport_exhausted: remote fence pause while waiting for target observation"
+        ),
+        "the non-preserving pause recorded its own reason: {paused:?}"
+    );
+    assert_eq!(
+        paused.waiting_reason, None,
+        "the abandoned wait reason is cleared: {paused:?}"
+    );
+    let coverage = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 1,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
+        "a superseded wait on a paused row no longer covers the head: {coverage:?}"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let latest_wait = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            matches!(
+                d.classification.as_str(),
+                "target_observation_wait"
+                    | "target_observation_resolved"
+                    | "target_observation_timeout"
+                    | "target_observation_superseded"
+            )
+        })
+        .expect("a target-observation decision was recorded");
+    assert_eq!(
+        latest_wait.classification, "target_observation_superseded",
+        "the non-preserving pause closes the active wait: {decisions:?}"
+    );
+
+    // Resume and re-mint a Review that is refused target_unobserved again:
+    // the new wait episode gets its own deadline and opener request.
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "pause-supersede-wait-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 2,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 2)?.is_some(),
+                "the resumed Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let fresh_request = format!("{}:inv:1", e1.0);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending.iter().any(|r| r.request_id == fresh_request),
+        "the re-admitted Review mints a fresh request: {pending:?}"
+    );
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: fresh_request.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is still not observed".into(),
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let wait = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "target_observation_wait")
+        .expect("the second refusal opens a new wait");
+    let signature: serde_json::Value =
+        serde_json::from_str(wait.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature.get("request_id").and_then(|v| v.as_str()),
+        Some(fresh_request.as_str()),
+        "the new wait binds the new opener request, not the stale one: {signature:?}"
+    );
+    assert_eq!(
+        signature
+            .get("deadline_unix_seconds")
+            .and_then(|v| v.as_i64()),
+        Some(NOW + 3 + config.policy.target_observation_wait_seconds as i64),
+        "the new wait starts a fresh bounded deadline: {signature:?}"
+    );
+}
+
+/// A waiting target-observation Execution that moves through `uncertain`
+/// (ProcessState::Unknown) and is then paused non-preservingly still closes
+/// its active wait, so the next wait episode uses a fresh deadline and
+/// opener request.
+#[test]
+fn uncertain_non_preserving_pause_closes_target_observation_wait_for_next_episode() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) =
+        seed_armed_target_observation_review(&store, &config, "uncertain-pause-supersede-wait");
+    let old_request = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-uncertain-wait".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Unknown,
+                exit_code: None,
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    let uncertain = read_execution(&store, &e1);
+    assert_eq!(uncertain.state, ExecutionState::Uncertain, "{uncertain:?}");
+    assert_eq!(
+        uncertain.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::RemoteFence {
+                request_id: old_request.clone(),
+                invocation_id: None,
+                class: RemoteFenceClass::TransportExhausted,
+                detail: "remote fence pause while uncertain on target observation".into(),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let latest_wait = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            matches!(
+                d.classification.as_str(),
+                "target_observation_wait"
+                    | "target_observation_resolved"
+                    | "target_observation_timeout"
+                    | "target_observation_superseded"
+            )
+        })
+        .expect("a target-observation decision was recorded");
+    assert_eq!(
+        latest_wait.classification, "target_observation_superseded",
+        "the uncertain non-preserving pause closes the active wait: {decisions:?}"
+    );
+
+    // The writer is proven gone and the pause settles to paused.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-uncertain-wait".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: None,
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused, "{paused:?}");
+
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "uncertain-pause-supersede-wait-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 2,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 2)?.is_some(),
+                "the resumed Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let fresh_request = format!("{}:inv:1", e1.0);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending.iter().any(|r| r.request_id == fresh_request),
+        "the re-admitted Review mints a fresh request: {pending:?}"
+    );
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: fresh_request.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is still not observed".into(),
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let wait = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "target_observation_wait")
+        .expect("the second refusal opens a new wait");
+    let signature: serde_json::Value =
+        serde_json::from_str(wait.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature.get("request_id").and_then(|v| v.as_str()),
+        Some(fresh_request.as_str()),
+        "the new wait binds the new opener request, not the stale one: {signature:?}"
+    );
+    assert_eq!(
+        signature
+            .get("deadline_unix_seconds")
+            .and_then(|v| v.as_i64()),
+        Some(NOW + 3 + config.policy.target_observation_wait_seconds as i64),
+        "the new wait starts a fresh bounded deadline: {signature:?}"
+    );
+}
+
+/// Existing overlay waiting-reason writers (applied host result, missing
+/// artifact recovery) must not overwrite a TargetObservation wait.
+#[test]
+fn overlay_wait_reason_writers_preserve_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "overlay-wait-reason");
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-overlay-missing".into(),
+                authenticated_actor: None,
+                status: HostActionStatus::Applied,
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "an applied host result must not replace the TargetObservation wait"
+    );
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: InvocationId("inv-overlay".into()),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Missing,
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e1);
+    assert_eq!(after.state, ExecutionState::Waiting, "{after:?}");
+    assert_eq!(
+        after.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "an artifact-recovery observation must not replace the TargetObservation wait"
+    );
+    assert!(
+        after.recovery_deadline_unix_seconds.is_none(),
+        "preserving the target-observation wait must not start an artifact-recovery deadline"
+    );
+    emit_branch_state(&store, &w, "r-target", NOW + 3);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Ready,
+        "the preserved wait still resolves on the next BranchState observation"
+    );
+}
+
+/// A host-write intent recorded while the Execution waits on
+/// TargetObservation preserves the wait reason instead of replacing it
+/// with HostWrite.
+#[test]
+fn record_intent_during_target_observation_wait_preserves_reason() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: true,
+    };
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "record-intent-wait");
+    let mut invocation = recorded_invocation(&e1, "recording-writer");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: format!("{}/artifact.json", invocation.id.0),
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e1.clone(),
+                    base: "base-sha".into(),
+                    produced: Some("produced-commit".into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
+            },
+        ],
+    );
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: vec![
+                    CapabilityEntry {
+                        capability: HostCapability::PushRef,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    },
+                    CapabilityEntry {
+                        capability: HostCapability::ChangeRequestCreate,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    },
+                ],
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: invocation.id.clone(),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Present {
+                    digest: "artifact-digest".into(),
+                },
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "record_intent must not replace the TargetObservation wait with HostWrite: {e:?}"
+    );
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    assert!(
+        intents
+            .iter()
+            .any(|i| i.work_id == w && matches!(i.action, HostAction::PushRef { .. })),
+        "the host-write intent is still recorded: {intents:?}"
     );
 }
 
@@ -10313,6 +14518,88 @@ fn an_older_unbound_conclusive_result_does_not_remint() {
     );
 }
 
+/// A bound-marker row is non-authority even when its outcome field reads
+/// a terminal verdict: filtering it out of the staged request must not
+/// make the unjudged-evidence scan treat it as fresh conclusive evidence
+/// and mint rechecks forever.
+#[test]
+fn a_bound_marker_terminal_row_never_counts_as_unjudged_conclusive_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("uc5"), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(&store, &w, &e1, "uc5");
+    let artifact = "uc5-coding/artifact.json";
+    let judged = record_verification_result(
+        &store,
+        &e1,
+        artifact,
+        "verification_argv[0]",
+        VerificationOutcome::Inconclusive,
+    );
+    bind_check_request_body_on(
+        &store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc5-check",
+        artifact,
+        "artifact-digest",
+        &[judged],
+    );
+    record_check_report(
+        &store,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc5-check",
+        ReportClassification::Unproven,
+    );
+    record_unassessed_observation(
+        &store,
+        &w,
+        bound_to_check(inconclusive_assessment("produced-commit"), "uc5-check"),
+    );
+    // A newer terminal-looking row that is actually a deadline marker.
+    store
+        .transact(|tx| {
+            let recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "verify-marker".into(),
+                    artifact_id: artifact.into(),
+                    requirement: "verification_argv[1]".into(),
+                    argv: vec!["verify".into()],
+                    produced: "produced-commit".into(),
+                    environment_digest: deadline_bound_marker(),
+                    result: VerificationOutcome::Pass,
+                    output: String::new(),
+                    recorded_seq,
+                },
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Failed,
+        "a marker row is not newer conclusive evidence: {report:?}"
+    );
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "{report:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "no check re-minted: {pending:?}"
+    );
+}
+
 /// #575: a complete assessment that still carries `inconclusive`
 /// items is settled evidence — the check judged every required
 /// invariant and honestly reported the ones it cannot prove, a
@@ -12081,6 +16368,3536 @@ fn target_branch_move_stales_the_sealed_round() {
     );
 }
 
+/// Emit a target-branch revision observation through the ordinary
+/// ingest path so `current_target` and the assessment pass observe the
+/// move together.
+fn emit_branch_state(store: &SqliteStore, work_id: &WorkId, revision: &str, at: i64) {
+    workloop_core::work::handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: "main".into(),
+                state: BranchState::At {
+                    revision: rev(revision),
+                },
+            },
+            observed_unix_seconds: at,
+        },
+        at,
+    )
+    .unwrap();
+}
+
+fn moved_target(head: &str, target_revision: &str) -> DiffTarget {
+    DiffTarget {
+        change: change(),
+        head: rev(head),
+        base: None,
+        target_revision: Some(rev(target_revision)),
+    }
+}
+
+/// The change identity part of a review_target_moved_reassessment
+/// decision signature for one change pair.
+fn reassessment_decision_signature(change: &ChangeRequestRef) -> String {
+    serde_json::json!({
+        "change": {
+            "repository": &change.repository,
+            "change_request": &change.change_request,
+        }
+    })
+    .to_string()
+}
+
+/// Seal a complete round with producer decidability marks over an
+/// explicit diff target (the #860 moved-target fixtures need an
+/// explicit `target_revision`).
+fn seal_review_marked_for_target(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    target: &DiffTarget,
+    occurrences: &[(&str, Option<FindingDecidability>)],
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target.clone(),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: occurrences
+                    .iter()
+                    .map(|(key, disposition)| OccurrenceInput {
+                        source_key: (*key).into(),
+                        content_digest: None,
+                        severity: None,
+                        position: None,
+                        thread_id: None,
+                        summary: None,
+                        disposition: *disposition,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// Set the review ledger and state on an Execution so the #893 target-move
+/// fixtures start from a realistic charged-round world.
+fn set_review_execution_state(
+    store: &SqliteStore,
+    id: &ExecutionId,
+    state: ExecutionState,
+    invocations_used: u32,
+    review_rounds_used: u32,
+) {
+    let mut e = read_execution(store, id);
+    let from = e.state.clone();
+    e.state = state.clone();
+    e.waiting_reason = if state == ExecutionState::Waiting {
+        Some(WaitingReason::Reconciliation)
+    } else {
+        None
+    };
+    e.invocations_used = invocations_used;
+    e.review_rounds_used = review_rounds_used;
+    e.next_role = None;
+    apply_effects(
+        store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: from,
+        }],
+    );
+}
+
+/// Seal a complete review with occurrences and record an all-accept
+/// judgment covering exactly that set, so the moved-round disposition
+/// gate does not intercept the target-move reassessment fixture.
+fn seal_judged_review_for_target(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    work_id: &WorkId,
+    target: &DiffTarget,
+    source_keys: &[&str],
+) -> String {
+    seal_review_for_target(store, config, work_id, target, source_keys);
+    let (round_id, set_digest, occurrence_ids) = store
+        .transact(|tx| {
+            let round = tx.latest_round(work_id)?.expect("sealed round");
+            let occurrences = tx.occurrences(&round.id)?;
+            Ok::<_, StoreError>((
+                round.id.clone(),
+                round.set_digest.clone(),
+                occurrences.into_iter().map(|o| o.id).collect::<Vec<_>>(),
+            ))
+        })
+        .unwrap();
+    let decisions = occurrence_ids
+        .into_iter()
+        .map(|occurrence_id| FindingDecision {
+            occurrence_id,
+            choice: FindingChoice::Accept,
+            rationale: Some("accepted".into()),
+        })
+        .collect();
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRoundJudgment {
+                judgment: RoundJudgment {
+                    id: format!("jdg-{round_id}"),
+                    work_id: work_id.clone(),
+                    round_id: round_id.clone(),
+                    set_digest,
+                    decisions,
+                    actor_id: "op".into(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    round_id
+}
+
+/// Consume the pending Review request a reassessment admission minted so
+/// the next target move sees no duplicate owner.
+fn consume_pending_review_request(store: &SqliteStore, execution_id: &ExecutionId) {
+    let pending = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == *execution_id && r.role == InvocationRole::Review)
+        .expect("pending Review request");
+    apply_effects(
+        store,
+        &[Effect::MarkRequestConsumed {
+            request_id: pending.request_id,
+        }],
+    );
+}
+
+/// The durable v2 `CodeReview` body a real dispatch records for a
+/// Review Invocation — the proof `review_binds_target` reads to know
+/// which `(change, head, target_revision)` the review examined (#860).
+fn bind_review_request_body_for_target(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    request_id: &str,
+    review_invocation_id: &str,
+    head: &str,
+    target_revision: &str,
+) {
+    use workloop_core::worker_v2::*;
+    let repository = WireRepository {
+        host: "test-host".into(),
+        repository: "local-repo".into(),
+    };
+    let mut request = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: request_id.into(),
+        invocation_id: review_invocation_id.into(),
+        request_digest: String::new(),
+        store_id: "store".into(),
+        work_id: w.0.clone(),
+        execution_id: eid.0.clone(),
+        role: InvocationRole::Review,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: "0".repeat(40),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: "0".repeat(64),
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", w.0),
+            mount: "/workspace".into(),
+            read_only: true,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: NOW + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1_048_576,
+            max_log_bytes: 33_554_432,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Review,
+            protocol_versions: vec![
+                "taisan.worker.request/2".into(),
+                "taisan.worker.report/2".into(),
+            ],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::CodeReview {
+            target: DiffTarget {
+                change: change().change_request.as_str().to_string(),
+                base: "0".repeat(40),
+                head: head.to_string(),
+                diff_digest: "5".repeat(64),
+                target_revision: Some(target_revision.to_string()),
+            },
+            review_source: ReviewSourceRef {
+                source: "reviewer".into(),
+                bytes: 0,
+                digest: "6".repeat(64),
+                source_revision: "0".repeat(40),
+            },
+        },
+    };
+    request.request_digest = request.digest();
+    apply_effects(
+        store,
+        &[Effect::InsertWorkerRequestBody {
+            body: workloop_core::worker_v2::WorkerRequestBody {
+                request_id: request.request_id.clone(),
+                format_version: workloop_core::worker_v2::WORKER_REQUEST_V2_FORMAT.into(),
+                canonical_body: request.to_canonical_bytes(),
+                body_digest: request.digest(),
+            },
+        }],
+    );
+}
+
+/// #860: a target-branch-only move after a complete round with
+/// undispositioned findings does not leave the waiting Execution
+/// silently held — the old same-head round still reaches the human
+/// disposition gate with the move named, and its continuation is a
+/// fresh Review for the current target.
+#[test]
+fn waiting_execution_with_moved_target_gates_old_findings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-f"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    let old_target = moved_target("h1", "r1");
+    seal_review_for_target(&store, &config(), &work_id, &old_target, &["f1"]);
+    let old_round = latest_round_id(&store, &work_id);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "unmarked findings keep the human gate after the target moves"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "the moved-target continuation is a fresh review, not a stale-evidence writer"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("review_target_moved")),
+        "the operator gate names the target move: {:?}",
+        e.pause_reason
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains(&old_round)
+        }),
+        "the recorded decision names the stale round: {decisions:?}"
+    );
+    assert!(
+        round_decisions(&store, &old_round).is_empty(),
+        "undecidable findings record no machine disposition"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the disposition gate must not mint a Review past the hold"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).review_rounds_used,
+        0,
+        "no review round is charged while the disposition gate holds"
+    );
+}
+
+/// #860: producer-decidable findings on the stale same-head round are
+/// still auto-dispositioned after the target moves, the pause carries
+/// the automatic Review continuation, and firing it mints the fresh
+/// review for the current target.
+#[test]
+fn waiting_execution_auto_dispositions_moved_target_findings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-a"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    let old_round = latest_round_id(&store, &work_id);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the automatic finding gate holds before the due intent fires"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).review_rounds_used,
+        0,
+        "no review round is charged at pause time"
+    );
+    let records = round_decisions(&store, &old_round);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].choice, FindingChoice::Fix);
+    assert_eq!(records[0].actor_id, "auto-disposition");
+
+    fire_due_recovery(&store, NOW + 3);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(queued.next_role, Some(InvocationRole::Review));
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 4)?.is_some(),
+                "the fresh review admits for the current target"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .filter(|r| r.role == InvocationRole::Review)
+            .count(),
+        1,
+        "the continuation mints exactly one Review bound to the moved target: {pending:?}"
+    );
+}
+
+/// #860: a clean complete round on the stale target revision (zero
+/// findings) re-enters the review lane for the current target without
+/// an operator command, instead of holding the waiting Execution.
+#[test]
+fn waiting_execution_with_clean_moved_target_round_mints_review_for_new_target() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-c"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config(), &work_id, &moved_target("h1", "r1"), &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(
+        e.review_rounds_used, 1,
+        "the fresh review charges exactly one round"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+}
+
+/// #860: the target does not move — a complete current-target round
+/// keeps existing behavior unchanged and mints no extra review.
+#[test]
+fn unchanged_target_does_not_mint_extra_review() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-u"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    sweep(&store, &config(), NOW + 1).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.review_rounds_used, 0);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "a complete current-target round mints no extra review"
+    );
+}
+
+/// #860: reassessing the same moved target never mints a duplicate
+/// Review — neither while the first Review request is still pending nor
+/// once a Review Invocation bound to the current target exists.
+#[test]
+fn moved_target_reassessment_does_not_mint_duplicate_review() {
+    // Pending-request branch.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-d1"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config(), &work_id, &moved_target("h1", "r1"), &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    let first_request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the first Review request minted");
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "a pending Review request suppresses a duplicate mint: {pending:?}"
+    );
+    assert_eq!(pending[0].request_id, first_request.request_id);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.review_rounds_used, 1);
+    assert_eq!(e.state, ExecutionState::Waiting);
+
+    // Bound-Invocation branch.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-d2"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config(), &work_id, &moved_target("h1", "r1"), &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let request_id = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the first Review request minted")
+        .request_id;
+    apply_effects(
+        &store,
+        &[
+            Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-860".into()),
+                    request_id: request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &request_id,
+        "review-860",
+        "h1",
+        "r2",
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "a Review Invocation bound to the current target suppresses a duplicate mint"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.review_rounds_used, 1);
+    assert_eq!(e.state, ExecutionState::Waiting);
+}
+
+/// #860 review: once a fresh Review is bound to the current target, a
+/// stale same-head round's undispositioned findings must not preempt the
+/// fresh review's deterministic failure park on every waiting pass.
+#[test]
+fn moved_target_stale_findings_pause_does_not_preempt_review_failure() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-df"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(
+        &store,
+        &config(),
+        &work_id,
+        &moved_target("h1", "r1"),
+        &["f1"],
+    );
+    // The producing writer is Done so the failure taxonomy past the
+    // produce lane's early gate is reachable.
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: format!("{}:inv:0", e1.0),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: format!("{}:inv:0", e1.0),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("coding-860".into()),
+                    request_id: format!("{}:inv:0", e1.0),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    // A fresh Review Invocation bound to the current target resolved
+    // with a deterministic refusal while the Execution waits again.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let request_id = "e-1:inv:review-860";
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.into(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: request_id.into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-860-fail".into()),
+                    request_id: request_id.into(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        request_id,
+        "review-860-fail",
+        "h1",
+        "r2",
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("review-860-fail".into()),
+                request_id: request_id.into(),
+                classification: ReportClassification::Unavailable,
+                reason_code: Some("missing_required_input".into()),
+                detail: Some("the provider refused the request deterministically".into()),
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "review_refused"),
+        "the deterministic review failure parks under its own class: {decisions:?}"
+    );
+    let latest = decisions
+        .iter()
+        .max_by_key(|d| d.seq)
+        .expect("a decision is recorded");
+    assert_eq!(
+        latest.classification, "review_refused",
+        "the stale findings gate must not re-assert over the fresh review failure"
+    );
+}
+
+/// #927 shadow review: an inconclusive publication committed by the
+/// review-failure park path renders the hermes live PR identity when
+/// the change's durable record carries the display number even though
+/// the resolved open-change target itself omitted it.
+#[test]
+fn inconclusive_publication_resolves_display_number_from_recorded_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("inc-display-number"), NOW).unwrap(),
+    );
+    let unnumbered = ChangeRequestRef {
+        repository: repo(),
+        change_request: change().change_request.clone(),
+        display_number: None,
+    };
+    let numbered = ChangeRequestRef {
+        display_number: Some(7),
+        ..unnumbered.clone()
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open".into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", work_id.0),
+                        target_branch: "main".into(),
+                        title: "seed".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::HostActionResult {
+                        action_id: "act-open".into(),
+                        authenticated_actor: Some(publisher()),
+                        status: HostActionStatus::Applied,
+                        effects: vec![NormalizedEffectFact::ChangeOpened {
+                            change: unnumbered,
+                            head: rev("h1"),
+                            source_branch: format!("work/{}", work_id.0),
+                            target_branch: "main".into(),
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            },
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: numbered.clone(),
+                        head: rev("h1"),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            },
+        ],
+    );
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(
+        &store,
+        &config(),
+        &work_id,
+        &DiffTarget {
+            change: numbered.clone(),
+            head: rev("h1"),
+            base: None,
+            target_revision: Some(rev("r1")),
+        },
+        &["f1"],
+    );
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: format!("{}:inv:0", e1.0),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: format!("{}:inv:0", e1.0),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("coding-inc".into()),
+                    request_id: format!("{}:inv:0", e1.0),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let request_id = "e-1:inv:review-inc";
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.into(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: request_id.into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-inc-fail".into()),
+                    request_id: request_id.into(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        request_id,
+        "review-inc-fail",
+        "h1",
+        "r2",
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("review-inc-fail".into()),
+                request_id: request_id.into(),
+                classification: ReportClassification::Unavailable,
+                reason_code: Some("missing_required_input".into()),
+                detail: Some("the provider refused the request deterministically".into()),
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+
+    let publications = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap();
+    let inconclusive = publications
+        .iter()
+        .find(|p| p.verdict == workloop_core::publication::PublicationVerdict::Inconclusive)
+        .expect("the review-failure park commits an inconclusive obligation");
+    assert_eq!(inconclusive.snapshot_id, "live-local-repo-pr-7");
+    assert_eq!(inconclusive.change.display_number, Some(7));
+    assert!(
+        inconclusive
+            .body
+            .contains("snapshot `live-local-repo-pr-7` · snapshot_sha256 `"),
+        "{}",
+        inconclusive.body
+    );
+    let findings = publications
+        .iter()
+        .find(|p| p.verdict == workloop_core::publication::PublicationVerdict::Findings)
+        .expect("the sealed findings round commits an obligation");
+    assert_eq!(
+        inconclusive.snapshot_id, findings.snapshot_id,
+        "the inconclusive and findings publications for the same PR render one snapshot id"
+    );
+}
+
+/// #860 review: a transiently failed Review after a target-branch move
+/// re-enters the review lane instead of wedging behind stale-head
+/// coverage that misclassifies the head as covered.
+#[test]
+fn moved_target_transient_review_failure_retries_fresh_review() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-tr"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config(), &work_id, &moved_target("h1", "r1"), &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let first = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the first Review request minted");
+    apply_effects(
+        &store,
+        &[
+            Effect::MarkRequestConsumed {
+                request_id: first.request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-860-tr1".into()),
+                    request_id: first.request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &first.request_id,
+        "review-860-tr1",
+        "h1",
+        "r2",
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("review-860-tr1".into()),
+                request_id: first.request_id.clone(),
+                classification: ReportClassification::Failure {
+                    code: "internal_error".into(),
+                },
+                reason_code: None,
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(
+        e.review_rounds_used, 2,
+        "the transient retry charges a fresh review round"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_ne!(pending[0].request_id, first.request_id);
+}
+
+/// #893 w-192 sequence: a review runs on target revision `r1` while the
+/// target branch moves to `r2`. The collected result binds nothing and
+/// seals no round (stale seal rejected), and the waiting Execution is
+/// automatically reassessed for `r2` instead of wedging in
+/// `waiting|reconciliation`. The reassessment replaces the stale round's
+/// charge, so a `max_review_rounds: 1` budget already spent on the stale
+/// attempt does not terminally fail with `review_budget_exhausted`.
+#[test]
+fn review_target_move_during_review_reassesses_without_exhausting_round_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 1);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w192-move"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    let request_id = format!("{}:inv:0", e1.0);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("w192-review".into()),
+                    request_id: request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &request_id,
+        "w192-review",
+        "h1",
+        "r1",
+    );
+
+    // The review finished after the target branch advanced. Its result
+    // cannot bind: bind_review rejects the superseded target and no
+    // round seals.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.terminal_code, None, "no budget exhaustion: {e:?}");
+    assert_eq!(
+        e.review_rounds_used, 1,
+        "the reassessment replaced the stale review round rather than spending a second one"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.rounds_for_work(&work_id))
+            .unwrap()
+            .is_empty(),
+        "the stale review result sealed no round"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+    assert_eq!(pending[0].request_id, format!("{}:inv:1", e1.0));
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let reassessment = decisions
+        .iter()
+        .find(|d| d.classification == "review_target_moved_reassessment")
+        .expect("the reassessment is durably recorded");
+    assert!(
+        reassessment.detail.contains("r1 moved to r2")
+            && reassessment.detail.contains("w192-review")
+            && reassessment.detail.contains("rejected as stale"),
+        "the decision names the superseded target and discarded review: {}",
+        reassessment.detail
+    );
+}
+
+/// #893 w-202 gen3 -> gen6 sequence: target-branch movement after a
+/// sealed pass and after a same-head round invalidates the stale seal
+/// and forces a fresh review, but the reassessment replaces the stale
+/// round's charge instead of consuming another review round. The run
+/// stays under its review budget even at `max_review_rounds`, and the
+/// recorded decisions separate protocol convergence (target-bound round
+/// digest) from semantic convergence (target-independent finding
+/// identity digest).
+#[test]
+fn review_target_move_gen3_to_gen6_reassesses_credited_and_records_finding_identity() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(20, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w202-gen3"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    set_review_execution_state(&store, &e1, ExecutionState::Queued, 4, 4);
+
+    // gen3: complete clean pass on h1/r1, occupying the fourth charged
+    // round (the pre-move budget state).
+    let gen3_round =
+        seal_judged_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 4);
+
+    // Base moves r1 -> r2 after the clean pass: the stale seal is
+    // retained history and a fresh review for r2 is owed.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.review_rounds_used, 4, "gen4 reassessment is credited");
+    assert_eq!(e.terminal_code, None);
+    consume_pending_review_request(&store, &e1);
+
+    // gen4 completes on h1/r2 with one finding, judged accept/dismiss
+    // so the moved-round disposition gate does not hold the lane.
+    let gen4_round = seal_judged_review_for_target(
+        &store,
+        &config,
+        &work_id,
+        &moved_target("h1", "r2"),
+        &["cli-493"],
+    );
+
+    // The gen4 fix moves the head h2 -> normal gen5 review on h2/r2
+    // spends the fifth (max) round.
+    seed_head(&store, &work_id, "h2", NOW + 3);
+    set_review_execution_state(&store, &e1, ExecutionState::Queued, 6, 5);
+    let gen5_round = seal_judged_review_for_target(
+        &store,
+        &config,
+        &work_id,
+        &moved_target("h2", "r2"),
+        &["cli-482"],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 5);
+
+    // Base moves r2 -> r3 after gen5 (fix abandoned, no new head):
+    // gen6 reassesses h2/r3 at the spent max-review budget without
+    // terminal review_budget_exhausted because the stale round's charge
+    // is replaced.
+    emit_branch_state(&store, &work_id, "r3", NOW + 4);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.review_rounds_used, 5, "gen6 reassessment is credited");
+    assert_eq!(e.terminal_code, None);
+    consume_pending_review_request(&store, &e1);
+
+    // gen6 seals on h2/r3 with the same finding identity; another base
+    // move r3 -> r4 owes the ninth review and is still bounded/credited.
+    let gen6_round = seal_judged_review_for_target(
+        &store,
+        &config,
+        &work_id,
+        &moved_target("h2", "r3"),
+        &["cli-482"],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 7, 5);
+    emit_branch_state(&store, &work_id, "r4", NOW + 5);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.review_rounds_used, 5);
+    assert_eq!(
+        e.terminal_code, None,
+        "target movement alone never exhausts review budget"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+
+    // Stale seals are retained as history but none covers the current
+    // target: protocol convergence is the exact current-target round.
+    let rounds = store.transact(|tx| tx.rounds_for_work(&work_id)).unwrap();
+    assert_eq!(rounds.len(), 4, "gen3..gen6 rounds remain append-only");
+    assert!(
+        rounds.iter().all(|r| r.target != moved_target("h2", "r4")),
+        "no stale seal covers the current target"
+    );
+    assert!(
+        rounds
+            .iter()
+            .any(|r| r.id == gen3_round && r.target == moved_target("h1", "r1"))
+            && rounds
+                .iter()
+                .any(|r| r.id == gen4_round && r.target == moved_target("h1", "r2"))
+            && rounds
+                .iter()
+                .any(|r| r.id == gen5_round && r.target == moved_target("h2", "r2"))
+            && rounds
+                .iter()
+                .any(|r| r.id == gen6_round && r.target == moved_target("h2", "r3")),
+        "every superseded round stays historical evidence"
+    );
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let reassessments: Vec<_> = decisions
+        .iter()
+        .filter(|d| d.classification == "review_target_moved_reassessment")
+        .collect();
+    assert_eq!(reassessments.len(), 3, "three target-move reassessments");
+    let digest_after = |d: &str, field: &str| -> String {
+        let marker = format!("{field}=");
+        let start = d
+            .find(&marker)
+            .unwrap_or_else(|| panic!("{field} in {d:?}"))
+            + marker.len();
+        d[start..].split([';', ' ']).next().unwrap().to_string()
+    };
+    let gen3_detail = reassessments
+        .iter()
+        .find(|d| d.detail.contains(&gen3_round))
+        .expect("gen3 reassessment names the clean stale round");
+    assert!(
+        gen3_detail.detail.contains("protocol_set_digest=")
+            && gen3_detail.detail.contains("finding_identity_digest="),
+        "{}",
+        gen3_detail.detail
+    );
+    let r3_detail = reassessments
+        .iter()
+        .find(|d| d.detail.contains(&gen5_round))
+        .expect("r3 reassessment names the gen5 stale round");
+    let r4_detail = reassessments
+        .iter()
+        .find(|d| d.detail.contains(&gen6_round))
+        .expect("r4 reassessment names the gen6 stale round");
+    let gen5_protocol = digest_after(&r3_detail.detail, "protocol_set_digest");
+    let gen6_protocol = digest_after(&r4_detail.detail, "protocol_set_digest");
+    let gen5_semantic = digest_after(&r3_detail.detail, "finding_identity_digest");
+    let gen6_semantic = digest_after(&r4_detail.detail, "finding_identity_digest");
+    assert_ne!(
+        gen5_protocol, gen6_protocol,
+        "protocol convergence identity is target-bound: stale rounds on r2 and r3 differ"
+    );
+    assert_eq!(
+        gen5_semantic, gen6_semantic,
+        "semantic finding identity is target-independent: the same finding set keeps one identity"
+    );
+}
+
+/// #893 boundedness: after the per-change automatic reassessment bound is
+/// spent, another target move pauses for an operator decision with a Review
+/// continuation instead of wedging `waiting` or failing on budget exhaustion.
+#[test]
+fn repeated_target_move_reassessment_is_bounded_and_pauses_for_operator() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-bound"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 3);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 3);
+
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    assert_eq!(
+        e.review_rounds_used, 3,
+        "no extra round was minted at the bound"
+    );
+    assert_eq!(e.terminal_code, None);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the reassessment bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("reassessment bound (1) is spent")
+        }),
+        "{decisions:?}"
+    );
+}
+
+/// #893 finding (bug): recovery.max_review_arms_per_change bounds the
+/// automatic target-move reassessments per `(repository, change_request)`
+/// change, not per Work. A Work that already spent its automatic slot on
+/// an earlier change still has a full automatic reassessment budget when
+/// its current target is a different change; spending that change's slot
+/// pauses only that change's next move.
+#[test]
+fn target_move_reassessment_bound_is_per_change_not_per_work() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-per-change"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // The same native change_request id in another repository or on
+    // another host instance is not this change pair: its automatic
+    // reassessment decisions must not consume change A's bound.
+    let other_repo_change = ChangeRequestRef {
+        repository: RepositoryRef::new(host(), RepositoryId::trusted("other-repo")),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: None,
+    };
+    let other_host_change = ChangeRequestRef {
+        repository: RepositoryRef::new(HostInstanceId::trusted("other-host"), repo().repository),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: None,
+    };
+    store
+        .transact(|tx| {
+            for (id, other) in [
+                ("rd-other-repo-same-cr", &other_repo_change),
+                ("rd-other-host-same-cr", &other_host_change),
+            ] {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: id.into(),
+                        work_id: work_id.clone(),
+                        execution_id: None,
+                        classification: "review_target_moved_reassessment".into(),
+                        signature: Some(reassessment_decision_signature(other)),
+                        prerequisites: vec![],
+                        detail: "prior automatic reassessment in another repository pair".into(),
+                        usage_after: serde_json::json!({}),
+                        seq,
+                    },
+                })?;
+            }
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // Change A (cr-1): one automatic reassessment spends A's bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+
+    // The Work later opens a different change B (cr-2) with its own
+    // applied open receipt; current_target follows the newest receipt.
+    let change_b = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-2"),
+        display_number: Some(2),
+    };
+    let source_branch = format!("work/{}", work_id.0);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open-b".into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "second change".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test-b".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::HostActionResult {
+                        action_id: "act-open-b".into(),
+                        authenticated_actor: Some(publisher()),
+                        status: HostActionStatus::Applied,
+                        effects: vec![NormalizedEffectFact::ChangeOpened {
+                            change: change_b.clone(),
+                            head: rev("h1"),
+                            source_branch,
+                            target_branch: "main".into(),
+                        }],
+                    },
+                    observed_unix_seconds: NOW + 3,
+                },
+            },
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: change_b.clone(),
+                        head: rev("h1"),
+                    },
+                    observed_unix_seconds: NOW + 3,
+                },
+            },
+        ],
+    );
+
+    let target_b_r2 = DiffTarget {
+        change: change_b.clone(),
+        head: rev("h1"),
+        base: None,
+        target_revision: Some(rev("r2")),
+    };
+    seal_review_for_target(&store, &config, &work_id, &target_b_r2, &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+
+    // Change B's first target move uses B's own automatic budget even
+    // though change A already spent the Work's only automatic slot.
+    emit_branch_state(&store, &work_id, "r3", NOW + 4);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.terminal_code, None);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let admitted_automatic: Vec<_> = decisions
+        .iter()
+        .filter(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites.is_empty()
+                && d.execution_id.as_ref() == Some(&e1)
+        })
+        .collect();
+    assert_eq!(
+        admitted_automatic.len(),
+        2,
+        "change A and change B each spent their own automatic slot: {decisions:?}"
+    );
+    let latest = admitted_automatic
+        .last()
+        .expect("change B reassessment recorded");
+    assert!(
+        latest
+            .detail
+            .contains("review target revision r2 moved to r3"),
+        "{}",
+        latest.detail
+    );
+    let signature: serde_json::Value =
+        serde_json::from_str(latest.signature.as_deref().expect("decision signature")).unwrap();
+    assert_eq!(signature["change"]["repository"]["host"], "test-host");
+    assert_eq!(
+        signature["change"]["repository"]["repository"],
+        "local-repo"
+    );
+    assert_eq!(signature["change"]["change_request"], "cr-2");
+
+    // Change B's next move spends B's own bound and pauses for an
+    // operator decision instead of minting another automatic review.
+    consume_pending_review_request(&store, &e1);
+    let target_b_r3 = DiffTarget {
+        change: change_b,
+        head: rev("h1"),
+        base: None,
+        target_revision: Some(rev("r3")),
+    };
+    seal_review_for_target(&store, &config, &work_id, &target_b_r3, &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 5);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past change B's spent reassessment bound"
+    );
+}
+
+/// #893 finding (pi round-10): a reassessment decision whose signature is
+/// absent, missing `change`, or malformed must not consume any change's
+/// automatic reassessment budget; the current change can still admit its
+/// own automatic reassessment and record its valid change identity.
+#[test]
+fn target_move_reassessment_bound_ignores_missing_or_malformed_change_identity() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-bad-identity"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    store
+        .transact(|tx| {
+            for (id, signature) in [
+                ("rd-legacy-none", None),
+                (
+                    "rd-missing-change",
+                    Some(
+                        serde_json::json!({
+                            "request_id": "legacy",
+                            "review_credit": true,
+                        })
+                        .to_string(),
+                    ),
+                ),
+                (
+                    "rd-malformed-change",
+                    Some(serde_json::json!({"change": "not-a-change-object"}).to_string()),
+                ),
+            ] {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: id.into(),
+                        work_id: work_id.clone(),
+                        execution_id: None,
+                        classification: "review_target_moved_reassessment".into(),
+                        signature,
+                        prerequisites: vec![],
+                        detail: "decision without a usable change identity".into(),
+                        usage_after: serde_json::json!({}),
+                        seq,
+                    },
+                })?;
+            }
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.terminal_code, None);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.signature.as_deref().is_some_and(|signature| {
+                    serde_json::from_str::<serde_json::Value>(signature)
+                        .ok()
+                        .is_some_and(|value| {
+                            value.get("change").is_some_and(|change| {
+                                change.get("change_request").and_then(|id| id.as_str())
+                                    == Some("cr-1")
+                            })
+                        })
+                })
+        })
+        .expect("the admitted reassessment records the current change identity");
+    assert!(
+        recorded
+            .detail
+            .contains("review target revision r1 moved to r2"),
+        "{}",
+        recorded.detail
+    );
+}
+
+/// #893 finding (data): a pre-spawn refusal of a credited target-move
+/// reassessment must not refund the stale round's charge the refused
+/// admission never added. The reassessment keeps `review_rounds_used`
+/// at the replaced charge, re-arms the Review continuation, and the
+/// resumed attempt still admits on the credited seam instead of
+/// terminally failing with `review_budget_exhausted`.
+#[test]
+fn dispatch_refused_after_credited_reassessment_keeps_the_stale_round_charge() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 1);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-refuse"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // Target moves: the credited reassessment admits at max_review_rounds=1
+    // without adding a round.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let adopted = read_execution(&store, &e1);
+    assert_eq!(adopted.state, ExecutionState::Ready, "{adopted:?}");
+    assert_eq!(adopted.review_rounds_used, 1);
+    let refused_request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the reassessment minted a Review request");
+    assert_eq!(refused_request.role, InvocationRole::Review);
+
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_request.request_id.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.review_rounds_used, 1,
+        "the credited reassessment charged no new round, so its refusal refunds none: {e:?}"
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    assert_eq!(e.terminal_code, None);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|v| v.as_str())
+                        == Some(refused_request.request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(true)
+                })
+        }),
+        "the reassessment decision binds the minted request and its credit: {decisions:?}"
+    );
+
+    // Resume and admit again at the spent review-round bound: the same
+    // target-move obligation still credits the replacement charge.
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w893-refuse-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 4,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_some(),
+                "the resumed credited reassessment admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.terminal_code, None, "no review_budget_exhausted: {e:?}");
+    assert_eq!(e.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .filter(|r| r.role == InvocationRole::Review)
+            .count(),
+        2,
+        "the refused request stays recorded and the resumed one is the fresh Review: {pending:?}"
+    );
+    assert!(
+        pending.iter().any(|r| {
+            r.request_id == format!("{}:inv:2", e1.0)
+                && r.role == InvocationRole::Review
+                && r.execution_id == e1
+        }),
+        "{pending:?}"
+    );
+}
+
+/// #893 finding (bug): a Review request already proven `DispatchRefused`
+/// but left unconsumed is not attached to the review obligation. A stale
+/// moved-target round with undispositioned findings must still reach the
+/// moved-target disposition pause instead of wedging the Waiting Execution
+/// (the #893 reassessment context ignores refused requests while the
+/// disposition gate and #860 fallback treated them as pending).
+#[test]
+fn refused_pending_review_request_does_not_skip_moved_target_disposition_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-refused-gate"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("stale-finding", None)],
+    );
+
+    let refused_request = "refused-review-request".to_string();
+    apply_effects(
+        &store,
+        &[Effect::InsertRequest {
+            request: InvocationRequest {
+                request_id: refused_request.clone(),
+                work_id: work_id.clone(),
+                execution_id: e1.clone(),
+                role: InvocationRole::Review,
+                spec_revision: 1,
+                payload: serde_json::json!({"required_artifacts": []}),
+                adapter_binding: None,
+                placement: None,
+                resume_note: None,
+            },
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_request.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
+
+    // The target branch moves while the refused request row remains
+    // unconsumed and the stale round still owes an undispositioned finding.
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(
+        held.state,
+        ExecutionState::Paused,
+        "the moved-target disposition gate must pause instead of wedging Waiting: {held:?}"
+    );
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "no fresh Review is minted past undispositioned findings and the refused request stays recorded: {pending:?}"
+    );
+    assert_eq!(pending[0].request_id, refused_request);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("undispositioned findings")
+        }),
+        "the moved-target disposition pause is recorded: {decisions:?}"
+    );
+}
+
+/// #893 finding sibling: an Abandoned (launch-refused) Review invocation
+/// bound to the current target is not a fresh attempt owning the lane and
+/// must not skip the moved-target disposition gate. The #893 context
+/// already ignores Abandoned invocations; the gate and #860 bound-owner
+/// checks now match, so the undispositioned stale round still pauses
+/// instead of leaving the Waiting execution wedged.
+#[test]
+fn abandoned_review_invocation_does_not_skip_moved_target_disposition_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-abandoned-gate"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("stale-finding", None)],
+    );
+    let abandoned_request = "abandoned-review-request".to_string();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: abandoned_request.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("abandoned-review".into()),
+                    request_id: abandoned_request.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Abandoned,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &abandoned_request,
+        "abandoned-review",
+        "h1",
+        "r2",
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let held = read_execution(&store, &e1);
+    assert_eq!(
+        held.state,
+        ExecutionState::Paused,
+        "an abandoned invocation bound to the current target must not skip the moved-target disposition gate: {held:?}"
+    );
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].request_id, abandoned_request);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("undispositioned findings")
+        }),
+        "the moved-target disposition pause is recorded: {decisions:?}"
+    );
+}
+
+/// #893 finding (pi CONSIDER): an unconsumed `DispatchRefused` Review
+/// request must not suppress the #893 fresh credited Review mint when the
+/// moved-target round has no undispositioned findings. The refused row
+/// stays recorded history alongside the newly minted Review request.
+#[test]
+fn refused_pending_review_request_does_not_suppress_fresh_reassessment_mint() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-refused-mint"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    let refused_request = "refused-disposition-clear-request".to_string();
+    apply_effects(
+        &store,
+        &[Effect::InsertRequest {
+            request: InvocationRequest {
+                request_id: refused_request.clone(),
+                work_id: work_id.clone(),
+                execution_id: e1.clone(),
+                role: InvocationRole::Review,
+                spec_revision: 1,
+                payload: serde_json::json!({"required_artifacts": []}),
+                adapter_binding: None,
+                placement: None,
+                resume_note: None,
+            },
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_request.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(
+        admitted.state,
+        ExecutionState::Ready,
+        "the refused pending row must not suppress the fresh credited Review mint: {admitted:?}"
+    );
+    assert_eq!(admitted.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        2,
+        "the refused request stays recorded alongside the fresh Review request: {pending:?}"
+    );
+    assert!(pending.iter().any(|r| r.request_id == refused_request));
+    let fresh = pending
+        .iter()
+        .find(|r| r.request_id != refused_request)
+        .expect("fresh Review request minted");
+    assert_eq!(fresh.role, InvocationRole::Review);
+    assert_eq!(fresh.execution_id, e1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|id| id.as_str())
+                        == Some(fresh.request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(true)
+                })
+        }),
+        "the fresh reassessment decision binds the new request with credit: {decisions:?}"
+    );
+}
+
+/// #893 finding (pi CONSIDER): a refusal observation must not override a
+/// non-Abandoned invocation for the same request id. Request ids are one
+/// attempt each, so the live/completed pending request still owns the
+/// obligation and suppresses a duplicate Review mint.
+#[test]
+fn live_review_invocation_keeps_pending_request_owned_despite_refusal_observation() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-live-wins"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    let request_id = "live-review-request".to_string();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("live-review".into()),
+                    request_id: request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &request_id,
+        "live-review",
+        "h1",
+        "r1",
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: request_id.clone(),
+                code: "request.body_missing".into(),
+                detail: "stale refusal observation for the same request id".into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(
+        held.state,
+        ExecutionState::Waiting,
+        "a live/completed invocation keeps the pending request owned despite refusal evidence: {held:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "no duplicate Review is minted: {pending:?}"
+    );
+    assert_eq!(pending[0].request_id, request_id);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "review_target_moved_reassessment"),
+        "no reassessment mint decision for the still-owned pending request: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): when the per-change reassessment bound is spent
+/// at `review_rounds_used == max_review_rounds`, the operator decision
+/// releasing the Review continuation must admit a fresh Review for the
+/// current target without terminally failing `review_budget_exhausted`.
+/// The fresh round replaces the stale round's charge.
+#[test]
+fn operator_resume_after_reassessment_bound_grants_credited_review_at_max_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 1)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-op-resume"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // First move: automatic reassessment credits the stale round and
+    // consumes the per-change automatic bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+
+    // Second move with the bound spent pauses for an operator decision
+    // with a Review continuation, at the full review-round budget.
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    assert_eq!(held.review_rounds_used, 1);
+    assert_eq!(held.terminal_code, None);
+
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w893-op-resume-command",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 4,
+    )
+    .unwrap();
+    accepted(&resumed);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(queued.next_role, Some(InvocationRole::Review));
+
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_some(),
+                "the operator-approved reassessment admits at the spent review budget"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(
+        e.terminal_code, None,
+        "operator-approved fresh review never terminally fails review_budget_exhausted: {e:?}"
+    );
+    assert_eq!(
+        e.review_rounds_used, 1,
+        "the fresh round replaces the stale round's charge"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+    assert_eq!(pending[0].request_id, format!("{}:inv:4", e1.0));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|v| v.as_str())
+                        == Some(pending[0].request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(true)
+                })
+        }),
+        "the operator-authorized reassessment records its credit, prerequisite, and request id: {decisions:?}"
+    );
+}
+
+/// #893 finding (consider, audit evidence): when both an older sealed
+/// round and a newer unsealed same-head Review result are superseded by
+/// the current target move, the reassessment decision names the newest
+/// superseded target revision as the old revision while retaining the
+/// older stale round referenced as history.
+#[test]
+fn review_target_move_reassessment_names_newest_superseded_revision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 2,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-newest"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    let r1_round = store
+        .transact(|tx| tx.latest_round(&work_id))
+        .unwrap()
+        .expect("r1 round sealed")
+        .id;
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // r1 -> r2: automatic reassessment admits; consume the request and
+    // finish an unsealed Review bound to r2 (no Review fact seals a round).
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let r2_request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("r2 reassessment request");
+    apply_effects(
+        &store,
+        &[
+            Effect::MarkRequestConsumed {
+                request_id: r2_request.request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-r2-unsealed".into()),
+                    request_id: r2_request.request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &r2_request.request_id,
+        "review-r2-unsealed",
+        "h1",
+        "r2",
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 1);
+
+    // r2 -> r3 during the unsealed review: the decision must name r2 (the
+    // newest superseded target) as old revision, with the r1 round kept
+    // as historical stale-round evidence.
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "review_target_moved_reassessment")
+        .expect("r3 reassessment decision");
+    assert!(
+        latest
+            .detail
+            .contains("review target revision r2 moved to r3"),
+        "names the newest superseded target revision: {}",
+        latest.detail
+    );
+    assert!(
+        latest.detail.contains(&r1_round) && latest.detail.contains("review-r2-unsealed"),
+        "keeps the stale round and the unsealed stale review as sources: {}",
+        latest.detail
+    );
+
+    // Consume the r3 reassessment and move the target once more: the
+    // per-change bound (2) is spent, so the bound-spent pause detail
+    // must still name the newest superseded r2 revision, not the older
+    // r1 round's target revision.
+    consume_pending_review_request(&store, &e1);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 4);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let pause = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        })
+        .expect("r4 bound-spent pause decision");
+    assert!(
+        pause
+            .detail
+            .contains("review target revision r2 moved to r4")
+            && pause.detail.contains("reassessment bound (2) is spent"),
+        "bound-spent detail names the newest superseded revision: {}",
+        pause.detail
+    );
+}
+
+/// #893 finding (data): when a stale completed Review result and a newer
+/// complete sealed round are both superseded by the current target move,
+/// both the admitted reassessment decision and the bound-spent pause
+/// detail name the newest superseded target revision (the later-observed
+/// round revision), not unconditionally the stale Review's revision.
+#[test]
+fn review_target_move_reassessment_names_newest_sealed_round_revision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 2,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-newest-sealed"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+
+    // A completed Review bound to r1 stays unsealed (its result was
+    // superseded before any round sealed).
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: "review-r1-request".into(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: "review-r1-request".into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-r1-stale".into()),
+                    request_id: "review-r1-request".into(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        "review-r1-request",
+        "review-r1-stale",
+        "h1",
+        "r1",
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // r1 -> r2: automatic reassessment admits (slot 1/2); consume the
+    // request and seal a complete round for r2, newer than the stale
+    // Review result bound to r1.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    let r2_round = store
+        .transact(|tx| tx.latest_round(&work_id))
+        .unwrap()
+        .expect("r2 round sealed")
+        .id;
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 1);
+
+    // r2 -> r3: both the r2 sealed round and the stale r1 Review result
+    // are superseded; the newest superseded target revision is r2.
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "review_target_moved_reassessment")
+        .expect("r3 reassessment decision");
+    assert!(
+        latest
+            .detail
+            .contains("review target revision r2 moved to r3"),
+        "names the newest superseded target revision: {}",
+        latest.detail
+    );
+    assert!(
+        latest.detail.contains(&r2_round) && latest.detail.contains("review-r1-stale"),
+        "keeps the stale round and the stale review as sources: {}",
+        latest.detail
+    );
+
+    // Consume the r3 reassessment (slot 2/2); the next move spends the
+    // bound, and the bound-spent pause detail must still name r2.
+    consume_pending_review_request(&store, &e1);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 4);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let pause = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        })
+        .expect("r4 bound-spent pause decision");
+    assert!(
+        pause
+            .detail
+            .contains("review target revision r2 moved to r4")
+            && pause.detail.contains("reassessment bound (2) is spent"),
+        "bound-spent detail names the newest superseded revision: {}",
+        pause.detail
+    );
+}
+
+/// #893 finding (pi round-6): a review-arm adopted Work stores the
+/// change in the separate change_bindings row (the works.change_binding
+/// column is NULL), so `applied_opened_change` cannot supply the target
+/// branch. The reassessment old-revision ranking must resolve the
+/// adopted binding like `current_target` instead of falling back to
+/// stale_review-first.
+#[test]
+fn review_target_move_reassessment_ranks_adopted_work_target_timeline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 2,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (template_id, _) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-adopted-newest"), NOW).unwrap(),
+    );
+    let template_work = store
+        .transact(|tx| tx.work(&template_id))
+        .unwrap()
+        .expect("template work");
+    let template_spec = store
+        .transact(|tx| tx.spec(&template_id, Some(template_work.approved_spec)))
+        .unwrap()
+        .expect("template spec");
+    // Review-arm adopted shape: provenance Adopted, NULL embedded
+    // binding column, durable change_bindings row carrying the branch.
+    let (work_id, e1) = store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let work_id = WorkId(tx.alloc_id("w")?);
+            let execution_id = ExecutionId(tx.alloc_id("e")?);
+            let work = Work {
+                id: work_id.clone(),
+                version: 1,
+                binding: template_work.binding.clone(),
+                spec: 1,
+                approved_spec: 1,
+                source_gate: SourceGate::NotApplicable,
+                policy: config.policy.clone(),
+                provenance: WorkProvenance::Adopted,
+                created_seq: seq,
+                change_binding: None,
+                terminal_intent: None,
+                terminal_intent_seq: None,
+            };
+            let mut spec = template_spec.clone();
+            spec.work_id = work_id.clone();
+            spec.recorded_seq = seq;
+            let execution = Execution {
+                id: execution_id.clone(),
+                work_id: work_id.clone(),
+                ordinal: 0,
+                state: ExecutionState::Queued,
+                waiting_reason: None,
+                desired_action: None,
+                stop_cause: None,
+                terminal_code: None,
+                pause_reason: None,
+                repair_prerequisites: vec![],
+                outcome: None,
+                enqueued_seq: seq,
+                allowed_effects: config.allowed_effects.clone(),
+                input: InvocationInput {
+                    input: serde_json::json!({}),
+                    resume: false,
+                    next_execution_input: None,
+                    previous_execution_outcome: None,
+                },
+                budget: config.budget.clone(),
+                invocations_used: 0,
+                review_rounds_used: 0,
+                started_seq: None,
+                started_unix_seconds: None,
+                recovery_attempts_used: 0,
+                recovery_deadline_unix_seconds: None,
+                uncertain_since_unix_seconds: None,
+                paused_since_unix_seconds: None,
+                paused_seconds_total: 0,
+                next_role: Some(InvocationRole::Review),
+                resume_note: None,
+                paused_waiting_reason: None,
+            };
+            tx.apply(&Effect::InsertWork {
+                work,
+                spec,
+                issue_refs: vec![],
+                claims: vec![],
+                usage: WorkUsage::new(&work_id),
+            })?;
+            tx.apply(&Effect::InsertExecution { execution })?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo(),
+                    change_request: "cr-1".to_string(),
+                    work_id: work_id.clone(),
+                    target_branch: Some("main".to_string()),
+                    base: None,
+                    target_revision: Some(rev("r1")),
+                    provenance: workloop_core::arm::BindingProvenance::Adopted,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            Ok::<_, StoreError>((work_id, execution_id))
+        })
+        .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::InsertObservation {
+            observation: Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change(),
+                    head: rev("h1"),
+                },
+                observed_unix_seconds: NOW,
+            },
+        }],
+    );
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: "review-r1-request".into(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: "review-r1-request".into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-r1-adopted-stale".into()),
+                    request_id: "review-r1-request".into(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        "review-r1-request",
+        "review-r1-adopted-stale",
+        "h1",
+        "r1",
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    let r2_round = store
+        .transact(|tx| tx.latest_round(&work_id))
+        .unwrap()
+        .expect("r2 round sealed")
+        .id;
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 1);
+
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "review_target_moved_reassessment")
+        .expect("r3 reassessment decision");
+    assert!(
+        latest
+            .detail
+            .contains("review target revision r2 moved to r3"),
+        "adopted Work ranks the observed target timeline: {}",
+        latest.detail
+    );
+    assert!(
+        latest.detail.contains(&r2_round) && latest.detail.contains("review-r1-adopted-stale"),
+        "keeps the stale round id and stale review as history: {}",
+        latest.detail
+    );
+
+    consume_pending_review_request(&store, &e1);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 4);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let pause = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        })
+        .expect("r4 bound-spent pause decision");
+    assert!(
+        pause
+            .detail
+            .contains("review target revision r2 moved to r4")
+            && pause.detail.contains("reassessment bound (2) is spent"),
+        "adopted Work pause names the observed newest revision: {}",
+        pause.detail
+    );
+}
+
+/// #893 finding (bug): an automatic requeue from the moved-target
+/// disposition pause (`AutomaticRequeue` with Review continuation)
+/// reaches admission directly, bypassing the assess_completion bound
+/// check. The admission seam must enforce the per-change automatic
+/// reassessment bound, pause for an operator decision when spent, and
+/// only let an operator-authorized resume reopen the credited review.
+#[test]
+fn automatic_requeue_target_move_reassessment_respects_bound_at_admission() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-auto-bound"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // First target move consumes the automatic reassessment bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+
+    // A marked (producer-decidable) stale round on r2 takes the #860
+    // disposition pause with AutomaticRequeue when the target moves r3.
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r2"),
+        &[("f2", Some(FindingDecidability::Finding))],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused, "{paused:?}");
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(paused.next_role, Some(InvocationRole::Review));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the automatic disposition pause holds before its intent fires"
+    );
+
+    // Fire the AutomaticRequeue continuation: it queues the Execution,
+    // and the direct admission seam enforces the spent bound instead of
+    // minting another credited automatic reassessment.
+    fire_due_recovery(&store, NOW + 4);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(queued.next_role, Some(InvocationRole::Review));
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_none(),
+                "the automatic requeue must not admit past the reassessment bound"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    assert_eq!(held.review_rounds_used, 1);
+    assert_eq!(held.terminal_code, None);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the automatic reassessment bound"
+    );
+    let admitted_reassessment_count = |store: &SqliteStore| -> usize {
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .into_iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment"
+                    && !d
+                        .prerequisites
+                        .iter()
+                        .any(|p| matches!(p, RepairPrerequisite::OperatorDecision))
+            })
+            .count()
+    };
+    assert_eq!(
+        admitted_reassessment_count(&store),
+        1,
+        "the bound-spent pause records no admitted reassessment decision"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("r2 moved to r3")
+                && d.detail.contains("reassessment bound (1) is spent")
+        }),
+        "the bound-spent pause is recorded for the operator: {decisions:?}"
+    );
+
+    // The operator decision releasing that pause authorizes one fresh
+    // credited Review at the spent bound.
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w893-auto-bound-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 6,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 7)?.is_some(),
+                "operator-authorized resume admits the fresh credited Review"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.terminal_code, None);
+    assert_eq!(e.review_rounds_used, 1);
+    assert_eq!(
+        admitted_reassessment_count(&store),
+        1,
+        "the operator-authorized admission records an OperatorDecision decision, not an automatic slot"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.classification == "operator_review_reassessment_authorization")
+            .count(),
+        1,
+        "the operator resume records one authorization marker: {decisions:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+
+    // A later automatic queueing on the same Execution is a new queueing:
+    // the earlier operator marker is scoped to the previous enqueued_seq
+    // and must not let an AutomaticRequeue continuation bypass the bound
+    // again.
+    consume_pending_review_request(&store, &e1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r3"),
+        &[("f3", Some(FindingDecidability::Finding))],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 9, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 8);
+    let paused_again = read_execution(&store, &e1);
+    assert_eq!(
+        paused_again.state,
+        ExecutionState::Paused,
+        "{paused_again:?}"
+    );
+    assert_eq!(
+        paused_again.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(paused_again.next_role, Some(InvocationRole::Review));
+    fire_due_recovery(&store, NOW + 9);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 10)?.is_none(),
+                "the stale operator marker must not authorize a later automatic queueing"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let held_again = read_execution(&store, &e1);
+    assert_eq!(held_again.state, ExecutionState::Paused, "{held_again:?}");
+    assert_eq!(
+        held_again.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held_again.next_role, Some(InvocationRole::Review));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the bound on the later automatic queueing"
+    );
+    assert_eq!(
+        admitted_reassessment_count(&store),
+        1,
+        "the later bound-spent pause adds no admitted reassessment decision"
+    );
+}
+
+/// #893 finding (bug): a fresh Execution (review_rounds_used == 0)
+/// with Work-level stale rounds must still derive the reassessment
+/// context: the first automatic reassessment records its decision with
+/// review_credit=false and consumes the current change's automatic bound,
+/// so the next target move pauses instead of minting past it.
+#[test]
+fn fresh_execution_target_move_reassessment_records_decision_and_respects_change_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-fresh-zero"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 0);
+
+    // First move on a fresh zero-review-round Execution: the replacement
+    // has no prior charge to credit, so it charges one round but still
+    // records the target-move reassessment and consumes the Work bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites.is_empty()
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|v| v.as_str())
+                        == Some(pending[0].request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(false)
+                })
+        }),
+        "the fresh-execution reassessment decision is recorded without credit: {decisions:?}"
+    );
+
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 1);
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the change-level bound spent on the zero-round admission pauses the next move"
+    );
+}
+
+/// #893 finding (bug): an AutomaticRequeue admission on a fresh
+/// zero-review-round Execution must respect a spent automatic bound for
+/// the current change instead of skipping the context derivation; it
+/// pauses OperatorDecision and records no admitted reassessment decision.
+#[test]
+fn fresh_execution_automatic_requeue_reassessment_respects_change_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-fresh-requeue"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    // Seed a prior automatic reassessment decision already spent for the
+    // Work's current change.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-work-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: Some(reassessment_decision_signature(&change())),
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment on the change".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 0);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused, "{paused:?}");
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(paused.next_role, Some(InvocationRole::Review));
+
+    fire_due_recovery(&store, NOW + 3);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 4)?.is_none(),
+                "a zero-round AutomaticRequeue must still honor the current change's bound"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    assert_eq!(held.review_rounds_used, 0);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted on the fresh zero-round Execution past the change bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        1,
+        "the seed is the only automatic reassessment decision: {decisions:?}"
+    );
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("reassessment bound (1) is spent")
+        }),
+        "the bound-spent pause decision is recorded: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): the target-move reassessment-bound pause must
+/// not preempt a terminal invocation-budget failure; the terminal gate
+/// runs first and settles `invocation_budget_exhausted` instead of
+/// pausing for an operator decision.
+#[test]
+fn reassessment_bound_pause_does_not_preempt_terminal_invocation_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(1, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-term-inv"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-term-inv-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: Some(reassessment_decision_signature(&change())),
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    // invocations_used == max_invocations (1): the next admission is
+    // terminally budget-exhausted.
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted on the terminally exhausted Execution"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the bound-spent operator pause must not preempt terminal invocation exhaustion: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): the target-move reassessment-bound pause must
+/// not preempt the terminal runtime-budget gate on the Waiting
+/// assess-completion reassessment path.
+#[test]
+fn reassessment_bound_pause_does_not_preempt_terminal_runtime_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            automatic_time_limit_seconds: 24 * 3600,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-term-rt"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-term-rt-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: Some(reassessment_decision_signature(&change())),
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+    let mut over_runtime = read_execution(&store, &e1);
+    over_runtime.started_unix_seconds = Some(NOW - config.budget.runtime_limit_seconds as i64 - 10);
+    over_runtime.started_seq = Some(1);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: over_runtime,
+            expected_state: ExecutionState::Waiting,
+        }],
+    );
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the runtime bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the bound-spent operator pause must not preempt terminal runtime exhaustion: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): the target-move reassessment-bound pause must
+/// not preempt the Work-wide automatic-time terminal gate on the
+/// Waiting assess-completion reassessment path.
+#[test]
+fn reassessment_bound_pause_does_not_preempt_terminal_automatic_time_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            automatic_time_limit_seconds: 4 * 3600,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-term-auto"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-term-auto-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: Some(reassessment_decision_signature(&change())),
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })?;
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.first_dispatch_unix_seconds =
+                Some(NOW - config.policy.automatic_time_limit_seconds as i64 - 10);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the automatic-time bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the bound-spent operator pause must not preempt terminal automatic-time exhaustion: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): an operator-authorized target-move Review
+/// admission before the automatic bound is spent records its decision
+/// with the OperatorDecision prerequisite, so it never consumes an
+/// automatic reassessment slot; the next automatic target move still
+/// uses its own bounded slot.
+#[test]
+fn operator_authorized_reassessment_does_not_consume_automatic_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 2,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-op-slot"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // First automatic reassessment consumes automatic slot 1 of 2.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+
+    // A moved-target stale round with an unmarked finding pauses at the
+    // #860 human disposition gate (OperatorDecision + Review continuation).
+    seal_review_for_target(
+        &store,
+        &config,
+        &work_id,
+        &moved_target("h1", "r2"),
+        &["undecided"],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let gated = read_execution(&store, &e1);
+    assert_eq!(gated.state, ExecutionState::Paused, "{gated:?}");
+    assert_eq!(
+        gated.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(gated.next_role, Some(InvocationRole::Review));
+
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w893-op-slot-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 4,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_some(),
+                "the operator-authorized Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.review_rounds_used, 1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        1,
+        "operator-authorized admission consumes no automatic slot: {decisions:?}"
+    );
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the operator-authorized admission records its prerequisite: {decisions:?}"
+    );
+
+    // Automatic slot 2 of 2 is still available for the next target move.
+    // The operator marker is still newer than enqueued_seq, but this
+    // assess_completion mint runs from Waiting: only the queued admission
+    // it was recorded for may consult the marker, so this automatic move
+    // must record an automatic decision and consume slot 2.
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r3"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 6);
+    let next = read_execution(&store, &e1);
+    assert_eq!(
+        next.state,
+        ExecutionState::Ready,
+        "the second automatic reassessment still has its slot: {next:?}"
+    );
+    assert_eq!(next.review_rounds_used, 1);
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        2,
+        "the next automatic reassessment consumes slot 2"
+    );
+}
+
 /// Regression (acceptance): a `ChangeOpened` receipt for a different
 /// repository is never adopted as the Work's change — repository
 /// identity, not receipt shape, binds a change to the Work.
@@ -12290,7 +20107,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -12355,7 +20172,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12407,7 +20224,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12500,7 +20317,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -12598,7 +20415,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -12707,7 +20524,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -12767,8 +20584,2244 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 41, "the upgrade lands on the current format");
+    assert_eq!(version, 47, "the upgrade lands on the current format");
     drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831: a v41 store lacks the `work_usage.human_wait_open_since_unix_seconds`
+/// marker column; opening it adds the column and — forward-looking only —
+/// anchors the marker at the upgrade instant for every Work that is
+/// already mid-wait (no nonterminal Execution, no open arm able to mint
+/// one). A dead Work still holding an open arm keeps waiting on the
+/// machinery, not the operator: no marker. A live Work is untouched.
+#[test]
+fn a_v41_store_anchors_the_wait_marker_on_already_dead_works() {
+    let root = temp_root("upgrade-v41-wait-marker");
+    let db = root.join("store.db");
+    let (dead_work, armed_dead_work, live_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        // Two dead Works — only the executions differ at upgrade time;
+        // the second keeps an open arm bound through its change.
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        let (armed_dead_work, e_armed) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-armed"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-armed-cancel",
+                    CommandBody::Cancel {
+                        work_id: armed_dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_armed).state,
+            ExecutionState::Cancelled
+        );
+        let (live_work, _e_live) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-live"), NOW).unwrap(),
+        );
+        drop(store);
+        (dead_work, armed_dead_work, live_work)
+    };
+    // Reshape into a faithful v41 file: the marker column absent, the
+    // open arm bound to the second dead Work's change.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-armed', ?1, 'lane', 1)",
+            [&armed_dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-migrated', \
+                     '{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-armed', \
+                     '{\"repository\":{\"host\":\"test-host\",\"repository\":\"armed-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    // Reopen: the column lands and the backfill anchors only the Work
+    // that has nothing left able to act.
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+        let usage = store
+            .transact(|tx| tx.work_usage(&dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            usage.human_wait_open_since_unix_seconds.is_some(),
+            "the already-dead Work's marker anchors at the upgrade instant"
+        );
+        let armed_usage = store
+            .transact(|tx| tx.work_usage(&armed_dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            armed_usage.human_wait_open_since_unix_seconds, None,
+            "an open arm can still mint — the wait stays the machinery's"
+        );
+        let live_usage = store
+            .transact(|tx| tx.work_usage(&live_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            live_usage.human_wait_open_since_unix_seconds, None,
+            "a live Work is untouched"
+        );
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 47, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: the v42 backfill evaluates the runtime's own
+/// `execution_less_wait_opens` — a `change_bindings` row shadowed by
+/// the change's live write (a re-bind under another spelling, or a
+/// superseding row) is stale linkage and cannot hold the marker shut.
+/// The live row still holds its Work off.
+#[test]
+fn an_upgrade_backfill_ignores_stale_binding_linkage() {
+    let root = temp_root("upgrade-v41-stale-linkage");
+    let db = root.join("store.db");
+    let (stale_bound, live_bound, plain_dead, orphan_record) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (stale_bound, e_s) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-stale-bound"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-stale-bound-cancel",
+                    CommandBody::Cancel {
+                        work_id: stale_bound.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_s).state,
+            ExecutionState::Cancelled
+        );
+        let (live_bound, e_l) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-live-bound"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-live-bound-cancel",
+                    CommandBody::Cancel {
+                        work_id: live_bound.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_l).state,
+            ExecutionState::Cancelled
+        );
+        let (plain_dead, e_p) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-plain-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-plain-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: plain_dead.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_p).state,
+            ExecutionState::Cancelled
+        );
+        let (orphan_record, e_o) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-orphan-record"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-orphan-record-cancel",
+                    CommandBody::Cancel {
+                        work_id: orphan_record.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_o).state,
+            ExecutionState::Cancelled
+        );
+        // The adoption record persisted without any change_bindings
+        // row — the Work's only linkage to `cr-orphan`.
+        let orphan_repo = RepositoryRef::new(
+            HostInstanceId::trusted("test-host"),
+            RepositoryId::trusted("orphan-repo"),
+        );
+        store
+            .transact(|tx| {
+                let mut w = tx.work(&orphan_record)?.expect("work exists");
+                let expected = w.version;
+                w.change_binding = Some(Box::new(ChangeBinding {
+                    change: ChangeRequestRef {
+                        repository: orphan_repo.clone(),
+                        change_request: ChangeRequestId::trusted("cr-orphan"),
+                        display_number: None,
+                    },
+                    source_branch: "pr-branch".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(orphan_repo.clone(), "h-1").unwrap(),
+                    base: CommitRevision::new(orphan_repo, "h-0").unwrap(),
+                    adopted_by: Actor {
+                        kind: ActorKind::Human,
+                        external_id: "operator".into(),
+                    },
+                    adopted_seq: 1,
+                }));
+                tx.apply(&Effect::UpdateWork { work: w, expected })
+            })
+            .unwrap();
+        drop(store);
+        (stale_bound, live_bound, plain_dead, orphan_record)
+    };
+    // Reshape into a faithful v41 file, then stage the stale linkage:
+    // an older raw-spelling row still names the first dead Work while
+    // the change's live row (canonical spelling, newer seq) names the
+    // second — plus an open arm on the change.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"https://test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-stale', ?1, 'lane', 3)",
+            [&stale_bound.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-stale', ?1, 'lane', 7)",
+            [&live_bound.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-stale-link', \
+                     '{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-stale', \
+                     '{\"repository\":{\"host\":\"test-host\",\"repository\":\"armed-repo\"},\"object\":\"abc1\"}', \
+                     'reconciler', 'pending', 1, 9)",
+            [],
+        )
+        .unwrap();
+        // The orphan adoption record above names a change with no
+        // change_bindings row at all — the open arm on that change
+        // still holds the wait off (no live row can stale the record).
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-orphan', \
+                     '{\"host\":\"test-host\",\"repository\":\"orphan-repo\"}', \
+                     'cr-orphan', \
+                     '{\"repository\":{\"host\":\"test-host\",\"repository\":\"orphan-repo\"},\"object\":\"abc2\"}', \
+                     'reconciler', 'pending', 1, 10)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+        let stale_usage = store
+            .transact(|tx| tx.work_usage(&stale_bound))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            stale_usage.human_wait_open_since_unix_seconds.is_some(),
+            "a stale binding row holds nothing — the marker opens at the upgrade instant"
+        );
+        let live_usage = store
+            .transact(|tx| tx.work_usage(&live_bound))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            live_usage.human_wait_open_since_unix_seconds, None,
+            "the live binding's open arm still holds its Work off"
+        );
+        let plain_usage = store
+            .transact(|tx| tx.work_usage(&plain_dead))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            plain_usage.human_wait_open_since_unix_seconds.is_some(),
+            "an unlinked dead Work's marker still anchors"
+        );
+        let orphan_usage = store
+            .transact(|tx| tx.work_usage(&orphan_record))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            orphan_usage.human_wait_open_since_unix_seconds, None,
+            "an orphan adoption record with no binding row is live linkage — the arm holds off"
+        );
+        drop(store);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831: when the backfill's predicate cannot even read a Work's
+/// linkage — here an arm whose repository is canonically reachable but
+/// whose `event_head` fails to decode — the Work keeps its marker off
+/// (the conservative direction for the spend bound) and the upgrade
+/// still completes for every other Work.
+#[test]
+fn an_upgrade_backfill_holds_off_works_whose_linkage_fails_to_decode() {
+    let root = temp_root("upgrade-v41-decode-hold");
+    let db = root.join("store.db");
+    let (corrupt_bound, plain_dead) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (corrupt_bound, e_c) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-corrupt-bound"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-corrupt-bound-cancel",
+                    CommandBody::Cancel {
+                        work_id: corrupt_bound.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_c).state,
+            ExecutionState::Cancelled
+        );
+        let (plain_dead, e_p) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-plain-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-plain-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: plain_dead.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_p).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        (corrupt_bound, plain_dead)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"corrupt-repo\"}', \
+                     'cr-corrupt', ?1, 'lane', 3)",
+            [&corrupt_bound.0],
+        )
+        .unwrap();
+        // The repository is canonically reachable — the exact-key
+        // `open_arm` read picks this row — but `event_head` fails to
+        // decode, so the strict `arm_from_row` errors inside the
+        // predicate.
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-corrupt-head', \
+                     '{\"host\":\"test-host\",\"repository\":\"corrupt-repo\"}', \
+                     'cr-corrupt', 'not-json', 'reconciler', 'pending', 1, 4)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+        let corrupt_usage = store
+            .transact(|tx| tx.work_usage(&corrupt_bound))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            corrupt_usage.human_wait_open_since_unix_seconds, None,
+            "a Work whose linkage the predicate cannot read keeps the marker off"
+        );
+        let plain_usage = store
+            .transact(|tx| tx.work_usage(&plain_dead))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            plain_usage.human_wait_open_since_unix_seconds.is_some(),
+            "the per-work error does not block the upgrade for other Works"
+        );
+        drop(store);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831: a v41 row already dispatched before the baseline column
+/// existed may already carry a pre-dispatch pause span (#710) in
+/// `human_wait_seconds_total`. The upgrade leaves
+/// `human_wait_seconds_at_first_dispatch` NULL (read as 0) — the
+/// pre-dispatch share cannot be reconstructed, and #831 forbids a
+/// retroactive usage correction — so the pre-#831 derivation
+/// (`elapsed - human_wait_seconds_total`) is preserved.
+#[test]
+fn a_v41_store_keeps_the_legacy_first_dispatch_baseline() {
+    let root = temp_root("upgrade-v41-legacy-baseline");
+    let db = root.join("store.db");
+    let (work_id, e1, limit) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work_id, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-legacy-base"), NOW).unwrap(),
+        );
+        let limit = store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .expect("work exists")
+            .policy
+            .automatic_time_limit_seconds;
+        // A dispatched Work with 500s of pre-dispatch pause waiting
+        // already folded into the total, as #710 recorded it before the
+        // baseline field existed.
+        store
+            .transact(|tx| {
+                let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+                usage.first_dispatch_unix_seconds = Some(NOW - (limit as i64 + 1000));
+                usage.human_wait_seconds_total = 500;
+                usage.human_wait_seconds_at_first_dispatch = Some(500);
+                tx.apply(&Effect::UpdateWorkUsage { usage })
+            })
+            .unwrap();
+        drop(store);
+        (work_id, e1, limit)
+    };
+    // Reshape into a faithful v41 file: the baseline and marker columns
+    // absent. The queued Execution keeps the upgrade backfill from
+    // anchoring the execution-less wait marker.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_at_first_dispatch, None,
+        "the legacy row keeps a NULL baseline rather than an invented one"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 500,
+        "the recorded pre-dispatch wait is preserved verbatim"
+    );
+    // The preserved legacy derivation still subtracts the whole
+    // recorded total from elapsed: at elapsed = limit + 1000 the
+    // refusal names limit + 500 used, not limit + 1000 (a retroactive
+    // baseline of 500 would have charged the full elapsed figure).
+    force_state(&store, &e1, ExecutionState::Failed);
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd(
+            "u-legacy-base-retry",
+            &work_id,
+            work_version(&store, &work_id),
+            &e1,
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    let used = limit + 500;
+    assert!(
+        evidence.contains(&format!("{used} s used of {limit} s limit")),
+        "the legacy derivation is preserved: {evidence}"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: a store stamped before v23 genuinely lacks
+/// `works.change_binding` — the v42 backfill reads that column for the
+/// adoption-record arm path, so it must run only after the v23 ALTER
+/// has landed. A faithful pre-v23 file (the column dropped, the stamp
+/// re-set) upgrades in place without error.
+#[test]
+fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
+    let root = temp_root("upgrade-v22-wait-marker");
+    let db = root.join("store.db");
+    {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let d = handle_command(&store, &config(), &submit("u-old"), NOW).unwrap();
+        assert!(matches!(d, CommandDecision::Accepted { .. }));
+        drop(store);
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE works DROP COLUMN change_binding; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=22;",
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a pre-v23 store upgrades in place");
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 47, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: on stores upgrading from pre-v25/pre-v33 formats the
+/// `review_arms` and `change_bindings` rows ride the *_v21/*_v32 staging
+/// tables and land only in the copy-backs near the end of the upgrade
+/// transaction. The v42 backfill must run after them — before, its
+/// open-arm predicates see empty tables and anchor the marker on a dead
+/// Work whose open arm can still mint.
+#[test]
+fn a_staged_arm_and_binding_still_hold_the_marker_off() {
+    let root = temp_root("upgrade-staged-arm-marker");
+    let db = root.join("store.db");
+    let (dead_work, armed_dead_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-plain-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-plain-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        let (armed_dead_work, e_armed) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-staged-armed"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-staged-armed-cancel",
+                    CommandBody::Cancel {
+                        work_id: armed_dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_armed).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        (dead_work, armed_dead_work)
+    };
+    // Reshape: the binding rides the pre-v33 staging table and the open
+    // arm the v21 legacy shape — both copied back inside the upgrade,
+    // after the backfill's old position would have read them as absent.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"staged-repo\"}', \
+                     'cr-staged', ?1, 'lane', 1)",
+            [&armed_dead_work.0],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE change_bindings RENAME TO change_bindings_tmp; \
+             CREATE TABLE change_bindings ( \
+                 repository TEXT NOT NULL, \
+                 change_request TEXT NOT NULL, \
+                 work_id TEXT NOT NULL REFERENCES works(id), \
+                 target_branch TEXT, \
+                 base TEXT, \
+                 target_revision TEXT, \
+                 provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted')), \
+                 recorded_seq INTEGER NOT NULL, \
+                 PRIMARY KEY (repository, change_request)); \
+             INSERT INTO change_bindings \
+                 SELECT repository, change_request, work_id, target_branch, \
+                        base, target_revision, provenance, recorded_seq \
+                 FROM change_bindings_tmp; \
+             DROP TABLE change_bindings_tmp; \
+             CREATE TABLE review_arms_v21 ( \
+                 arm_id TEXT, host TEXT, repository TEXT, change_request TEXT, \
+                 event_head TEXT, resolved_head TEXT, source TEXT, author TEXT, \
+                 delivery TEXT, state TEXT, hold_reason TEXT, state_reason TEXT, \
+                 revisit_count INTEGER, revisit_due_unix_seconds INTEGER, \
+                 emitted_at INTEGER, last_event_unix_seconds INTEGER, \
+                 recorded_seq INTEGER, armed_seq INTEGER); \
+             INSERT INTO review_arms_v21 \
+             (arm_id, host, repository, change_request, event_head, \
+              resolved_head, source, state, revisit_count, emitted_at, \
+              last_event_unix_seconds, recorded_seq) \
+             VALUES ('arm-staged', 'test-host', 'staged-repo', 'cr-staged', \
+                     'h-1', 'h-1', 'reconciler', 'pending', 0, 1, 1, 1); \
+             ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3)
+            .expect("a store with staged arm/binding rows upgrades in place");
+        let usage = store
+            .transact(|tx| tx.work_usage(&dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            usage.human_wait_open_since_unix_seconds.is_some(),
+            "the unlinked dead Work's marker anchors at the upgrade instant"
+        );
+        let armed_usage = store
+            .transact(|tx| tx.work_usage(&armed_dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            armed_usage.human_wait_open_since_unix_seconds, None,
+            "the copied-back arm still holds the machinery's continuation"
+        );
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 47, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: the backfill's change_bindings↔review_arms JOIN
+/// compares repository ids, not the whole RepositoryRef JSON text — a
+/// pre-unification change_bindings row carrying the raw endpoint
+/// spelling (`api.github.com`) still matches an open arm stored with
+/// the canonical `github.com` spelling, so the dead Work's marker stays
+/// un-anchored.
+#[test]
+fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
+    let root = temp_root("upgrade-raw-binding-arm-join");
+    let db = root.join("store.db");
+    let dead_work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-raw-join"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-raw-join-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        dead_work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"raw-repo\"}', \
+                     'cr-raw-join', ?1, 'lane', 1)",
+            [&dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-raw-join', \
+                     '{\"host\":\"github.com\",\"repository\":\"raw-repo\"}', \
+                     'cr-raw-join', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"raw-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+    let usage = store
+        .transact(|tx| tx.work_usage(&dead_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the raw-spelling binding joins the canonical open arm — the marker stays off"
+    );
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 47, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: `repository` columns are TEXT without a JSON CHECK;
+/// the repo-id JOIN and runtime fallbacks must not turn a malformed
+/// legacy repository row into a v42 upgrade failure or a lookup error —
+/// the guarded json_extract skips it.
+#[test]
+fn a_v41_store_tolerates_malformed_repository_json() {
+    let root = temp_root("upgrade-malformed-repository-json");
+    let db = root.join("store.db");
+    let dead_work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-malformed"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-malformed-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        dead_work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"malformed-repo\"}', \
+                     'cr-malformed', ?1, 'lane', 1)",
+            [&dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-malformed', 'not-json', 'cr-malformed', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"malformed-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('not-json', 'cr-malformed-binding', ?1, 'lane', 2)",
+            [&dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE works SET change_binding='not-json' WHERE id=?1",
+            [&dead_work.0],
+        )
+        .unwrap();
+    }
+    let store =
+        SqliteStore::open(&db, 3).expect("malformed repository JSON does not block upgrade");
+    let usage = store
+        .transact(|tx| tx.work_usage(&dead_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the malformed adoption record fails the work read — the backfill \
+         holds the marker off, matching runtime settle which errors on the row"
+    );
+    assert!(
+        store.transact(|tx| tx.work(&dead_work)).is_err(),
+        "a malformed adoption record fails the strict work read — attribution \
+         corruption surfaces rather than silently dropping the Work from \
+         one-owner checks"
+    );
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("malformed-repo"),
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&repo, "cr-malformed"))
+        .unwrap();
+    assert!(
+        arm.is_none(),
+        "the malformed arm row is skipped by the open_arm fallback"
+    );
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo, "cr-malformed-binding"))
+        .unwrap();
+    assert!(
+        binding.is_none(),
+        "the malformed binding row is skipped by the change_binding fallback"
+    );
+    let bound = store
+        .transact(|tx| tx.works_bound_to_change(&repo, "cr-malformed"))
+        .unwrap();
+    assert!(
+        bound.is_empty(),
+        "the malformed works.change_binding row is skipped by works_bound_to_change"
+    );
+    let bindings = store
+        .transact(|tx| tx.change_bindings_for_work(&dead_work))
+        .unwrap();
+    assert_eq!(
+        bindings.len(),
+        1,
+        "the malformed change_bindings row is skipped by change_bindings_for_work"
+    );
+    assert_eq!(bindings[0].change_request, "cr-malformed");
+    let latest = store
+        .transact(|tx| tx.change_binding_for_work(&dead_work))
+        .unwrap()
+        .expect("the valid binding row decodes");
+    assert_eq!(
+        latest.change_request, "cr-malformed",
+        "the malformed newer row is skipped by change_binding_for_work"
+    );
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 47, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: a malformed bound review_arms row must not make
+/// `arms_for_work` fail during a terminal settle — the wait predicate
+/// skips it and still opens the execution-less marker.
+#[test]
+fn a_settle_skips_malformed_bound_arm_rows() {
+    let root = temp_root("settle-malformed-bound-arm");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-bad-bound-arm"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-bad-bound', '{\"repository\":\"local-repo\"}', \
+                     'cr-bad-bound', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-bad-exact', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-bad-exact', 'not-json', 'reconciler', 'pending', 1, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-bad-dropped', '{\"repository\":\"local-repo\"}', \
+                     'cr-bad-dropped', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'dropped', 1, 3)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-bad-bound-arm-cancel",
+            CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles despite the malformed bound arm row: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the malformed bound arm is skipped, so the wait marker opens"
+    );
+    let arms = store.transact(|tx| tx.arms_for_work(&work)).unwrap();
+    assert!(arms.is_empty(), "malformed bound arm rows are skipped");
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    // An attributable row whose other columns are corrupt is store
+    // corruption: it surfaces as an error, never a silent absence.
+    assert!(
+        store.transact(|tx| tx.open_arms()).is_err(),
+        "the attributable corrupt open arm row errors instead of skipping"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.open_arm(&canonical_repo, "cr-bad-exact"))
+            .is_err(),
+        "the exact-match corrupt arm row errors instead of skipping"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.arms_for_change(&canonical_repo, "cr-bad-exact"))
+            .is_err(),
+        "the corrupt arms_for_change row errors instead of skipping"
+    );
+    let dropped = store.transact(|tx| tx.dropped_arms()).unwrap();
+    assert!(
+        dropped.is_empty(),
+        "the malformed dropped arm row is skipped"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 shadow-review: `arms_for_change` must see the pre-unification
+/// raw-host repository spelling — the same host-insensitive narrowing
+/// `open_arm`/`change_binding`/`works_bound_to_change` carry — or a
+/// legacy `armed` row is invisible to the D7 bound count and coverage.
+#[test]
+fn arms_for_change_matches_raw_host_repository_spelling() {
+    let root = temp_root("arms-for-change-raw-host");
+    let db = root.join("store.db");
+    {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        drop(store);
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-raw-armed', \
+                     '{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-raw-armed', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'webhook', 'armed', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let arms = store
+        .transact(|tx| tx.arms_for_change(&repo, "cr-raw-armed"))
+        .unwrap();
+    assert_eq!(
+        arms.len(),
+        1,
+        "the raw-host arm row is visible to arms_for_change"
+    );
+    assert_eq!(
+        arms[0].state,
+        workloop_core::arm::ArmState::Armed,
+        "the armed raw-host row counts toward the D7 bound"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: `json_valid` only proves JSON syntax, not the
+/// `RepositoryRef` shape. A structurally malformed legacy row (missing
+/// host, or missing repository) must still be skipped by the tolerant
+/// fallbacks instead of turning a lookup into a decode error.
+#[test]
+fn a_store_skips_structurally_invalid_repository_json_rows() {
+    let root = temp_root("structurally-invalid-repository-json");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-missing-host"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"repository\":\"local-repo\"}', 'cr-missing-host', ?1, 'lane', 1)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\"}', 'cr-missing-repo', ?1, 'lane', 2)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-missing-host', '{\"repository\":\"local-repo\"}', \
+                     'cr-missing-host', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-missing-repo', '{\"host\":\"github.com\"}', \
+                     'cr-missing-repo', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE works SET change_binding=?1 WHERE id=?2",
+            rusqlite::params![
+                "{\"change\":{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"change_request\":\"cr-missing-host\"}}",
+                &work.0
+            ],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    for change_request in ["cr-missing-host", "cr-missing-repo"] {
+        let binding = store
+            .transact(|tx| tx.change_binding(&repo, change_request))
+            .unwrap();
+        assert!(
+            binding.is_none(),
+            "the structurally invalid binding row is skipped: {change_request}"
+        );
+        let arm = store
+            .transact(|tx| tx.open_arm(&repo, change_request))
+            .unwrap();
+        assert!(
+            arm.is_none(),
+            "the structurally invalid arm row is skipped: {change_request}"
+        );
+    }
+    let bound = store
+        .transact(|tx| tx.works_bound_to_change(&repo, "cr-missing-host"))
+        .unwrap();
+    assert!(
+        bound.is_empty(),
+        "the structurally invalid works.change_binding row is skipped"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: a malformed legacy change_bindings row must not
+/// make `change_bindings_for_work` fail during a terminal settle — the
+/// wait predicate skips it and still opens the execution-less marker.
+#[test]
+fn a_settle_skips_malformed_change_binding_rows() {
+    let root = temp_root("settle-malformed-change-binding");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-settle-bad"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('not-json', 'cr-bad-1', ?1, 'lane', 1)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"repository\":\"local-repo\"}', 'cr-bad-2', ?1, 'lane', 2)",
+            [&work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-settle-bad-cancel",
+            CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles despite the malformed binding rows: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the malformed binding rows are skipped, so the wait marker opens"
+    );
+    let bindings = store
+        .transact(|tx| tx.change_bindings_for_work(&work))
+        .unwrap();
+    assert!(bindings.is_empty(), "malformed rows are skipped");
+    let latest = store
+        .transact(|tx| tx.change_binding_for_work(&work))
+        .unwrap();
+    assert!(latest.is_none(), "malformed rows are skipped");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: the adoption-record direction of the backfill's
+/// open-arm check must compare repository ids, not the stored
+/// `RepositoryRef` JSON text — a `works.change_binding` persisted with
+/// a pre-unification host spelling (`api.github.com`) canonicalizes to
+/// the arm's repository on read, so the open arm still holds the
+/// machinery's continuation and the marker stays off.
+#[test]
+fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
+    let root = temp_root("upgrade-raw-host-binding");
+    let db = root.join("store.db");
+    let (dead_work, adopted_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-raw-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-raw-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        let (adopted_work, e_adopted) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-raw-adopted"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-raw-adopted-cancel",
+                    CommandBody::Cancel {
+                        work_id: adopted_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_adopted).state,
+            ExecutionState::Cancelled
+        );
+        // The adoption record as persisted before host-instance
+        // unification: the raw endpoint spelling serializes verbatim
+        // and canonicalizes to `github.com` only on read.
+        let raw_repo = RepositoryRef::new(
+            HostInstanceId::trusted("api.github.com"),
+            RepositoryId::trusted("adopted-repo"),
+        );
+        store
+            .transact(|tx| {
+                let mut w = tx.work(&adopted_work)?.expect("work exists");
+                let expected = w.version;
+                w.change_binding = Some(Box::new(ChangeBinding {
+                    change: ChangeRequestRef {
+                        repository: raw_repo.clone(),
+                        change_request: ChangeRequestId::trusted("cr-adopted"),
+                        display_number: Some(7),
+                    },
+                    source_branch: "pr-branch".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(raw_repo.clone(), "h-1").unwrap(),
+                    base: CommitRevision::new(raw_repo.clone(), "h-0").unwrap(),
+                    adopted_by: Actor {
+                        kind: ActorKind::Human,
+                        external_id: "operator".into(),
+                    },
+                    adopted_seq: 1,
+                }));
+                tx.apply(&Effect::UpdateWork { work: w, expected })
+            })
+            .unwrap();
+        drop(store);
+        (dead_work, adopted_work)
+    };
+    // Reshape into a faithful v41 file: the marker columns absent, the
+    // open arm stored with the canonical repository spelling.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-raw-spelling', \
+                     '{\"host\":\"github.com\",\"repository\":\"adopted-repo\"}', \
+                     'cr-adopted', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"adopted-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+        let usage = store
+            .transact(|tx| tx.work_usage(&dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            usage.human_wait_open_since_unix_seconds.is_some(),
+            "the unlinked dead Work's marker anchors at the upgrade instant"
+        );
+        let adopted_usage = store
+            .transact(|tx| tx.work_usage(&adopted_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            adopted_usage.human_wait_open_since_unix_seconds, None,
+            "the raw-spelling adoption record still links the open arm \
+             — the wait stays the machinery's"
+        );
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 47, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// c2bf772ab077 follow-up: the host-insensitive reads resolve a
+/// pre-unification raw-host `change_bindings` row, but the upsert keyed
+/// its UPDATE/EXISTS on the exact repository JSON text — a write over
+/// the legacy row inserted a second canonical row and left the stale
+/// row's Work linkage live. The upsert must repair the legacy row in
+/// place, converging its stored repository to the canonical spelling
+/// under the `recorded_seq` CAS.
+#[test]
+fn a_change_binding_upsert_repairs_a_raw_host_row() {
+    let root = temp_root("binding-upsert-raw-host");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-upsert-raw"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-raw-bind', ?1, 'lane', 7)",
+            [&work.0],
+        )
+        .unwrap();
+        // A canonical-spelling row for another change: the exact-key
+        // path resolves it and the legacy fallback never runs.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-canon', ?1, 'lane', 3)",
+            [&work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let binding = |seq: i64| workloop_core::arm::ChangeBinding {
+        repository: repo.clone(),
+        change_request: "cr-raw-bind".to_string(),
+        work_id: work.clone(),
+        target_branch: Some("main".to_string()),
+        base: None,
+        target_revision: None,
+        provenance: workloop_core::arm::BindingProvenance::Lane,
+        recorded_seq: seq,
+    };
+    // A stale expected_seq is the same typed conflict as the exact-key
+    // path, and the row is untouched.
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: binding(9),
+                expected_seq: 8,
+            })
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::ConstraintConflict { .. }),
+        "stale recorded_seq conflicts on the legacy row: {err:?}"
+    );
+    // The matching CAS repairs the row in place.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: binding(9),
+                expected_seq: 7,
+            })
+        })
+        .unwrap();
+    let bindings = store
+        .transact(|tx| tx.change_bindings_for_work(&work))
+        .unwrap();
+    let repaired: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.change_request == "cr-raw-bind")
+        .collect();
+    assert_eq!(
+        repaired.len(),
+        1,
+        "the raw row was repaired, not shadowed by a canonical twin"
+    );
+    assert_eq!(repaired[0].recorded_seq, 9);
+    assert_eq!(repaired[0].target_branch.as_deref(), Some("main"));
+    // With a canonical row already present the exact-key path resolves
+    // it: a stale expected_seq conflicts, a matching one updates.
+    let canon_binding = |seq: i64| workloop_core::arm::ChangeBinding {
+        repository: repo.clone(),
+        change_request: "cr-canon".to_string(),
+        ..binding(seq)
+    };
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: canon_binding(4),
+                expected_seq: 7,
+            })
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::ConstraintConflict { .. }),
+        "stale recorded_seq conflicts on the canonical row: {err:?}"
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: canon_binding(4),
+                expected_seq: 3,
+            })
+        })
+        .unwrap();
+    let canon = store
+        .transact(|tx| tx.change_binding(&repo, "cr-canon"))
+        .unwrap()
+        .expect("canonical row present");
+    assert_eq!(canon.recorded_seq, 4);
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let rows: Vec<String> = conn
+        .prepare("SELECT repository FROM change_bindings WHERE change_request='cr-raw-bind'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "one logical binding row per change");
+    assert!(
+        rows[0].contains("\"host\":\"github.com\"") && !rows[0].contains("api.github.com"),
+        "the PK text converged to the canonical spelling: {}",
+        rows[0]
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 3c9619ab89b4 follow-up: a canonical+raw-host shadow pair the
+/// pre-repair upsert left behind converges on the next successful
+/// write — the exact-key UPDATE on the canonical row deletes the raw
+/// sibling so the ledger keeps one logical row per change.
+#[test]
+fn a_change_binding_upsert_converges_a_shadow_pair() {
+    let root = temp_root("binding-upsert-shadow-pair");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-shadow-pair"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // The shadow pair: canonical spelling written post-unification,
+        // raw spelling left over from before.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow', ?1, 'lane', 3)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow', ?1, 'lane', 7)",
+            [&work.0],
+        )
+        .unwrap();
+        // A different host's row for the same repo id is a different
+        // change — the canonical post-filter must keep it.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"ghe.corp\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow', ?1, 'lane', 5)",
+            [&work.0],
+        )
+        .unwrap();
+        // A shadow newer than the incoming write is kept — residue
+        // post-dating the write is not provably stale.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow2', ?1, 'lane', 4)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow2', ?1, 'lane', 99)",
+            [&work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-shadow".to_string(),
+                    work_id: work.clone(),
+                    target_branch: Some("main".to_string()),
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 9,
+                },
+                expected_seq: 3,
+            })
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT repository, change_request FROM change_bindings \
+                  WHERE change_request='cr-shadow' ORDER BY recorded_seq",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows.len(),
+        2,
+        "the raw shadow is deleted; the different-host row stays: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(r, _)| r.contains("\"host\":\"github.com\"")),
+        "the canonical row carries the write: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(r, _)| r.contains("\"host\":\"ghe.corp\"")),
+        "a different host's same-repo-id row is not the shadow: {rows:?}"
+    );
+    let bindings = SqliteStore::open(&db, 3)
+        .unwrap()
+        .transact(|tx| tx.change_binding(&repo, "cr-shadow"))
+        .unwrap()
+        .expect("the canonical row remains");
+    assert_eq!(bindings.recorded_seq, 9);
+    assert_eq!(bindings.target_branch.as_deref(), Some("main"));
+    drop(conn);
+    // The newer shadow: a canonical upsert at seq 10 updates its row
+    // but keeps the seq-99 raw sibling.
+    let store = SqliteStore::open(&db, 3).unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-shadow2".to_string(),
+                    work_id: work.clone(),
+                    target_branch: None,
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 10,
+                },
+                expected_seq: 4,
+            })
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut rows2: Vec<String> = conn
+        .prepare("SELECT repository FROM change_bindings WHERE change_request='cr-shadow2'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    rows2.sort();
+    assert_eq!(
+        rows2.len(),
+        2,
+        "a shadow newer than the write is kept, not discarded: {rows2:?}"
+    );
+    assert!(
+        rows2.iter().any(|r| r.contains("\"host\":\"github.com\""))
+            && rows2.iter().any(|r| r.contains("api.github.com")),
+        "the canonical write lands and only the raw sibling survives: {rows2:?}"
+    );
+    let resolved = SqliteStore::open(&db, 3)
+        .unwrap()
+        .transact(|tx| tx.change_binding(&repo, "cr-shadow2"))
+        .unwrap()
+        .expect("the surviving pair resolves");
+    assert_eq!(
+        resolved.recorded_seq, 99,
+        "the newer raw-host row is the live write, not the older canonical row"
+    );
+    // The write after that read takes the live row's recorded_seq as
+    // its CAS and converges the pair: the older canonical residue is
+    // superseded and the live raw row becomes the canonical row.
+    let store = SqliteStore::open(&db, 3).unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-shadow2".to_string(),
+                    work_id: work.clone(),
+                    target_branch: Some("next".to_string()),
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 100,
+                },
+                expected_seq: 99,
+            })
+        })
+        .unwrap();
+    let converged = store
+        .transact(|tx| tx.change_binding(&repo, "cr-shadow2"))
+        .unwrap()
+        .expect("the converged row resolves");
+    assert_eq!(
+        (converged.recorded_seq, converged.target_branch.as_deref()),
+        (100, Some("next")),
+        "the live raw row repaired in place after the older canonical residue was superseded"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 64c6745c1830: the host-insensitive fallbacks that resolve a single
+/// row among canonically-equal candidates must pick the newest
+/// recorded_seq — the latest write is the live state, matching
+/// `change_binding_for_work`'s DESC read. Covers `change_binding`,
+/// `open_arm`, and the `upsert_change_binding` legacy repair (the
+/// write repairs the same row the read resolves).
+#[test]
+fn a_legacy_fallback_resolves_the_newest_matching_row() {
+    let root = temp_root("legacy-fallback-newest");
+    let db = root.join("store.db");
+    let (old_work, new_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (old_work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-fallback-old"), NOW).unwrap(),
+        );
+        let (new_work, _e2) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-fallback-new"), NOW).unwrap(),
+        );
+        drop(store);
+        (old_work, new_work)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // Two pre-unification spellings canonicalizing to github.com:
+        // the older write names the superseded Work, the newer the
+        // live one.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', ?1, 'lane', 3)",
+            [&old_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"https://api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', ?1, 'lane', 8)",
+            [&new_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-multi-old', \
+                     '{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc1\"}', \
+                     'reconciler', 'pending', 1, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-multi-new', \
+                     '{\"host\":\"https://api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc2\"}', \
+                     'reconciler', 'deferred', 1, 8)",
+            [],
+        )
+        .unwrap();
+        // A different host sharing the repository id sits above both
+        // rows in DESC order: the canonical post-filter must skip it
+        // rather than adopt the newest candidate blindly.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.example.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', ?1, 'lane', 12)",
+            [&old_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-multi-other', \
+                     '{\"host\":\"github.example.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc3\"}', \
+                     'reconciler', 'pending', 1, 12)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo, "cr-multi"))
+        .unwrap()
+        .expect("the legacy rows resolve");
+    assert_eq!(
+        (binding.work_id.clone(), binding.recorded_seq),
+        (new_work.clone(), 8),
+        "the newest write is the live binding, not the oldest spelling"
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&repo, "cr-multi"))
+        .unwrap()
+        .expect("an open arm resolves");
+    assert_eq!(
+        arm.arm_id.as_str(),
+        "arm-multi-new",
+        "the newest open arm is the live one"
+    );
+    // The repair CAS must target the newest *canonical* row — the
+    // seq-12 github.example.com row is a different change under the
+    // shared repository id and stays out of scope.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-multi".to_string(),
+                    work_id: new_work.clone(),
+                    target_branch: Some("main".to_string()),
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 10,
+                },
+                expected_seq: 8,
+            })
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut hosts: Vec<String> = conn
+        .prepare(
+            "SELECT json_extract(repository, '$.host') FROM change_bindings \
+             WHERE change_request='cr-multi'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        ["github.com", "github.example.com"],
+        "the newest canonical row repaired in place and the older \
+         shadow was swept; the different-host row is out of scope"
+    );
+    drop(conn);
+    let repaired = SqliteStore::open(&db, 3)
+        .unwrap()
+        .transact(|tx| tx.change_binding(&repo, "cr-multi"))
+        .unwrap()
+        .expect("the repaired row re-resolves canonically");
+    assert_eq!(
+        (
+            repaired.work_id.clone(),
+            repaired.recorded_seq,
+            repaired.target_branch.as_deref()
+        ),
+        (new_work.clone(), 10, Some("main")),
+        "the repair landed on the resolved row, not the newest candidate"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// a378b6b39371: the host-insensitive resolution must consider every
+/// canonical-equivalent row, not short-circuit on an exact canonical
+/// match — a newer raw-host spelling coexisting beside an older
+/// canonical row is the live write for both `change_binding` and
+/// `open_arm`.
+#[test]
+fn an_older_canonical_row_does_not_shadow_a_newer_raw_host_row() {
+    let root = temp_root("canonical-older-raw-newer");
+    let db = root.join("store.db");
+    let (old_work, new_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (old_work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-coexist-old"), NOW).unwrap(),
+        );
+        let (new_work, _e2) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-coexist-new"), NOW).unwrap(),
+        );
+        drop(store);
+        (old_work, new_work)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', ?1, 'lane', 3)",
+            [&old_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', ?1, 'lane', 8)",
+            [&new_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-coexist-canonical', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc1\"}', \
+                     'reconciler', 'pending', 1, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-coexist-raw', \
+                     '{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc2\"}', \
+                     'reconciler', 'deferred', 1, 8)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo, "cr-coexist"))
+        .unwrap()
+        .expect("the coexisting rows resolve");
+    assert_eq!(
+        (binding.work_id.clone(), binding.recorded_seq),
+        (new_work.clone(), 8),
+        "the newer raw-host binding write is the live row"
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&repo, "cr-coexist"))
+        .unwrap()
+        .expect("an open arm resolves");
+    assert_eq!(
+        arm.arm_id.as_str(),
+        "arm-coexist-raw",
+        "the newer raw-host open arm is the live arm"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// c2bf772ab077 follow-up: a `change_bindings` row superseded by a
+/// write under a different repository spelling (a shadow pair the
+/// pre-repair upsert could leave, or a re-bind to another Work) is
+/// stale history — its open-arm linkage cannot hold the superseded
+/// Work's execution-less wait closed. The live row still holds the
+/// bound Work's marker off.
+#[test]
+fn a_stale_binding_row_cannot_hold_the_wait() {
+    let root = temp_root("stale-binding-wait");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let (old_work, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-old"), NOW).unwrap(),
+    );
+    let (new_work, e2) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-new"), NOW).unwrap(),
+    );
+    let (lonely_work, e3) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-lonely"), NOW).unwrap(),
+    );
+    let (paired_work, e4) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-paired"), NOW).unwrap(),
+    );
+    // The old Work still carries its embedded adoption record for the
+    // change — stale the same way once the live binding names the new
+    // Work.
+    store
+        .transact(|tx| {
+            let mut w = tx.work(&old_work)?.expect("work exists");
+            let expected = w.version;
+            let change_repo = RepositoryRef::new(
+                HostInstanceId::trusted("github.com"),
+                RepositoryId::trusted("local-repo"),
+            );
+            w.change_binding = Some(Box::new(ChangeBinding {
+                change: ChangeRequestRef {
+                    repository: change_repo.clone(),
+                    change_request: ChangeRequestId::trusted("cr-rebound"),
+                    display_number: Some(3),
+                },
+                source_branch: "pr-branch".into(),
+                target_branch: "main".into(),
+                head: CommitRevision::new(change_repo.clone(), "h-1").unwrap(),
+                base: CommitRevision::new(change_repo.clone(), "h-0").unwrap(),
+                adopted_by: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                adopted_seq: 1,
+            }));
+            tx.apply(&Effect::UpdateWork { work: w, expected })
+        })
+        .unwrap();
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // The stale row: raw-host spelling, still naming the old Work.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-rebound', ?1, 'lane', 7)",
+            [&old_work.0],
+        )
+        .unwrap();
+        // The live row: canonical spelling, re-bound to the new Work.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-rebound', ?1, 'lane', 9)",
+            [&new_work.0],
+        )
+        .unwrap();
+        // An open arm on the change — the machinery's continuation for
+        // the live binding, not for the superseded Work. Its
+        // bound_work_id still names the old Work (the gate re-resolves
+        // the column on the arm's next eval): stale linkage the same
+        // way the superseded binding row is.
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-rebound', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-rebound', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&old_work.0],
+        )
+        .unwrap();
+        // An open arm bound to a Work whose change has no binding row
+        // at all — the bound_work_id linkage alone holds its wait.
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-lonely', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-lonely', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&lonely_work.0],
+        )
+        .unwrap();
+        // paired_work: a stale cr-orphan row (shadowed by the canonical
+        // row naming the new Work) alongside a live cr-paired row +
+        // open arm — the live linkage alone holds its wait; the stale
+        // one must not poison the hold.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-orphan', ?1, 'lane', 8)",
+            [&paired_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-orphan', ?1, 'lane', 11)",
+            [&new_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-paired', ?1, 'lane', 10)",
+            [&paired_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-paired', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-paired', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&paired_work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    // A terminal non-cancelled Execution exposes the wait-linkage
+    // predicate directly (cancellation now deliberately closes arms,
+    // #910): the stale binding/arm linkage cannot hold the superseded
+    // Work's wait, while each live linkage still does.
+    for id in [&e1, &e2, &e3, &e4] {
+        force_state(&store, id, ExecutionState::Failed);
+    }
+    let opens = |work: &WorkId| {
+        store
+            .transact(|tx| workloop_core::work::execution_less_wait_opens(tx, work, None))
+            .unwrap()
+    };
+    assert!(
+        opens(&old_work),
+        "the stale binding row does not hold the superseded Work's wait"
+    );
+    assert!(
+        !opens(&new_work),
+        "the live binding still holds the bound Work's wait off"
+    );
+    assert!(
+        !opens(&lonely_work),
+        "the bound_work_id arm with no binding row holds the Work's wait off"
+    );
+    assert!(
+        !opens(&paired_work),
+        "a live linkage on another change still holds the wait off"
+    );
+    drop(store);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -12849,7 +22902,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -13715,6 +23768,17 @@ fn an_applied_push_receipt_records_the_next_stage_intent() {
                 .find(|i| matches!(i.action, HostAction::OpenChangeRequest { .. }))
                 .expect("the receipt recorded the open intent");
             assert_eq!(open.status, HostActionStatus::Pending);
+            let HostAction::OpenChangeRequest { title, body, .. } = &open.action else {
+                unreachable!();
+            };
+            assert_eq!(title, "do the thing");
+            assert_eq!(
+                body,
+                &format!(
+                    "## Intent\n\ndo the thing\n\n## Required checks\n\n- ci\n\nwork: {}",
+                    w.0
+                )
+            );
             Ok(())
         })
         .unwrap();
@@ -15632,6 +25696,466 @@ fn equivalent_failures_pause_on_the_failing_set() {
     );
 }
 
+/// Finding (work.rs:10641): observation-driven check-failure handling
+/// never overrides an in-flight operator cancel or pauses a durably
+/// cancelled Work.
+#[test]
+fn cancelled_work_check_failures_do_not_override_the_cancel_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut c = config();
+    c.required_checks = vec!["ci".into()];
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &c, &submit("ef-cancel"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.unwrap();
+            let expected = work.version;
+            work.policy.equivalent_failure_limit = 1;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seed_change(&store, &w, "sha-cancel", NOW);
+    let cancel = handle_command(
+        &store,
+        &c,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-ef-cancel-observe".into(),
+            body: CommandBody::Cancel {
+                work_id: w.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(cancel, CommandDecision::Accepted { .. }),
+        "cancel records terminal intent: {cancel:?}"
+    );
+    let before = read_execution(&store, &e1);
+    assert_eq!(before.state, ExecutionState::Stopping);
+    assert_eq!(before.desired_action, Some(DesiredAction::Cancel));
+
+    workloop_core::work::handle_observation(
+        &store,
+        &c,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::Check {
+                change: change(),
+                head: rev("sha-cancel"),
+                check_id: "ci".into(),
+                producer: HostActorRef {
+                    host: host(),
+                    actor: HostActorId::trusted("ci-agent"),
+                },
+                conclusion: CheckConclusion::Failure,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e1);
+    assert_eq!(after.state, ExecutionState::Stopping);
+    assert_eq!(
+        after.desired_action,
+        Some(DesiredAction::Cancel),
+        "the failing check never overwrites the operator cancel desire"
+    );
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(
+        usage.equivalent_failure_streak, 0,
+        "the cancelled Work does not accrue failure streak"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "equivalent_failure"),
+        "no automatic pause decision lands on the cancelled Work"
+    );
+}
+
+/// Finding (work.rs:10315/11118/8566): observation-driven handlers do
+/// not mutate a durably cancelled Work's legacy nonterminal Execution —
+/// no artifact-recovery re-park, launch pause, remote-fence pause, or
+/// source-gate repair on the cancelled Work.
+#[test]
+fn cancelled_work_observation_handlers_do_not_mutate_legacy_execution() {
+    // (a) Artifact missing must not re-park on ArtifactRecovery.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("cw-art"), NOW).unwrap(),
+    );
+    force_state(&store, &e, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: InvocationId("inv-cw-art".into()),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Missing,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_ne!(after.waiting_reason, Some(WaitingReason::ArtifactRecovery));
+    assert_eq!(after.recovery_deadline_unix_seconds, None);
+
+    // (b) Launch refusal must not pause a Ready legacy Execution.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-lr"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Ready);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::LaunchRefused {
+                invocation_id: InvocationId("inv-cw-lr".into()),
+                reason: "refused".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(read_execution(&store, &e).state, ExecutionState::Ready);
+
+    // (c) Launch absence unprovable must not pause an Uncertain one.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-la"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Uncertain);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::LaunchAbsenceUnprovable {
+                invocation_id: InvocationId("inv-cw-la".into()),
+                reason: "unprovable".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Uncertain);
+    assert_eq!(after.desired_action, None);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "absence_unprovable")
+    );
+
+    // (d) Remote fence must not pause or write fence Attention.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-rf"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::RemoteFence {
+                request_id: "req-cw-rf".into(),
+                invocation_id: None,
+                class: RemoteFenceClass::TransportExhausted,
+                detail: "fence".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_eq!(after.desired_action, None);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "remote_fence")
+    );
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention resolves")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "remote_fence"),
+        "no fence Attention on the cancelled Work: {views:?}"
+    );
+
+    // (e) Source gate must not rewrite or pause on a changed source read.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = SourceSnapshot {
+        issue: issue(9),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (w, e) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("cw-sg", vec![source]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    mark_work_cancelled(&store, &w);
+    let before = store
+        .transact(|tx| tx.work(&w))
+        .unwrap()
+        .unwrap()
+        .source_gate;
+    workloop_core::work::handle_observation(
+        &store,
+        &config_with_issue_read(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Issue {
+                issue: issue(9),
+                source_revision: "rev-2".into(),
+                content_digest: "digest-2".into(),
+                state: IssueState::Open,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = store
+        .transact(|tx| tx.work(&w))
+        .unwrap()
+        .unwrap()
+        .source_gate;
+    assert_eq!(
+        after, before,
+        "the cancelled Work's source gate is untouched"
+    );
+    assert_eq!(read_execution(&store, &e).state, ExecutionState::Queued);
+
+    // (f) A failed host-action receipt must not pause, charge transport,
+    // or schedule a retry for a legacy Waiting Execution under a
+    // cancelled Work.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-ha"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-cw-ha-missing".into(),
+                authenticated_actor: None,
+                status: HostActionStatus::Failed {
+                    reason: "transport connection reset".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_eq!(after.desired_action, None);
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "the cancelled Work's legacy Execution charges no transport retry"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_intents())
+            .unwrap()
+            .iter()
+            .all(|i| i.work_id != w),
+        "no retry intent is scheduled on the cancelled Work"
+    );
+}
+
+/// Finding (projection.rs:899): a durably cancelled Work with a legacy
+/// paused/stopping nonterminal Execution derives no actionable
+/// operator Attention (pause, conflict, fence, no-progress) off it.
+#[test]
+fn cancelled_work_legacy_paused_execution_derives_no_actionable_attention() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("cw-attn"), NOW).unwrap(),
+    );
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Paused;
+            execution.pause_reason = Some("legacy paused hold".into());
+            execution.paused_since_unix_seconds = Some(NOW);
+            execution.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    mark_work_cancelled(&store, &w);
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW + 3600))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention resolves")
+    };
+    assert!(
+        views.is_empty(),
+        "a cancelled Work's legacy paused Execution derives no Attention: {views:?}"
+    );
+    let detail = store
+        .transact(|tx| workloop_core::projection::work_detail(tx, &w, NOW + 3600))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: detail, .. } = detail else {
+        panic!("work_detail resolves")
+    };
+    assert!(detail.attention.is_empty(), "{:?}", detail.attention);
+}
+
+/// Finding (work.rs:18646/11281): the sweep bounds and ProcessState
+/// transitions do not mutate or terminally fail a durably cancelled
+/// Work's legacy nonterminal Execution.
+#[test]
+fn cancelled_work_legacy_execution_ignores_sweep_bounds_and_process_state() {
+    // (a) Sweep: over-limit artifact recovery/runtime/automatic-time
+    // bounds leave the legacy Waiting Execution untouched.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("cw-sweep"), NOW).unwrap(),
+    );
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Waiting;
+            execution.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+            execution.recovery_attempts_used = 99;
+            execution.recovery_deadline_unix_seconds = Some(NOW - 10);
+            execution.started_unix_seconds = Some(NOW - 100_000);
+            execution.budget.runtime_limit_seconds = 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })?;
+            let mut usage = tx.work_usage(&w)?.unwrap_or_else(|| WorkUsage::new(&w));
+            usage.first_dispatch_unix_seconds = Some(NOW - 100_000);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    mark_work_cancelled(&store, &w);
+    sweep(&store, &config(), NOW + 100_000).unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting, "{after:?}");
+    assert_eq!(
+        after.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the cancelled Work's legacy wait is not re-reasoned or failed"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "budget"
+                && d.classification != "artifact_recovery_exhausted"),
+        "no protective bound decision lands on the cancelled Work"
+    );
+
+    // (b) ProcessState facts do not move the legacy Execution between
+    // active states.
+    for (state, fact) in [
+        (ExecutionState::Ready, ProcessStateFact::Running),
+        (ExecutionState::Running, ProcessStateFact::Exited),
+        (ExecutionState::Running, ProcessStateFact::Unknown),
+        (ExecutionState::Waiting, ProcessStateFact::Exited),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (w, e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("cw-proc"), NOW).unwrap(),
+        );
+        force_state(&store, &e, state.clone());
+        mark_work_cancelled(&store, &w);
+        handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e.clone()),
+                fact: ObservationFact::ProcessState {
+                    invocation_id: InvocationId("inv-cw-proc".into()),
+                    process_identity: "1@1".into(),
+                    state: fact.clone(),
+                    exit_code: match fact {
+                        ProcessStateFact::Exited => Some(0),
+                        _ => None,
+                    },
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+        let after = read_execution(&store, &e);
+        assert_eq!(
+            after.state, state,
+            "the cancelled Work's legacy Execution is not moved by {fact:?}"
+        );
+    }
+}
+
 /// Regression: `display_number` is presentation metadata — a source read
 /// that omits or renumbers it still identifies the same issue and
 /// resolves the gate.
@@ -17350,7 +27874,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -17456,7 +27980,7 @@ fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
         let parked: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
@@ -18367,6 +28891,176 @@ fn an_unextended_automatic_time_limit_refuses_the_retry() {
     );
 }
 
+// ---- #831: the execution-less wait is human-decision waiting ----
+
+/// #831: when a Work's last Execution settles terminal and nothing can
+/// still mint a successor, the wait that follows is the operator's, not
+/// automatic usage — the open marker at
+/// `human_wait_open_since_unix_seconds` excludes it from the Work-wide
+/// ceiling, so a retry answered long after the settle is not refused on
+/// a ceiling the dead span consumed (production w-159: ~150,000s of
+/// terminal-but-unpaused time drained most of the budget). The recorded
+/// span folds into `human_wait_seconds_total` at the mint that ends it.
+#[test]
+fn the_execution_less_wait_after_settle_is_not_automatic_time() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("dw1"), NOW).unwrap());
+    // 100 automatic seconds already spent when the last Execution
+    // settles.
+    spend_automatic_seconds(&store, &work_id, 100);
+    // The spent invocation bound settles the queued Execution terminal
+    // at the admission seam — no other Execution, no open arm.
+    let mut e = read_execution(&store, &e1);
+    e.invocations_used = e.budget.max_invocations;
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 50)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let settled = read_execution(&store, &e1);
+    assert_eq!(settled.state, ExecutionState::Failed);
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW + 50),
+        "the execution-less wait opens at the terminal settle"
+    );
+
+    // 50,000s of operator time later — far past the 14,400s ceiling —
+    // the dead span charged nothing: the retry is admitted, not refused
+    // on a consumed ceiling.
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("dw2", &work_id, work_version(&store, &work_id), &e1),
+        NOW + 50_000,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Queued);
+
+    // The recorded wait joins the durable total the instant the
+    // successor mints, and the open marker clears.
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(usage.human_wait_open_since_unix_seconds, None);
+    assert_eq!(
+        usage.human_wait_seconds_total,
+        50_000 - 50,
+        "the closed wait span folds into the human-wait ledger"
+    );
+}
+
+/// #831: the wait folded before the first dispatch — a queued Work's
+/// execution-less span recorded on the retry mint — is not subtracted
+/// from the automatic window, which only starts at dispatch: the
+/// ceiling refusal then sees the full post-dispatch elapsed figure.
+#[test]
+fn the_pre_dispatch_wait_is_not_subtracted_from_the_automatic_window() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("pw1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .policy
+        .automatic_time_limit_seconds;
+
+    // The queued Execution settles terminal before any dispatch — the
+    // spent invocation bound fails it at the admission seam, and the
+    // execution-less wait opens at the settle.
+    let mut e = read_execution(&store, &e1);
+    e.invocations_used = e.budget.max_invocations;
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 50)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+
+    // The operator's retry lands `wait` seconds past the settle — far
+    // past the ceiling's worth of elapsed time: the mint folds the
+    // open span (`wait`) into human_wait_seconds_total.
+    let wait = limit + 50_000;
+    let retry_at = NOW + 50 + wait as i64;
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("pw3", &work_id, work_version(&store, &work_id), &e1),
+        retry_at,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(usage.human_wait_seconds_total, wait);
+
+    // The successor dispatches — first_dispatch anchors here and the
+    // folded pre-dispatch wait becomes the baseline.
+    let dispatch_at = retry_at + 10;
+    let admitted = store
+        .transact(|tx| workloop_core::work::admit_queued(tx, &config(), &e2, dispatch_at))
+        .unwrap();
+    assert!(admitted.is_some(), "the queued successor admits");
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_at_first_dispatch,
+        Some(wait),
+        "the pre-dispatch wait is recorded as the window's baseline"
+    );
+    force_state(&store, &e2, ExecutionState::Failed);
+
+    // `elapsed` automatic seconds past the dispatch — the whole window
+    // consumed: the pre-dispatch wait is not subtracted, so the
+    // refusal names the full elapsed figure.
+    let elapsed = limit + 100;
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("pw4", &work_id, work_version(&store, &work_id), &e2),
+        dispatch_at + elapsed as i64,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{elapsed} s used of {limit} s limit")),
+        "only post-dispatch waiting is subtracted: {evidence}"
+    );
+}
+
 /// #709: the extension decision names actor, old and new limits, and
 /// rationale — recorded under the Work's recovery ledger — while the
 /// consumed usage counters stay byte-identical.
@@ -19088,6 +29782,224 @@ fn an_extension_past_i64_saturates_the_supervision_deadline() {
     );
 }
 
+/// #831 follow-up: the supervision deadline mirrors
+/// `automatic_seconds_used`'s exclusion — waiting recorded inside the
+/// automatic window (the total minus the first-dispatch baseline, plus
+/// the still-open execution-less wait span) widens it; the pre-dispatch
+/// fold the baseline names never does.
+#[test]
+fn the_supervision_deadline_charges_only_in_window_waits() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sd1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW);
+            usage.human_wait_seconds_total = 500;
+            usage.human_wait_seconds_at_first_dispatch = Some(500);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The queued Execution never started — its runtime deadline is
+    // unset, so the recorded deadline is exactly the Work-wide ceiling.
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 700))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64),
+        "the baseline wait never widens the deadline"
+    );
+    // A still-open execution-less marker extends by its elapsed span.
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.human_wait_open_since_unix_seconds = Some(NOW + 600);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 700))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 100),
+        "the open span extends the deadline by its elapsed wait"
+    );
+}
+
+/// #831 follow-up: the supervision deadline charges the Execution's
+/// still-open pause span as excluded waiting — the same derivation the
+/// ceiling gates read (`usage_charging_open_pause`) — so a paused
+/// Execution's reported deadline moves with the pause instead of
+/// pointing into the past while the ceiling itself still excludes the
+/// paused time.
+#[test]
+fn the_supervision_deadline_charges_the_open_pause_span() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sp1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The queued Execution never started — the recorded deadline is
+    // exactly the Work-wide ceiling.
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 300))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64),
+        "no pause span, no widening"
+    );
+    // Pause at NOW + 100: at NOW + 300 the open span is 200 seconds,
+    // all human-decision waiting, none of it automatic usage.
+    let from = read_execution(&store, &e1).state;
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution exists");
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW + 100);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 300))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 200),
+        "the open pause span widens the deadline by its elapsed wait"
+    );
+    // A later read at NOW + 500 charges the grown span (400 seconds).
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 500))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 400),
+        "the deadline tracks the pause as it keeps running"
+    );
+}
+
+/// #831 follow-up: a cancelled row deliberately retains `paused_since`
+/// (#710 — the span folds only into `human_wait_seconds_total`, and a
+/// dead row is never swept). The charge derivation therefore reads the
+/// open pause only while the Execution is `paused`: on the terminal
+/// row the recorded fold alone widens the deadline — the retained
+/// marker is never charged a second time (#831).
+#[test]
+fn a_dead_row_lingering_pause_span_is_not_recharged() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("pd1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW);
+            usage.human_wait_seconds_total = 200;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The designed terminal shape: `cancelled` retains `paused_since`
+    // for audit (#710) while the span sits folded in the usage total.
+    let from = read_execution(&store, &e1).state;
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution exists");
+            e.state = ExecutionState::Cancelled;
+            e.terminal_code = Some("cancelled".into());
+            e.paused_since_unix_seconds = Some(NOW + 400);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 500))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 200),
+        "the recorded fold alone widens the deadline — the lingering span is not recharged"
+    );
+    // The runtime leg obeys the same rule: a started-and-cancelled
+    // row's retained span never slides the reported deadline — the
+    // ceiling is widened past the runtime bound so the runtime leg
+    // drives the min.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution exists");
+            e.started_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Cancelled,
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&work_id)?.expect("work exists");
+            work.policy.automatic_time_limit_seconds = 100 * 3600;
+            let expected = work.version;
+            work.version += 1;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    let rlimit = config().budget.runtime_limit_seconds as i64;
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 500))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + rlimit),
+        "the retained span never slides the runtime leg either"
+    );
+}
+
 // ---- #769: extend-fix-budget — the recorded operator answer to fix_budget_exhausted ----
 
 fn extend_fix_budget(
@@ -19103,6 +30015,24 @@ fn extend_fix_budget(
             work_id: work_id.clone(),
             expected_work_version: expected_version,
             additional_invocations: invocations,
+            rationale: rationale.into(),
+        },
+    )
+}
+
+fn extend_transport_budget(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    retries: u32,
+    rationale: &str,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::ExtendTransportBudget {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            additional_retries: retries,
             rationale: rationale.into(),
         },
     )
@@ -19611,6 +30541,860 @@ fn extend_fix_budget_applies_to_a_work_that_is_not_exhausted() {
         .expect("work exists");
     assert_eq!(work.policy.max_fix_invocations, bound + 1);
     assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+}
+
+// ---- #579/#911: extend-transport-budget — the recorded operator answer to transport_exhausted ----
+
+fn advisory_transport_retries_used(store: &SqliteStore, work_id: &WorkId) -> u32 {
+    store
+        .transact(|tx| tx.work_usage(work_id))
+        .unwrap()
+        .map(|u| u.advisory_transport_retries_used)
+        .unwrap_or(0)
+}
+
+/// #911 regression: advisory review-status (upsert) failures charge only
+/// the advisory account and never exhaust the publication-gating bound.
+/// A verified produced commit then remains publishable: one ordinary
+/// push transport failure still stays inside the unchanged publication
+/// budget and its retry delivers the commit.
+#[test]
+fn advisory_host_effect_failures_do_not_exhaust_the_publication_transport_account() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("adv1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "adv2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "adv1-fix", "p2");
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "adv1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "adv1-check"),
+            },
+        ],
+    );
+    authorize_push_ref(&store, &w, &e1);
+
+    let emit = |fact: ObservationFact| {
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    // The verified artifact evidence the publish chain reads: the
+    // acknowledged handoff names the produced commit `p2`.
+    emit(ObservationFact::Artifact {
+        invocation_id: InvocationId("adv1-fix".into()),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+
+    // Five advisory review-status upsert failures — past the policy
+    // bound `transport_max_retries = 3` if they had been charged to the
+    // publication account. Each receipt keeps its timeout/reconcile
+    // failure visible and charges only the advisory class.
+    for i in 1..=5 {
+        let action_id = format!("act-advisory-{i}");
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.clone(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::UpsertComment {
+                        change: change(),
+                        expected_head: rev("p2"),
+                        marker: "wl-review-signal-status".into(),
+                        body: "status".into(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        emit(ObservationFact::HostActionResult {
+            action_id,
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Failed {
+                reason: "reconciled: the recorded marker's stored body differs from the payload \
+                         (gh api PATCH timed out)"
+                    .into(),
+            },
+            effects: vec![],
+        });
+    }
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        0,
+        "advisory review-delivery failures never touch the publication account"
+    );
+    assert_eq!(
+        advisory_transport_retries_used(&store, &w),
+        5,
+        "advisory failures are charged to their own cumulative account"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Queued,
+        "advisory failures never park the lane on transport_exhausted"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .filter(|d| d.classification == "review_delivery_warning")
+            .count()
+            >= 5,
+        "every advisory failure leaves a durable warning decision"
+    );
+
+    // One real push_ref transport failure charges the publication
+    // account exactly once — far below the unchanged bound of 3 — and
+    // the due retry reissues when the backoff elapses, so the verified
+    // produced commit becomes publishable.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    fail_push_ref(&store, &w, &e1, "act-push-f1", "p2");
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        1,
+        "the publication account holds only the real push failure"
+    );
+    assert_eq!(
+        advisory_transport_retries_used(&store, &w),
+        5,
+        "the push failure does not disturb the advisory account"
+    );
+    fire_due_recovery(&store, NOW + 600);
+    if !push_ref_intents(&store)
+        .iter()
+        .any(|i| i.status == HostActionStatus::Pending)
+    {
+        // A waiting-lane retry re-drives `maybe_publish`; when the
+        // admission-side hold owns the reissue, drive that seam too.
+        let _ = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    }
+    let pushes = push_ref_intents(&store);
+    let repush = pushes
+        .iter()
+        .find(|i| i.status == HostActionStatus::Pending)
+        .expect("the publication retry reissues the verified produced commit");
+    // The applied retry publishes p2 and advances the chain: the open
+    // change request is minted on the next observation.
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: repush.action_id.clone(),
+                authenticated_actor: Some(publisher()),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::RefPublished {
+                    repository: repo(),
+                    branch: format!("work/{}", w.0),
+                    produced: rev("p2"),
+                    observed: rev("p2"),
+                    relation: RefRelation::Equal,
+                }],
+            },
+            observed_unix_seconds: NOW + 600,
+        },
+        NOW + 600,
+    )
+    .unwrap();
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        1,
+        "the applied receipt adds no transport charge"
+    );
+}
+
+/// #911 regression: actual publication transport failures still exhaust
+/// the publication bound and pause honestly with `transport_exhausted`.
+#[test]
+fn real_push_transport_failures_still_park_transport_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("pex1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "pex2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "pex1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    for i in 1..=4 {
+        let action_id = format!("act-push-{i}");
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.clone(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p2"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::HostActionResult {
+                    action_id,
+                    authenticated_actor: Some(publisher()),
+                    status: HostActionStatus::Failed {
+                        reason: "reconciled: the branch does not contain the produced revision"
+                            .into(),
+                    },
+                    effects: vec![],
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    }
+    assert_eq!(transport_retries_used(&store, &w), 4);
+    assert_eq!(advisory_transport_retries_used(&store, &w), 0);
+    let e = read_execution(&store, &e1);
+    assert!(
+        e.desired_action == Some(DesiredAction::Pause) || e.state == ExecutionState::Paused,
+        "the publication exhaustion pauses the lane: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "transport_exhausted"),
+        "the pause records transport_exhausted"
+    );
+}
+
+/// #911 shadow round 2 regression: required review verdict posting and
+/// thread delivery keep publication transport accounting and the honest
+/// `transport_exhausted` pause. Only advisory review-delivery effects
+/// move to the separate account.
+#[test]
+fn required_verdict_post_and_thread_reply_keep_publication_transport_accounting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("rv1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let fail_action = |action_id: &str, role: ActorRole, action: HostAction| {
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role,
+                    actor: publisher(),
+                    action,
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::HostActionResult {
+                    action_id: action_id.into(),
+                    authenticated_actor: Some(publisher()),
+                    status: HostActionStatus::Failed {
+                        reason: "reconciled: timeout awaiting host response".into(),
+                    },
+                    effects: vec![],
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    let verdict = || HostAction::PublishReviewFeedback {
+        change: change(),
+        head: rev("h1"),
+        body: "verdict".into(),
+        inline_comments: Vec::new(),
+    };
+    let reply = || HostAction::ReplyToThread {
+        change: change(),
+        thread_id: "t-1".into(),
+        marker: "m".into(),
+        body: "reply".into(),
+    };
+    let update_transport_limit = |new_limit: u32| {
+        let current = store
+            .transact(|tx| Ok(tx.work(&w)?.expect("work exists")))
+            .unwrap();
+        let mut next = current.clone();
+        next.policy.transport_max_retries = new_limit;
+        next.version += 1;
+        apply_effects(
+            &store,
+            &[Effect::UpdateWork {
+                work: next,
+                expected: current.version,
+            }],
+        );
+    };
+    // Widen temporarily so the full role × action matrix does not pause
+    // before every role/action pair is observed.
+    update_transport_limit(10);
+    let mut used = 0;
+    for (role, action) in [
+        (ActorRole::Review, verdict()),
+        (ActorRole::Discussion, verdict()),
+        (ActorRole::Publication, verdict()),
+        (ActorRole::Review, reply()),
+        (ActorRole::Discussion, reply()),
+        (ActorRole::Publication, reply()),
+    ] {
+        used += 1;
+        fail_action(&format!("act-required-{used}"), role, action);
+        assert_eq!(
+            transport_retries_used(&store, &w),
+            used,
+            "required review effect must spend the publication account"
+        );
+        assert_eq!(
+            advisory_transport_retries_used(&store, &w),
+            0,
+            "required review effect never spends the advisory account"
+        );
+    }
+    assert_eq!(used, 6);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "review_delivery_warning"),
+        "required review effects never degrade to the advisory warning class"
+    );
+
+    // Restore a bound below consumed usage: the next required failure
+    // exhausts the publication account and pauses honestly.
+    update_transport_limit(3);
+    fail_action("act-required-over", ActorRole::Publication, verdict());
+    assert_eq!(transport_retries_used(&store, &w), 7);
+    assert_eq!(advisory_transport_retries_used(&store, &w), 0);
+    let e = read_execution(&store, &e1);
+    assert!(
+        e.desired_action == Some(DesiredAction::Pause) || e.state == ExecutionState::Paused,
+        "required-effect transport exhaustion pauses the lane: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "transport_exhausted"),
+        "the pause records transport_exhausted"
+    );
+}
+
+/// #911 shadow round 2 regression: an accidental signal/publication
+/// link on a required verdict post or thread reply must not downgrade
+/// it to the advisory transport account. Only comment/upsert vehicles
+/// can be obligation-linked review delivery.
+#[test]
+fn linked_required_review_actions_keep_publication_transport_accounting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("lr1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let signal_row =
+        |signal_id: &str, artifact: &str, action_id: &str| workloop_core::signal::ReviewSignal {
+            signal_id: signal_id.into(),
+            work_id: w.clone(),
+            repository: repo(),
+            change_request: change().change_request.as_str().to_string(),
+            change: change(),
+            head: rev("h1"),
+            artifact: artifact.into(),
+            run_id: format!("{}:inv:0", e1.0),
+            detail: None,
+            marker: "m".into(),
+            body: "b".into(),
+            action_id: Some(action_id.into()),
+            state: workloop_core::signal::SignalStatus::Pending,
+            attempts: 1,
+            last_failure: None,
+            recorded_seq: 0,
+            delivered_seq: None,
+        };
+    apply_effects(
+        &store,
+        &[
+            Effect::UpsertReviewSignal {
+                signal: signal_row("sig-linked-verdict", "armed", "act-linked-verdict"),
+                expected_seq: 0,
+            },
+            Effect::UpsertReviewSignal {
+                signal: signal_row("sig-linked-reply", "running", "act-linked-reply"),
+                expected_seq: 0,
+            },
+        ],
+    );
+    let fail = |action_id: &str, action: HostAction| {
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action,
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::HostActionResult {
+                    action_id: action_id.into(),
+                    authenticated_actor: Some(publisher()),
+                    status: HostActionStatus::Failed {
+                        reason: "reconciled: timeout awaiting host response".into(),
+                    },
+                    effects: vec![],
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    fail(
+        "act-linked-verdict",
+        HostAction::PublishReviewFeedback {
+            change: change(),
+            head: rev("h1"),
+            body: "verdict".into(),
+            inline_comments: Vec::new(),
+        },
+    );
+    fail(
+        "act-linked-reply",
+        HostAction::ReplyToThread {
+            change: change(),
+            thread_id: "t-1".into(),
+            marker: "m".into(),
+            body: "reply".into(),
+        },
+    );
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        2,
+        "linked required review effects stay on the publication account"
+    );
+    assert_eq!(advisory_transport_retries_used(&store, &w), 0);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "review_delivery_warning"),
+        "a stray obligation link never downgrades required review effects"
+    );
+}
+
+/// #579/#911: extend-transport-budget records actor, old/new bound and
+/// rationale on the recovery ledger while preserving consumed usage.
+#[test]
+fn extend_transport_budget_records_the_operator_decision_and_preserves_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("td1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .transport_max_retries)
+        })
+        .unwrap();
+    let usage_before = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .unwrap_or_else(|| WorkUsage::new(&work_id)),
+    )
+    .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_transport_budget("td2", &work_id, 1, 2, "publish retry needs headroom"),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "transport_retry_limit_extended",
+                    "previous_retries": bound,
+                    "new_retries": bound + 2,
+                })
+            );
+            assert_eq!(*work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.transport_max_retries, bound + 2);
+    let usage_after = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+    assert_eq!(usage_before, usage_after, "usage counters are untouched");
+    let row = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.classification == "transport_budget_extension")
+        .expect("the operator decision is recorded");
+    assert!(
+        row.detail.contains(&format!("{bound} -> {}", bound + 2)),
+        "old and new bounds named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("by human op"),
+        "actor named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("publish retry needs headroom"),
+        "rationale recorded: {}",
+        row.detail
+    );
+    assert_eq!(row.usage_after, usage_after);
+}
+
+/// #579/#911: replay is locked, the extension is validated, and a
+/// widening that cannot clear consumed transport usage is refused naming
+/// the consumed figure.
+#[test]
+fn extend_transport_budget_replays_and_validates_its_boundary() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("tv1"), NOW).unwrap());
+    let request = extend_transport_budget("tv2", &work_id, 1, 2, "recorded reason");
+    let d = assert_replay_locked(&store, &request, NOW, NOW + 60);
+    accepted(&d);
+    let mut other = extend_transport_budget("tv2", &work_id, 1, 2, "recorded reason");
+    if let CommandBody::ExtendTransportBudget {
+        additional_retries, ..
+    } = &mut other.body
+    {
+        *additional_retries = 4;
+    }
+    assert_eq!(
+        reject_reason(&handle_command(&store, &config(), &other, NOW).unwrap()),
+        RejectionCode::IdempotencyConflict
+    );
+
+    for (key, retries, rationale) in [
+        ("tv-zero", 0, "reason"),
+        ("tv-empty", 2, ""),
+        ("tv-blank", 2, "   "),
+    ] {
+        let d = handle_command(
+            &store,
+            &config(),
+            &extend_transport_budget(key, &work_id, 2, retries, rationale),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest, "{key}");
+    }
+    let mut usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    // The accepted extension left the recorded bound at 5. The publish
+    // gates pause only when used > max, so a +1 delta reaching
+    // new_limit == used (6) already clears them and must be accepted.
+    usage.transport_retries_used = 6;
+    apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
+    let current = store
+        .transact(|tx| Ok(tx.work(&work_id)?.expect("work exists").version))
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_transport_budget("tv-equal", &work_id, current, 1, "equal clears the gate"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.transport_max_retries, 6);
+    assert_eq!(work.version, 3);
+
+    // A bound still below the consumed figure cannot clear the gate and
+    // is refused naming the consumed count.
+    let mut usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    usage.transport_retries_used = 8;
+    apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_transport_budget("tv-insufficient", &work_id, 3, 1, "still short"),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains("transport_retries_used 8")),
+        "consumed figure named: {:?}",
+        rejection_evidence(&d)
+    );
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.transport_max_retries, 6,
+        "the refused extension writes nothing"
+    );
+    assert_eq!(work.version, 3);
+}
+
+/// #579/#911: the recorded extension lets a paused verified produced
+/// commit resume into its republish without re-running the fix
+/// invocation.
+#[test]
+fn an_extended_transport_budget_lets_resume_republish_without_rerunning_the_fix() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("tr1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "tr2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "tr1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&w)?.unwrap_or_else(|| WorkUsage::new(&w));
+            usage.transport_retries_used = 4;
+            tx.apply(&Effect::UpdateWorkUsage { usage })?;
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-f1".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p2"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "declined".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+    // The exhausted publication account parks the unpublished produced
+    // head for an operator decision.
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none());
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let fix_used_before = store
+        .transact(|tx| tx.work_usage(&w))
+        .unwrap()
+        .unwrap()
+        .fix_invocations_used;
+
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &extend_transport_budget(
+                "tr3",
+                &w,
+                work_version(&store, &w),
+                1,
+                "operator raised the publish retry bound by one",
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &resume_execution("tr4", &w, work_version(&store, &w), &e1),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // Admission re-issues the republish against the widened bound — no
+    // new fix invocation is minted.
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint holds on the republish effect");
+    let pushes = push_ref_intents(&store);
+    assert_eq!(
+        pushes.len(),
+        2,
+        "the republish intent mints past the widened bound"
+    );
+    assert!(
+        pushes.iter().any(|i| i.status == HostActionStatus::Pending),
+        "the republish is outstanding"
+    );
+    let fix_used_after = store
+        .transact(|tx| tx.work_usage(&w))
+        .unwrap()
+        .unwrap()
+        .fix_invocations_used;
+    assert_eq!(
+        fix_used_before, fix_used_after,
+        "resume republishes without re-running the fix invocation"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending.iter().all(|r| r.role != InvocationRole::Fix),
+        "no fresh fix request was minted: {pending:?}"
+    );
 }
 
 // ---------- #787: producer-decidable finding auto-disposition ----------
@@ -20399,7 +32183,7 @@ fn a_v40_store_gains_the_fair_refresh_cursors_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 47, "the upgrade lands on the current format");
     }
     let usage = store
         .transact(|tx| tx.work_usage(&work_id))

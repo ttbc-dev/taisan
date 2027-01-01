@@ -67,6 +67,7 @@ const APPLICABLE_ROWS: &[&str] = &[
     "resume",
     "extend-budget",
     "extend-fix-budget",
+    "extend-transport-budget",
     "cancel",
     "acknowledge",
     "judge-findings",
@@ -168,6 +169,13 @@ const EXPECTED: &[Expected] = &[
         exit: 0,
         status: "accepted",
         kind: "extend_fix_budget",
+        reason: "",
+    },
+    Expected {
+        row: "extend-transport-budget",
+        exit: 0,
+        status: "accepted",
+        kind: "extend_transport_budget",
         reason: "",
     },
     Expected {
@@ -909,6 +917,42 @@ fn scenario(row: &str, root: &Path, path: Path_, md: &str) -> Output {
                     "matrix extend fix rationale".into(),
                     "--idempotency-key".into(),
                     "matrix-extend-fix".into(),
+                ],
+            };
+            output_at(root, &as_refs(&args))
+        }
+        "extend-transport-budget" => {
+            let env = submit_at(
+                root,
+                "matrix-extend-transport-setup",
+                "matrix extend transport work",
+            );
+            let work_id = env["work_id"].as_str().unwrap().to_string();
+            let args = match path {
+                Path_::Skill => skill_args(
+                    md,
+                    "extend-transport-budget",
+                    |_| true,
+                    &[
+                        ("<WORK_ID>", &work_id),
+                        ("<N>", "1"),
+                        ("<RETRIES>", "2"),
+                        ("<TEXT>", "matrix extend transport rationale"),
+                        ("<KEY>", "matrix-extend-transport"),
+                    ],
+                ),
+                Path_::Direct => vec![
+                    "extend-transport-budget".into(),
+                    "--work".into(),
+                    work_id,
+                    "--expected-version".into(),
+                    "1".into(),
+                    "--retries".into(),
+                    "2".into(),
+                    "--rationale".into(),
+                    "matrix extend transport rationale".into(),
+                    "--idempotency-key".into(),
+                    "matrix-extend-transport".into(),
                 ],
             };
             output_at(root, &as_refs(&args))

@@ -22,6 +22,23 @@ pub const MAX_RESUME_NOTE_BYTES: usize = 2048;
 /// The text is stored and digest-bound verbatim — no normalization.
 pub const MAX_EXTEND_BUDGET_RATIONALE_BYTES: usize = 2048;
 
+/// The per-command bound on bulk acknowledgement (#806): one accepted
+/// `acknowledge` class/scope command writes at most this many
+/// `attention_acks` rows, so a remediation sweep's ledger growth is
+/// one record per bound, never one per retired item. Re-issuing the
+/// command drains a remainder — each accepted command only names
+/// currently derivable, unacknowledged versions (open plus
+/// superseded-but-unretired), and a replay returns the recorded
+/// decision.
+pub const MAX_BULK_ATTENTION_ACKS: usize = 256;
+
+/// The UTF-8 byte bound on a bulk acknowledgement's `reason` class
+/// (#806) — the same bound class as `resume --note` and the budget
+/// extension rationale, so an operator-supplied class string echoed
+/// into rejection evidence or the resolution-signal body is never
+/// unbounded.
+pub const MAX_ACKNOWLEDGE_REASON_BYTES: usize = 2048;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub actor: Actor,
@@ -156,6 +173,27 @@ pub enum CommandBody {
         additional_invocations: u32,
         rationale: String,
     },
+    /// Extend the Work's recorded `transport_max_retries` — the
+    /// recorded operator answer to a `transport_exhausted` pause
+    /// (#579; the same authorized policy-change class as
+    /// `extend-budget`/`extend-fix-budget`).
+    /// `additional_retries` adds to the recorded bound so the
+    /// decision never needs to restate a counter the operator cannot
+    /// read off the ledger; it must be positive and the sum must fit
+    /// `u32`. The widened bound must be at least
+    /// `transport_retries_used` at decision time — the publish gates
+    /// pause only when used > max, so an equal bound clears them and a
+    /// bound still below the consumed figure is `invalid_request`,
+    /// naming the consumed figure in the refusal evidence. `rationale` is the
+    /// human justification recorded with the decision — non-blank and
+    /// at most `MAX_EXTEND_BUDGET_RATIONALE_BYTES` UTF-8 bytes.
+    /// Consumed `transport_retries_used` is preserved untouched.
+    ExtendTransportBudget {
+        work_id: WorkId,
+        expected_work_version: WorkVersion,
+        additional_retries: u32,
+        rationale: String,
+    },
     Cancel {
         work_id: WorkId,
         expected_work_version: WorkVersion,
@@ -169,6 +207,26 @@ pub enum CommandBody {
         work_id: Option<WorkId>,
         expected_work_version: Option<WorkVersion>,
         attention_id: String,
+    },
+    /// Bulk acknowledgement by scope and class (#806): one command
+    /// retires every currently derivable, unacknowledged Attention
+    /// matching `reason` under the scope — open versions plus
+    /// superseded-but-unretired versions the reconciler has not yet
+    /// retired — bounded by [`MAX_BULK_ATTENTION_ACKS`]. Each
+    /// retirement is an ordinary `attention_acks` row and the recorded
+    /// decision names how many it wrote and how many remain, so
+    /// re-issuing the same body drains a remainder without one command
+    /// record per item. `work_id: None` sweeps every unbound Attention
+    /// item — the `att:arm:` dropped-arm records and the
+    /// `dispatch_starved` stall alarm.
+    AcknowledgeMany {
+        work_id: Option<WorkId>,
+        expected_work_version: Option<WorkVersion>,
+        /// The Attention reason class to retire (at most
+        /// [`MAX_ACKNOWLEDGE_REASON_BYTES`] UTF-8 bytes); `None`
+        /// retires every currently derivable, unacknowledged item under
+        /// the scope (open and superseded-but-unretired versions alike).
+        reason: Option<String>,
     },
     JudgeFindings {
         work_id: WorkId,
@@ -195,10 +253,13 @@ impl CommandBody {
             | Self::Resume { work_id, .. }
             | Self::ExtendBudget { work_id, .. }
             | Self::ExtendFixBudget { work_id, .. }
+            | Self::ExtendTransportBudget { work_id, .. }
             | Self::Cancel { work_id, .. }
             | Self::JudgeFindings { work_id, .. }
             | Self::ReleaseJudgment { work_id, .. } => Some(work_id),
-            Self::Acknowledge { work_id, .. } => work_id.as_ref(),
+            Self::Acknowledge { work_id, .. } | Self::AcknowledgeMany { work_id, .. } => {
+                work_id.as_ref()
+            }
         }
     }
 
@@ -225,6 +286,10 @@ impl CommandBody {
                 expected_work_version,
                 ..
             }
+            | Self::ExtendTransportBudget {
+                expected_work_version,
+                ..
+            }
             | Self::Cancel {
                 expected_work_version,
                 ..
@@ -238,6 +303,10 @@ impl CommandBody {
                 ..
             } => Some(*expected_work_version),
             Self::Acknowledge {
+                expected_work_version,
+                ..
+            }
+            | Self::AcknowledgeMany {
                 expected_work_version,
                 ..
             } => *expected_work_version,
@@ -342,6 +411,14 @@ pub enum CommandEffect {
         previous_invocations: u32,
         new_invocations: u32,
     },
+    /// The Work's recorded `transport_max_retries` was extended by an
+    /// operator decision — names the previous and new values so the
+    /// answer is self-describing (#579/#911; halt-recovery-policy.md
+    /// §8: a policy change names old and new values).
+    TransportRetryLimitExtended {
+        previous_retries: u32,
+        new_retries: u32,
+    },
     /// A judged invariant violation was discharged by a recorded
     /// operator override (#772): names the discharged item and any
     /// standing violated items still uncovered — an empty remainder
@@ -349,6 +426,16 @@ pub enum CommandEffect {
     InvariantOverridden {
         invariant_id: String,
         uncovered_remaining: Vec<String>,
+    },
+    /// A bulk acknowledge retired a bounded set of Attention versions
+    /// in one command record (#806): `acknowledged` names how many
+    /// `attention_acks` rows it wrote (including any
+    /// superseded-but-unretired versions) and `remaining` how many
+    /// currently derivable, unacknowledged versions under the same
+    /// scope and class the per-command bound left for a re-issue.
+    BulkAttentionAcknowledged {
+        acknowledged: u32,
+        remaining: u32,
     },
 }
 

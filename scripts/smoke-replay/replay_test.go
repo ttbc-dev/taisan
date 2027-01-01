@@ -391,7 +391,7 @@ func TestSanitize(t *testing.T) {
 			{
 				Request: recordedRequest{
 					Method: "POST", Target: "/repos/example/smoke/pulls",
-					Body: []byte(`{"head":"work/w-1","base":"main","title":"t"}`),
+					Body: []byte(`{"head":"work/w-1","base":"main","title":"t","body":"## Intent\n\nsee work: w-12\n\nwork: w-1"}`),
 				},
 				Response: recordedResponse{
 					Status: 201,
@@ -419,6 +419,12 @@ func TestSanitize(t *testing.T) {
 		t.Fatal(err)
 	}
 	create := out.Interactions[0]
+	if !strings.Contains(string(create.Request.Body), `work: {work_id}`) {
+		t.Fatalf("create request body not rebound: %s", create.Request.Body)
+	}
+	if !strings.Contains(string(create.Request.Body), `work: w-12`) {
+		t.Fatalf("free-form work id mention rewritten: %s", create.Request.Body)
+	}
 	if !strings.Contains(string(create.Response.Body), `"node_id":"PR_1"`) ||
 		!strings.Contains(string(create.Response.Body), `{produced_head}`) ||
 		!strings.Contains(string(create.Response.Body), `{work_branch}`) {

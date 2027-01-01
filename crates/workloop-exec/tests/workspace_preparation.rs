@@ -1666,14 +1666,25 @@ fn a_missing_conflict_target_with_a_failing_refresh_keeps_the_refusal() {
     let err = sup
         .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
         .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "missing base: conflict target is not present in the source",
-        "the failing refresh preserves the existing typed refusal detail"
+    let refusal = err.to_string();
+    assert!(
+        refusal.starts_with(
+            "missing base: conflict target is not present in the source; \
+             refresh failed at fetch_refs: exit "
+        ),
+        "the failing refresh names the stage and git exit: {refusal}"
     );
     assert!(
-        !err.to_string().contains("secret-token-origin"),
-        "the refusal never echoes the mirror's remote URL"
+        refusal.contains("does not appear to be a git repository"),
+        "the refusal carries a bounded git error excerpt: {refusal}"
+    );
+    assert!(
+        refusal.contains("[stderr truncated]") || refusal.len() < 700,
+        "the excerpt stays bounded: {refusal}"
+    );
+    assert!(
+        !refusal.contains("secret-token-origin"),
+        "the refusal never echoes the mirror's remote URL or its path: {refusal}"
     );
     assert!(!ws_path(&root, &w).exists());
     let ws_root = root.join("ws");
@@ -1731,9 +1742,17 @@ fn a_conflict_target_absent_from_a_reachable_origin_keeps_the_refusal() {
     let err = sup
         .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
         .unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "missing base: conflict target is not present in the source"
+    let refusal = err.to_string();
+    assert!(
+        refusal.starts_with(
+            "missing base: conflict target is not present in the source; \
+             refresh failed at fetch_object: exit 128: "
+        ),
+        "the absent object keeps the fail-closed refusal with the fetch diagnostic: {refusal}"
+    );
+    assert!(
+        refusal.contains("not our ref"),
+        "the refusal carries git's object-not-found excerpt: {refusal}"
     );
     assert!(!ws_path(&root, &w).exists());
 }
@@ -1764,6 +1783,69 @@ fn a_missing_coding_base_is_refreshed_from_origin_and_prepared() {
     assert_eq!(prepared.head, base);
     assert_clean_pinned(&prepared.path, &format!("work/{}", w.0), &base, &base);
     assert!(has_commit(&src, &base), "the mirror refreshed the base");
+}
+
+/// #867: a Coding base absent from the mirror whose refresh fails
+/// yields a refusal naming the refresh stage and a bounded,
+/// credential-free git error excerpt — never echoing the mirror's
+/// secret-shaped origin URL or its path.
+#[test]
+fn issue_867_refresh_failure_refusal_names_stage_and_bounded_git_excerpt() {
+    let root = tmp_root("issue867-refresh-failure");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base0, _newer) = git_source(&root);
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    std::fs::write(origin.join("origin.txt"), "origin base").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "origin base"]);
+    let base = git(&origin, &["rev-parse", "HEAD"]);
+    let secret_origin = "file:///nonexistent/secret-token-origin";
+    git(&src, &["remote", "add", "origin", secret_origin]);
+    assert!(!has_commit(&src, &base), "fixture: base absent from mirror");
+
+    let (w, _e, rid, _request) = coding_fixture(
+        &store,
+        "p-issue867-refresh-fail",
+        &base,
+        coding_task(vec![]),
+    );
+    let (sup, _layout) = supervisor(&root);
+    let err = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap_err();
+    let refusal = err.to_string();
+    assert!(
+        refusal.starts_with(
+            "missing base: base object is not present in the source; \
+             refresh failed at fetch_refs: exit "
+        ),
+        "the failing refresh names the stage and git exit: {refusal}"
+    );
+    assert!(
+        refusal.contains("does not appear to be a git repository"),
+        "the refusal carries a bounded git error excerpt: {refusal}"
+    );
+    assert!(
+        !refusal.contains("secret-token-origin"),
+        "the refusal never echoes the origin URL or its path: {refusal}"
+    );
+    assert!(
+        refusal.len() < 700,
+        "the refusal stays bounded: {} bytes",
+        refusal.len()
+    );
+    assert!(
+        !ws_path(&root, &w).exists(),
+        "a failed preparation leaves no workspace"
+    );
+    assert!(
+        !has_commit(&src, &base),
+        "the mirror stays without the base"
+    );
 }
 
 #[test]
@@ -1937,7 +2019,8 @@ fn a_missing_adopted_produced_without_a_refreshable_origin_keeps_the_refusal() {
         .unwrap_err();
     assert_eq!(
         err.to_string(),
-        "missing base: produced object is not present in the source"
+        "missing base: produced object is not present in the source; \
+         refresh skipped at origin: origin remote is not configured"
     );
     assert!(!ws_path(&root, &w).exists());
 }

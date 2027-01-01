@@ -235,6 +235,7 @@ fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
 
 fn dispatch_profile(state_root: &Path, src: &Path) -> V2Dispatch {
     V2Dispatch {
+        workspace_root: None,
         bodies: BodyStore::new(state_root.join("bodies")),
         sources: vec![RepositorySource {
             repository: repo(),

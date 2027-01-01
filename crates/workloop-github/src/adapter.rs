@@ -47,8 +47,8 @@ use workloop_core::domain::{
 };
 use workloop_core::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget,
-    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef, SourceSnapshot,
-    canonical_host_instance,
+    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef, RoleBinding,
+    SourceSnapshot, canonical_host_instance,
 };
 use workloop_core::mergeability::{
     MAX_CONFLICT_RECHECKS_PER_PASS, MAX_MERGE_CHECKS_PER_PASS, MAX_MERGE_RECHECKS_PER_PASS,
@@ -118,11 +118,49 @@ struct MergeRecheckState {
     check_epoch: String,
 }
 
+/// The scheduling class of one source-refresh poll task (#885).
+///
+/// Progress-critical observations (live change-pair refreshes carrying
+/// target-branch revision, head, CI checks, reviews and conflict-repair
+/// sources; live merge/settlement observations) lead the bounded pass.
+/// Live intake issue-source reads follow, and historical maintenance
+/// (terminal-Work merge checks and scans) is bounded by a fair share and
+/// a durable per-pass rotation so it can never be starved either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PollClass {
+    Progress,
+    Intake,
+    Maintenance,
+}
+
+/// Recorded merges grouped by `(repository, target_branch)`: one fresh
+/// target-branch read and one sibling-conflict scan serve every merged
+/// change on that branch in the pass, instead of one candidate per
+/// historical change (#885).
+struct MergeScanGroup {
+    repository: RepositoryRef,
+    target_branch: String,
+    candidates: Vec<MergeCandidate>,
+    key: (i64, i64),
+    live: bool,
+}
+
+/// The pass's derived merge worklist: unrecorded detections per change,
+/// recorded merges grouped per repository/target branch, and the retired
+/// target count/arrivals (#744, #885).
+struct MergeWorklist {
+    detections: Vec<(bool, MergeCandidate)>,
+    scans: Vec<MergeScanGroup>,
+    retired: usize,
+    retired_targets: Vec<(WorkId, PollTarget)>,
+}
+
 /// One queue item the source-refresh pass schedules by its durable
 /// least-recently-serviced key across every polled kind (#852).
 struct PollTask {
     position: (i64, i64),
     live: bool,
+    class: PollClass,
     kind: u8,
     body: PollTaskBody,
 }
@@ -141,13 +179,17 @@ enum PollTaskBody {
     Merge {
         candidate: MergeCandidate,
     },
+    MergeScan {
+        group: MergeScanGroup,
+    },
 }
 use crate::fixture::{
     AttemptOutcome, CredentialBlock, OutboxReport, ReconcileReport, SkippedIntent,
     SourceRefreshReport, change_currently_closed, clear_outbox_hold,
     declared_sources_with_position, hold_deferred_outbox, latest_recorded_head,
     latest_recorded_issue, latest_recorded_merge, latest_recorded_merge_check,
-    latest_recorded_mergeability, record_outbox_hold, recorded_change_pairs, register_poll_targets,
+    latest_recorded_mergeability, next_poll_pass, record_outbox_hold, recorded_change_pairs,
+    register_poll_targets, retire_poll_enqueues, store_merge_obligations,
 };
 
 /// One delivered GitHub webhook: the transport GUID GitHub assigned,
@@ -556,6 +598,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // pass forever nor blocks later independent intents.
         let mut report = OutboxReport::default();
         let in_scope = |intent: &HostActionIntent| scope.is_none_or(|w| &intent.work_id == w);
+        let now = clock();
+        // The drain leg's own window bounds every remote call it
+        // makes — the same read-deadline mechanism the refresh and
+        // coverage passes install. The install is unconditional on
+        // the sticky client — before even the `host_write` early
+        // return: an unbounded or denied call clears the slot, so a
+        // leftover deadline from an earlier phase can never bound (or
+        // immediately refuse) the drain's reads and writes (#329
+        // review).
+        self.client.set_read_deadline(deadline.map(|d| {
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         // The installation-level `host_write` grant denies the whole
         // drain — the pass still classifies every pending in-scope
         // intent `host_write_denied` instead of returning an empty
@@ -583,11 +638,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             })?;
             return Ok(report);
         }
-        let now = clock();
         let mut attempted = HashSet::new();
         loop {
             // Both bounds stop the drain before the next item starts:
-            // the per-tick item budget and the tick deadline. Whichever
+            // the per-tick item budget and the leg deadline. Whichever
             // trips, the untouched remainder is reported, never dropped.
             if report.attempted >= max_items || deadline.is_some_and(|d| clock() >= d) {
                 let reason = if report.attempted >= max_items {
@@ -596,6 +650,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     "deadline"
                 };
                 report.deferred = hold_deferred_outbox(store, &attempted, scope, reason)?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was attempted leaves an empty remainder
+                // and stamps no cut.
+                if reason == "deadline" {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
@@ -695,6 +756,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     ) -> Result<ReconcileReport, StoreError> {
         let mut report = ReconcileReport::default();
         let now = clock();
+        // The reconcile leg's own slice bounds every remote read it
+        // makes: a read can never overrun the slice into the write
+        // drain's share of the class window. The install is
+        // unconditional on the sticky client — an unbounded call
+        // clears the slot — so a leftover deadline from an earlier
+        // phase can never bound this leg's reads.
+        self.client.set_read_deadline(deadline.map(|d| {
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         let in_scope = |intent: &HostActionIntent| scope.is_none_or(|w| &intent.work_id == w);
         let outstanding = |i: &HostActionIntent| {
             matches!(
@@ -705,6 +776,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let mut examined = HashSet::new();
         loop {
             if report.examined >= max_items || deadline.is_some_and(|d| clock() >= d) {
+                let by_deadline = report.examined < max_items;
                 report.deferred = store.transact(|tx| {
                     Ok(tx
                         .action_intents()?
@@ -715,6 +787,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         .map(|i| i.action_id)
                         .collect())
                 })?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was examined leaves an empty remainder
+                // and stamps no cut.
+                if by_deadline {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
@@ -946,7 +1025,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         };
         // Evidence ranks by the time GitHub stamped on the event,
         // clamped to the delivery time — a delayed delivery cannot
-        // post-date a read taken before it arrived.
+        // post-date a read taken before it arrived. State transitions
+        // and human-wait accounting still anchor at the processing
+        // (delivery) time, never the event's older timestamp.
         let observed_at = delivery.emitted_at.min(now_unix_seconds);
         let receipt = self.ingest(
             store,
@@ -964,7 +1045,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 fact,
                 observed_unix_seconds: observed_at,
             },
-            observed_at,
+            now_unix_seconds,
         )?;
         if matches!(&receipt, IngestReceipt::Rejected(_)) {
             return Ok(receipt);
@@ -1549,12 +1630,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         Ok(())
     }
 
-    /// The credential the capability probe runs under — the
-    /// publication role's bound slot when a credential book is
-    /// installed. The ambient slot and an absent book probe under the
-    /// transport's own login; a slot that cannot resolve probes
-    /// nothing, so the report records `unknown` rather than an
-    /// authorization the adapter cannot prove.
+    /// The credential a role's capability probe runs under — the
+    /// bound role slot's `credential_ref` (`publication`, `review`,
+    /// or `discussion`, as selected by `probe_role_permissions`) when
+    /// a credential book is installed. The ambient/default slot and an
+    /// absent book probe under the transport's own login; a slot that
+    /// cannot resolve probes nothing, so the report records `unknown`
+    /// rather than an authorization the adapter cannot prove.
     fn capability_probe_credential(
         &self,
         credential_ref: Option<&CredentialRef>,
@@ -1572,6 +1654,58 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         }
     }
 
+    /// Resolve one role binding's credential at the probe boundary,
+    /// prove it authenticates as the bound actor, and read the
+    /// repository permissions under it. `None` means unproven —
+    /// unresolved slot, failed attestation, or a failed permission
+    /// read — never a guessed grant. The credential is cleared before
+    /// returning so no probe credential leaks into the rest of the pass.
+    fn probe_role_permissions(
+        &mut self,
+        repository: &RepositoryRef,
+        binding: Option<&RoleBinding>,
+    ) -> Option<RepositoryPermissions> {
+        let bound_actor = binding.map(|binding| binding.actor.clone());
+        let permissions = match self
+            .capability_probe_credential(binding.map(|binding| &binding.credential_ref))
+        {
+            ProbeCredential::Resolved(credential) => {
+                let proven = self.client.authenticate(&credential).ok();
+                match (bound_actor, proven) {
+                    (Some(bound), Some(actor)) if actor == bound => {
+                        self.client.set_credential(Some(credential));
+                        self.client.read_permissions(repository).ok()
+                    }
+                    _ => {
+                        self.client.set_credential(None);
+                        None
+                    }
+                }
+            }
+            ProbeCredential::Ambient => {
+                self.client.set_credential(None);
+                let proven = self.client.viewer().ok().flatten().and_then(|login| {
+                    HostActorId::new(login).ok().map(|actor| HostActorRef {
+                        host: self.client.configured_host_instance(),
+                        actor,
+                    })
+                });
+                match (bound_actor, proven) {
+                    (Some(bound), Some(actor)) if actor == bound => {
+                        self.client.read_permissions(repository).ok()
+                    }
+                    _ => None,
+                }
+            }
+            ProbeCredential::Unresolvable => {
+                self.client.set_credential(None);
+                None
+            }
+        };
+        self.client.set_credential(None);
+        permissions
+    }
+
     /// The capability report this adapter can honestly emit, refreshed
     /// once per source pass. `support` is the adapter's own declared
     /// operation surface — the same names `attempt` gates on, mapped
@@ -1584,18 +1718,30 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// An unscoped pass issues the host's complete declaration. A
     /// scoped (`run --work`) pass issues a bounded report instead
     /// (#454): the probe reads the scoped Work's bound repository under
-    /// its bound publication credential, and an entry is refreshed
-    /// only when the capability sits in the Work's required set —
-    /// every other entry repeats the previous report's row verbatim,
-    /// so the bounded report can neither widen authorization beyond
-    /// the scope's granted set nor, when its probe cannot prove the
-    /// bound credential, poison entries a stronger report recorded.
-    /// A scope whose frozen publication binding no longer matches the
-    /// configured one emits nothing: stale-generation evidence never
-    /// speaks for the current binding. The observation carries the
-    /// scoped Work as subject, bounding Core's `capability_held`
-    /// re-drive to it — the diagnostic pass mints no intents for
-    /// out-of-scope Works.
+    /// each role's bound credential (publication for publication-class
+    /// capabilities and `CommentWrite`, when bound; review for
+    /// `ReviewFeedback`; every bound reviewer role — `review` and/or
+    /// `discussion` — for thread writes and `CommentWrite`), and an
+    /// entry is refreshed only when the capability sits in the Work's
+    /// required set or is a declared implicit capability
+    /// (`SCOPED_IMPLICIT_CAPABILITIES`: `CommentWrite` for signal and
+    /// status comments plus advisory review comments, `ReviewFeedback`,
+    /// `ThreadReply`, `ThreadResolve`) and every role's probe that
+    /// capability uses proved the credential; an implicit capability
+    /// with no applicable bound role records `unknown` rather than
+    /// carrying a stale authorization. Every other entry repeats the
+    /// previous report's row verbatim, so the bounded report can
+    /// neither widen authorization beyond the scope's granted set nor,
+    /// when a role probe cannot prove its bound credential, poison
+    /// entries a stronger report recorded. A failed probe for any role
+    /// the in-scope set uses ingests no merged report over an existing
+    /// ledger, so a carried authorization never looks freshly confirmed.
+    /// A scope whose frozen publication, review, or discussion binding
+    /// no longer matches the configured one emits nothing:
+    /// stale-generation evidence never speaks for the current binding.
+    /// The observation carries the scoped Work as subject, bounding
+    /// Core's `capability_held` re-drive to it — the diagnostic pass
+    /// mints no intents for out-of-scope Works.
     fn report_capabilities(
         &mut self,
         store: &impl Store,
@@ -1641,6 +1787,26 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 .actors
                                 .iter()
                                 .find(|binding| binding.role == ActorRole::Publication)
+                        && work
+                            .binding
+                            .actors
+                            .iter()
+                            .find(|binding| binding.role == ActorRole::Review)
+                            == config
+                                .host
+                                .actors
+                                .iter()
+                                .find(|binding| binding.role == ActorRole::Review)
+                        && work
+                            .binding
+                            .actors
+                            .iter()
+                            .find(|binding| binding.role == ActorRole::Discussion)
+                            == config
+                                .host
+                                .actors
+                                .iter()
+                                .find(|binding| binding.role == ActorRole::Discussion)
                 });
                 if !served {
                     return Ok(());
@@ -1649,7 +1815,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             }
             None => None,
         };
-        let (host, repository, publication) = match &scoped_work {
+        let (host, repository, publication, review, discussion) = match &scoped_work {
             Some(work) => (
                 work.binding.repository.host.clone(),
                 work.binding.repository.clone(),
@@ -1657,6 +1823,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .actors
                     .iter()
                     .find(|binding| binding.role == ActorRole::Publication),
+                work.binding
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Review),
+                work.binding
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Discussion),
             ),
             None => (
                 config.host.repository.host.clone(),
@@ -1666,79 +1840,146 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .actors
                     .iter()
                     .find(|binding| binding.role == ActorRole::Publication),
+                config
+                    .host
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Review),
+                config
+                    .host
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Discussion),
             ),
         };
         // Authorization is probed under the credential that owns the
-        // publish path — the publication role's bound slot — never the
+        // operation's role: publication-class capabilities under the
+        // publication role's bound slot (as before), `ReviewFeedback`
+        // under the review role binding that mints verdict reviews,
+        // and thread writes (`ThreadReply`/`ThreadResolve`) under
+        // every bound reviewer role the adapter executes them under —
+        // both `review` and `discussion` when both are bound — so a
+        // Discussion-role thread write can never ride a Review
+        // credential's grant (nor the reverse). When no dedicated
+        // reviewer binding is configured, the single-token legacy
+        // configuration falls back to the publication probe. Never the
         // ambient login or a credential a previous intent left bound.
         // `default` is the ambient slot; an unresolvable slot reports
-        // `unknown` for every entry: unconfirmed is never granted.
-        let bound_actor = publication.map(|binding| binding.actor.clone());
-        let permissions = match self
-            .capability_probe_credential(publication.map(|binding| &binding.credential_ref))
-        {
-            ProbeCredential::Resolved(credential) => {
-                // The authorization axis is the bound publication
-                // actor's rights: the resolved credential must
-                // authenticate as that actor or its permission bits
-                // are a foreign account's — reported `unknown`, never
-                // granted.
-                let proven = self.client.authenticate(&credential).ok();
-                match (bound_actor, proven) {
-                    (Some(bound), Some(actor)) if actor == bound => {
-                        self.client.set_credential(Some(credential));
-                        self.client.read_permissions(&repository).ok()
-                    }
-                    _ => None,
-                }
-            }
-            ProbeCredential::Ambient => {
-                // `default` is the shared ambient slot: the
-                // permission bits belong to the publication actor
-                // only when the ambient login proves to be that
-                // actor — the same attestation
-                // `bind_intent_credential` requires before a
-                // default-slot write. An unprovable or foreign
-                // ambient identity reports `unknown`, never a
-                // guessed grant.
-                self.client.set_credential(None);
-                // The proven host is the transport's configured
-                // instance — `viewer()` only ever answers for the host
-                // the transport serves; a repository pinned elsewhere
-                // fabricates nothing.
-                let proven = self.client.viewer().ok().flatten().and_then(|login| {
-                    HostActorId::new(login).ok().map(|actor| HostActorRef {
-                        host: self.client.configured_host_instance(),
-                        actor,
-                    })
-                });
-                match (bound_actor, proven) {
-                    (Some(bound), Some(actor)) if actor == bound => {
-                        self.client.read_permissions(&repository).ok()
-                    }
-                    _ => None,
-                }
-            }
-            ProbeCredential::Unresolvable => None,
+        // `unknown`, never a guessed grant.
+        let publication_permissions = self.probe_role_permissions(&repository, publication);
+        let review_permissions = if review.is_some() {
+            self.probe_role_permissions(&repository, review)
+        } else {
+            None
         };
-        // The probe's credential must not leak into the rest of the
-        // pass: source and issue reads after the report run under the
-        // ambient identity, exactly as before the probe.
-        self.client.set_credential(None);
+        let discussion_permissions = if discussion.is_some() {
+            self.probe_role_permissions(&repository, discussion)
+        } else {
+            None
+        };
+        let publication_slot = (publication.is_some(), publication_permissions.as_ref());
+        let review_slot = (review.is_some(), review_permissions.as_ref());
+        let discussion_slot = (discussion.is_some(), discussion_permissions.as_ref());
+        let dedicated_reviewer_bound = review_slot.0 || discussion_slot.0;
+        let capability_probes =
+            |capability: &HostCapability| -> Vec<Option<&RepositoryPermissions>> {
+                if matches!(capability, HostCapability::CommentWrite) {
+                    // CommentWrite covers publication-role signal comments,
+                    // the review-role shadow-status comment (#926), and
+                    // advisory review comments posted by the
+                    // review/discussion identities: the publication
+                    // credential and every bound reviewer credential that
+                    // can perform the write must grant it.
+                    let mut probes = Vec::new();
+                    if publication_slot.0 {
+                        probes.push(publication_slot.1);
+                    }
+                    if review_slot.0 {
+                        probes.push(review_slot.1);
+                    }
+                    if discussion_slot.0 {
+                        probes.push(discussion_slot.1);
+                    }
+                    probes
+                } else if capability_is_review_lane(capability) {
+                    let mut probes = Vec::new();
+                    if capability_is_discussion_thread_write(capability) && discussion_slot.0 {
+                        probes.push(discussion_slot.1);
+                    }
+                    if review_slot.0 {
+                        probes.push(review_slot.1);
+                    }
+                    if probes.is_empty() && !dedicated_reviewer_bound {
+                        // Legacy single-token configuration: no dedicated
+                        // reviewer binding exists at all, so the
+                        // publication probe stands in as before. Any bound
+                        // reviewer role disables the fallback: a missing
+                        // role for this capability stays unknown rather
+                        // than borrowing the publication credential.
+                        probes.push(publication_slot.1);
+                    }
+                    probes
+                } else {
+                    vec![publication_slot.1]
+                }
+            };
+        // No applicable probe (a role-lane capability whose only role
+        // is unbound) is vacuously proven for gating: the entry still
+        // records unknown, but it cannot suppress every scoped pass.
+        let capability_proven =
+            |capability: &HostCapability| capability_probes(capability).iter().all(|p| p.is_some());
+        let publication_probed = publication_permissions.is_some();
+        let review_probed = review_permissions.is_some();
+        let discussion_probed = discussion_permissions.is_some();
+        // The scope's in-scope capability set is the Work's required
+        // set plus every implicit capability (`SCOPED_IMPLICIT_CAPABILITIES`:
+        // the review-lane effects `ReviewFeedback`, `ThreadReply`,
+        // `ThreadResolve` and the publication-signal/review-status
+        // comment vehicles `CommentWrite`): accepted Work bindings never
+        // record these in `required_capabilities`, yet Work-driven
+        // effects depend on them, so a scoped pass must re-probe and
+        // refresh them instead of carrying a stale
+        // publication-credential-derived Authorized row verbatim.
+        let scoped_refresh_capability = |capability: HostCapability| match &scoped_work {
+            Some(work) => {
+                work.binding.required_capabilities.contains(&capability)
+                    || SCOPED_IMPLICIT_CAPABILITIES.contains(&capability)
+            }
+            None => true,
+        };
+        // A scoped pass must prove every role its in-scope capability
+        // set actually uses before it may ingest a merged report: an
+        // unproven required role carrying its previous authorization
+        // into a newly ingested host-global report would look freshly
+        // confirmed to Core's redrive and release parked writes on an
+        // unverified grant. An unproven publication/review/discussion
+        // role therefore gates a reported row exactly like any required
+        // role — but only capabilities the installation declares, since
+        // an undeclared implicit capability is not in the report and
+        // its unrelated role's unproven credential must not suppress a
+        // fresh publication result.
+        let scoped_required_proven = scoped_work.as_ref().is_none_or(|work| {
+            work.binding
+                .required_capabilities
+                .iter()
+                .copied()
+                .all(|capability| capability_proven(&capability))
+                && SCOPED_IMPLICIT_CAPABILITIES
+                    .iter()
+                    .copied()
+                    .filter(|capability| config.declared_capabilities.contains(capability))
+                    .all(|capability| capability_proven(&capability))
+        });
         let latest = latest_capability_entries(store, &host)?;
-        // A scoped pass whose probe could not prove the bound
-        // credential is a no-op over an existing report: every merged
-        // entry would carry or synthesize nothing the pass confirmed,
-        // and recording it or re-driving waiters on it would release
-        // parked publishes on carried grants the pass never proved —
-        // a revoked credential's stale `authorized` kept current by
-        // verbatim carry. An empty ledger still gets the honest
-        // `unknown` synthesis the unscoped failure path records; a
-        // partial ledger (a capability first declared after the last
-        // report) defers that synthesis to the next proving pass.
-        if scoped_work.is_some() && permissions.is_none() && latest.is_some() {
+        if scoped_work.is_some() && !scoped_required_proven && latest.is_some() {
             return Ok(());
         }
+        // A deduped pass re-drives waiters only for capabilities this
+        // pass freshly confirmed for the scope's required roles.
+        let confirmed_for_scope = match &scoped_work {
+            Some(_) => scoped_required_proven,
+            None => publication_probed || review_probed || discussion_probed,
+        };
         let mut capabilities: Vec<CapabilityEntry> = config
             .declared_capabilities
             .iter()
@@ -1757,11 +1998,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 // included — so the failed probe can neither promote
                 // a carried grant through a fresh support bit nor
                 // downgrade what a stronger report recorded.
-                let scoped_refresh = scoped_work
-                    .as_ref()
-                    .is_none_or(|work| work.binding.required_capabilities.contains(capability));
-                let carries_previous =
-                    !scoped_refresh || (scoped_work.is_some() && permissions.is_none());
+                let scoped_refresh = scoped_refresh_capability(*capability);
+                let probes = capability_probes(capability);
+                let proven = probes.iter().all(|permissions| permissions.is_some());
+                let carries_previous = !scoped_refresh || (scoped_work.is_some() && !proven);
                 if carries_previous
                     && let Some(previous) = latest
                         .as_ref()
@@ -1769,6 +2009,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 {
                     return previous.clone();
                 }
+                let authorization = if scoped_refresh {
+                    capability_authorization(*capability, &probes)
+                } else {
+                    CapabilityState::Unknown
+                };
                 CapabilityEntry {
                     capability: *capability,
                     support: if Self::implements(*capability) {
@@ -1776,19 +2021,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     } else {
                         CapabilityState::Denied
                     },
-                    authorization: if permissions.is_some() && scoped_refresh {
-                        capability_authorization(*capability, permissions.as_ref())
-                    } else if scoped_work.is_some() {
-                        latest
-                            .as_ref()
-                            .and_then(|entries| {
-                                entries.iter().find(|e| e.capability == *capability)
-                            })
-                            .map(|entry| entry.authorization)
-                            .unwrap_or(CapabilityState::Unknown)
-                    } else {
-                        capability_authorization(*capability, permissions.as_ref())
-                    },
+                    authorization,
                 }
             })
             .collect();
@@ -1808,7 +2041,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // a bounded pass, host-wide for an unscoped one. A pass
             // that proved nothing re-drives nothing: the released rows
             // are always ones this pass freshly confirmed.
-            if permissions.is_some() {
+            if confirmed_for_scope {
                 workloop_core::work::reassess_capability_waiters(
                     store,
                     config,
@@ -1841,26 +2074,37 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// the enumeration is the only remote read and nothing writes to
     /// a pull. A repository the transport cannot enumerate is held
     /// for a later pass with the recorded reason.
+    ///
+    /// `deadline` bounds servicing — repositories visited, pulls
+    /// classified — while `read_deadline` bounds the enumeration's
+    /// remote call itself. The two are deliberately separate
+    /// (`docs/execution-loop.md`): the bounds cap servicing, never
+    /// the listing, so a maintenance servicing window can never hold
+    /// a slow-but-finite listing back pass after pass.
+    #[allow(clippy::too_many_arguments)]
     pub fn reconcile_review_coverage(
         &mut self,
         store: &impl Store,
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         repositories: &[RepositoryRef],
         bounds: &ScanBounds,
     ) -> Result<CoverageReport, StoreError> {
         // Host-level reads are ambient work — the same rule
         // `refresh_sources` applies: no intent's bound credential
-        // leaks into the enumeration, and the pass's tick deadline
+        // leaks into the enumeration, and the pass's read deadline
         // bounds the one remote call the scan makes.
         self.client.set_credential(None);
-        if let Some(d) = deadline {
-            let now = clock();
+        // The install is unconditional on the sticky client: an
+        // unbounded enumeration clears the slot instead of inheriting
+        // a previous leg's deadline.
+        let now = clock();
+        self.client.set_read_deadline(read_deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         crate::coverage::reconcile_review_coverage(
             store,
             config,
@@ -1868,6 +2112,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             bounds,
             clock,
             deadline,
+            read_deadline,
             &mut |repository| {
                 let pulls = self
                     .client
@@ -1891,6 +2136,38 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         deadline: Option<i64>,
         scope: Option<&WorkId>,
     ) -> Result<SourceRefreshReport, StoreError> {
+        let mut snapshots = Vec::new();
+        let mut report = self.refresh_sources_retaining(
+            store,
+            config,
+            clock,
+            deadline,
+            scope,
+            &mut |read, _now| {
+                snapshots.push(read);
+                Ok(())
+            },
+        )?;
+        report.snapshots = snapshots;
+        Ok(report)
+    }
+
+    /// Refresh with the retention callback invoked for each completed
+    /// authoritative issue read before its observation is ingested
+    /// (#329 review): snapshot persistence is charged to the same item
+    /// loop as the read, so a class-window cut lands between complete
+    /// items and never leaves an ingested observation without its
+    /// retained snapshot. The timestamp is the pass's own
+    /// refresh-start clock reading.
+    pub fn refresh_sources_retaining(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(crate::api::IssueSnapshotRead, i64) -> Result<(), StoreError>,
+    ) -> Result<SourceRefreshReport, StoreError> {
         // Host-level reads are ambient work: the transport's bound
         // credential is per intent and an earlier attempt's binding
         // must not leak into capability probing or source reads —
@@ -1901,11 +2178,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             now_unix_seconds: now,
             ..SourceRefreshReport::default()
         };
-        if let Some(d) = deadline {
+        // The install is unconditional on the sticky client: an
+        // unbounded refresh clears the slot instead of inheriting a
+        // previous leg's deadline.
+        self.client.set_read_deadline(deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         // Every pass issues the capability report it can honestly
         // emit. The unscoped pass owns the host's complete
         // declaration; a scoped (`run --work`) pass issues a bounded
@@ -1914,6 +2193,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // Work's lane and a scoped-only installation recovers a
         // poisoned ledger without an unscoped pass (#454).
         self.report_capabilities(store, config, now, scope)?;
+        // The declared sources and attributed change pairs form ONE
+        // worklist ordered least-recently-serviced — the durable
+        // per-candidate cursor on each Work's usage row is the same
+        // machinery the merge legs already rotate by (#329 review,
+        // docs/execution-loop.md §29): the shared class window is
+        // consumed in service order across both item kinds, every
+        // completed service stamps its position in place, and the
+        // deferred tail leads the next pass instead of the leading
+        // set re-reading every pass. The eligibility filters run
+        // while the list is built — a window that crosses over only
+        // candidates the pass would skip anyway stops no serviceable
+        // work, so it stamps no cut and names no deferred remainder.
         let mut deduped = BTreeSet::new();
         // One fair queue across every polled kind (#852): issue
         // sources, change-head pairs and merge checks/scans are ordered
@@ -1923,6 +2214,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // the deferred tail rotates instead of the same leading set
         // winning every pass while trail kinds starve.
         let mut tasks: Vec<PollTask> = Vec::new();
+        let mut retired_targets: Vec<(WorkId, PollTarget)> = Vec::new();
+        let mut retired = 0usize;
         for (_position, work_id, execution_id, source) in
             declared_sources_with_position(store, scope)?
         {
@@ -1932,6 +2225,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             tasks.push(PollTask {
                 position: (i64::MIN, 0),
                 live: true,
+                class: PollClass::Intake,
                 kind: 0,
                 body: PollTaskBody::Issue {
                     work_id,
@@ -1964,9 +2258,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             {
                 continue;
             }
+            // A close already observed on this Work retires the change
+            // from the live-head poll queue (#578, #885): the lane's
+            // publication path re-mints a fresh open rather than
+            // watching the dead request forever.
+            if change_currently_closed(store, &work_id, &change)? {
+                retired += 1;
+                retired_targets.push((work_id.clone(), PollTarget::ChangePoll(change.clone())));
+                continue;
+            }
             tasks.push(PollTask {
                 position: (i64::MIN, 0),
                 live: true,
+                class: PollClass::Progress,
                 kind: 1,
                 body: PollTaskBody::ChangePair {
                     work_id,
@@ -1975,14 +2279,35 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 },
             });
         }
-        for (live, candidate) in
-            self.recorded_merge_candidates(store, config, scope, &live_executions)?
-        {
+        let merge_worklist =
+            self.recorded_merge_candidates(store, config, scope, &live_executions)?;
+        retired += merge_worklist.retired;
+        retired_targets.extend(merge_worklist.retired_targets.iter().cloned());
+        for (live, candidate) in merge_worklist.detections {
             tasks.push(PollTask {
                 position: (i64::MIN, 0),
                 live,
+                class: if live {
+                    PollClass::Progress
+                } else {
+                    PollClass::Maintenance
+                },
                 kind: 2,
                 body: PollTaskBody::Merge { candidate },
+            });
+        }
+        for group in merge_worklist.scans {
+            let live = group.live;
+            tasks.push(PollTask {
+                position: (i64::MIN, 0),
+                live,
+                class: if live {
+                    PollClass::Progress
+                } else {
+                    PollClass::Maintenance
+                },
+                kind: 2,
+                body: PollTaskBody::MergeScan { group },
             });
         }
         // Register never-serviced targets in live-before-dead order so
@@ -2022,6 +2347,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             ));
                         }
                     }
+                    PollTaskBody::MergeScan { group } => {
+                        for candidate in &group.candidates {
+                            for member in &candidate.members {
+                                registration.push((
+                                    member.work_id.clone(),
+                                    PollTarget::MergeCheck(candidate.change.clone()),
+                                ));
+                            }
+                        }
+                    }
                 }
                 ranges[index] = (start, registration.len());
             }
@@ -2036,35 +2371,104 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .min()
                     .unwrap_or((i64::MIN, 0));
                 tasks[index].position = position;
-                if let PollTaskBody::Merge { candidate } = &mut tasks[index].body {
-                    candidate.key = position;
+                match &mut tasks[index].body {
+                    PollTaskBody::Merge { candidate } => candidate.key = position,
+                    PollTaskBody::MergeScan { group } => {
+                        group.key = position;
+                        for candidate in &mut group.candidates {
+                            candidate.key = position;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        // Within each liveness class, order every polled kind by the
-        // same durable least-recently-serviced key (#852); the live
-        // lane leads and the two lanes interleave so a terminal-Work
-        // backlog can never push a live target past the pass bound,
-        // while dead maintenance still advances instead of starving
-        // (#794).
-        let (mut live_tasks, mut dead_tasks): (Vec<PollTask>, Vec<PollTask>) =
-            tasks.into_iter().partition(|task| task.live);
-        live_tasks.sort_by_key(|task| (task.position, task.kind));
-        dead_tasks.sort_by_key(|task| (task.position, task.kind));
-        let mut live_iter = live_tasks.into_iter();
-        let mut dead_iter = dead_tasks.into_iter();
-        let mut ordered: Vec<PollTask> = Vec::new();
-        loop {
-            match (live_iter.next(), dead_iter.next()) {
-                (Some(live), Some(dead)) => {
-                    ordered.push(live);
-                    ordered.push(dead);
+        // Bounded fair scheduling across the three classes (#885):
+        // progress-critical observations lead, live intake issue reads
+        // follow, and historical maintenance gets a durable bounded
+        // service share rotated by the persisted pass counter. Within
+        // each class the durable least-recently-serviced key (#852)
+        // still rotates every target, so no kind or Work is starved.
+        let (mut progress_tasks, mut intake_tasks, mut maintenance_tasks): (
+            Vec<PollTask>,
+            Vec<PollTask>,
+            Vec<PollTask>,
+        ) = (Vec::new(), Vec::new(), Vec::new());
+        for task in tasks {
+            let age = if task.position.0 == i64::MIN {
+                0
+            } else {
+                now.saturating_sub(task.position.0).max(0)
+            };
+            match task.class {
+                PollClass::Progress => {
+                    report.oldest_progress_age_seconds =
+                        report.oldest_progress_age_seconds.max(age);
+                    progress_tasks.push(task);
                 }
-                (Some(live), None) => ordered.push(live),
-                (None, Some(dead)) => ordered.push(dead),
-                (None, None) => break,
+                PollClass::Intake => {
+                    report.oldest_intake_age_seconds = report.oldest_intake_age_seconds.max(age);
+                    intake_tasks.push(task);
+                }
+                PollClass::Maintenance => {
+                    report.oldest_maintenance_age_seconds =
+                        report.oldest_maintenance_age_seconds.max(age);
+                    maintenance_tasks.push(task);
+                }
             }
         }
+        for class_tasks in [
+            &mut progress_tasks,
+            &mut intake_tasks,
+            &mut maintenance_tasks,
+        ] {
+            class_tasks.sort_by_key(|task| (task.position, task.kind));
+        }
+        let total_tasks = progress_tasks.len() + intake_tasks.len() + maintenance_tasks.len();
+        let pass_seq = if total_tasks > 0 {
+            next_poll_pass(store)?
+        } else {
+            0
+        };
+        let cycle = [
+            PollClass::Progress,
+            PollClass::Progress,
+            PollClass::Intake,
+            PollClass::Maintenance,
+        ];
+        let offset = if pass_seq == 0 {
+            0
+        } else {
+            ((pass_seq - 1) % cycle.len() as u64) as usize
+        };
+        let mut progress_iter = progress_tasks.into_iter();
+        let mut intake_iter = intake_tasks.into_iter();
+        let mut maintenance_iter = maintenance_tasks.into_iter();
+        let mut ordered: Vec<PollTask> = Vec::with_capacity(total_tasks);
+        while ordered.len() < total_tasks {
+            let mut progressed = false;
+            for step in 0..cycle.len() {
+                let class = cycle[(offset + step) % cycle.len()];
+                let task = match class {
+                    PollClass::Progress => progress_iter.next(),
+                    PollClass::Intake => intake_iter.next(),
+                    PollClass::Maintenance => maintenance_iter.next(),
+                };
+                if let Some(task) = task {
+                    ordered.push(task);
+                    progressed = true;
+                    if ordered.len() == total_tasks {
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        retire_poll_enqueues(store, &retired_targets)?;
+        report.poll_tasks = total_tasks;
+        report.retired = retired;
         let mut merge_state = MergeRecheckState {
             scanned_targets: HashMap::new(),
             merge_scans: 0,
@@ -2072,6 +2476,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             merge_checks: 0,
             check_epoch: new_id("merge-check"),
         };
+        // A read cut by the shared read deadline proves the shared
+        // read window is spent: the remaining issue reads defer for
+        // the next pass instead of spending empty sub-second calls
+        // that would also be cut (#881). A per-call timeout that hit
+        // the transport ceiling does not exhaust the shared window,
+        // so only that read defers and the remaining reads continue.
+        let mut read_deadline_exhausted = false;
         for task in ordered {
             match task.body {
                 PollTaskBody::Issue {
@@ -2080,9 +2491,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     source,
                 } => {
                     let key = source.issue.to_string();
-                    if let Some(d) = deadline
-                        && clock() >= d
-                    {
+                    if read_deadline_exhausted || deadline.is_some_and(|d| clock() >= d) {
+                        report.deadline_cut = true;
+                        report.intake_deferred += 1;
                         report.deferred.push(key);
                         continue;
                     }
@@ -2097,7 +2508,47 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     let remote = if !served {
                         None
                     } else {
-                        self.client.read_issue(&source.issue).ok()
+                        match self.client.read_issue(&source.issue) {
+                            Ok(remote) => Some(remote),
+                            Err(error) if error.is_deadline_cut() => {
+                                // The read was cut by the read deadline,
+                                // not answered by the host. Defer the
+                                // source to the next pass rather than
+                                // recording an unavailability the host
+                                // never reported (#881). The attempted
+                                // slot stamps the durable attempt cursor
+                                // (#885) so one slow/unavailable source
+                                // rotates behind the rest of the queue
+                                // instead of pinning its head forever.
+                                report.deadline_cut = true;
+                                self.ingest(
+                                    store,
+                                    config,
+                                    Observation {
+                                        delivery: None,
+                                        subject_work_id: Some(work_id.clone()),
+                                        subject_execution_id: None,
+                                        fact: ObservationFact::SourceRefresh {
+                                            issue: source.issue.clone(),
+                                        },
+                                        observed_unix_seconds: now,
+                                    },
+                                    now,
+                                )?;
+                                // Only a spent shared read deadline
+                                // defers the remaining reads: a cut on
+                                // the transport's per-call ceiling
+                                // defers this source alone and keeps
+                                // serving the rest (#881).
+                                if error.exhausts_read_deadline() {
+                                    read_deadline_exhausted = true;
+                                }
+                                report.intake_deferred += 1;
+                                report.deferred.push(key);
+                                continue;
+                            }
+                            Err(_) => None,
+                        }
                     };
                     let (revision, digest, state) = match &remote {
                         Some(remote) => (
@@ -2111,14 +2562,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     // retention — even when the recorded observation is
                     // unchanged — so the composition root can (re)retain the
                     // immutable snapshot body a bound request resolves.
+                    // Retention runs here, before the observation is
+                    // ingested: a retention fault or a deadline cut lands
+                    // between complete items instead of leaving an ingested
+                    // observation without its snapshot.
                     if let Some(remote) = &remote {
-                        report.snapshots.push(crate::api::IssueSnapshotRead {
-                            issue: source.issue.clone(),
-                            source_revision: remote.source_revision.clone(),
-                            content_digest: remote.content_digest.clone(),
-                            title: remote.title.clone(),
-                            body: remote.body.clone(),
-                        });
+                        retain(
+                            crate::api::IssueSnapshotRead {
+                                issue: source.issue.clone(),
+                                source_revision: remote.source_revision.clone(),
+                                content_digest: remote.content_digest.clone(),
+                                title: remote.title.clone(),
+                                body: remote.body.clone(),
+                            },
+                            now,
+                        )?;
                     }
                     // The consumed slot stamps the source's durable service
                     // cursor — including a deduped or unavailable read, which
@@ -2144,6 +2602,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         },
                         now,
                     )?;
+                    report.intake_processed += 1;
                     let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
                     if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
                         // The read itself still happened: the recorded gate
@@ -2181,6 +2640,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     if let Some(d) = deadline
                         && clock() >= d
                     {
+                        report.deadline_cut = true;
+                        report.progress_deferred += 1;
                         report.deferred.push(key);
                         continue;
                     }
@@ -2217,8 +2678,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     } else {
                         report.unchanged += 1;
                     }
+                    report.progress_processed += 1;
                 }
                 PollTaskBody::Merge { candidate } => {
+                    let before_deferred = report.deferred.len();
                     self.service_merge_candidate(
                         store,
                         config,
@@ -2230,6 +2693,44 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         &mut merge_state,
                         candidate,
                     )?;
+                    let deferred = report.deferred.len() - before_deferred;
+                    if task.class == PollClass::Progress {
+                        if deferred > 0 {
+                            report.progress_deferred += deferred;
+                        } else {
+                            report.progress_processed += 1;
+                        }
+                    } else if deferred > 0 {
+                        report.maintenance_deferred += deferred;
+                    } else {
+                        report.maintenance_processed += 1;
+                    }
+                }
+                PollTaskBody::MergeScan { group } => {
+                    let before_deferred = report.deferred.len();
+                    self.service_merge_scan_group(
+                        store,
+                        config,
+                        scope,
+                        deadline,
+                        clock,
+                        now,
+                        &mut report,
+                        &mut merge_state,
+                        group,
+                    )?;
+                    let deferred = report.deferred.len() - before_deferred;
+                    if task.class == PollClass::Progress {
+                        if deferred > 0 {
+                            report.progress_deferred += 1;
+                        } else {
+                            report.progress_processed += 1;
+                        }
+                    } else if deferred > 0 {
+                        report.maintenance_deferred += 1;
+                    } else {
+                        report.maintenance_processed += 1;
+                    }
                 }
             }
         }
@@ -2296,18 +2797,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         )
     }
 
-    /// Every merge-check/merge-scan candidate for the pass, derived per
-    /// change (#744), paired with whether any bound Work is live so the
-    /// shared fair scheduler can interleave the live and dead lanes
-    /// (#794, #852).
+    /// Every merge-check/merge-scan work item for the pass, derived per
+    /// change (#744), grouped recorded merges per repository/target
+    /// branch, and retired where no settlement obligation remains
+    /// (#794, #852, #885).
     fn recorded_merge_candidates(
         &self,
         store: &impl Store,
         config: &WorkloopConfig,
         scope: Option<&WorkId>,
         live_executions: &HashMap<WorkId, ExecutionId>,
-    ) -> Result<Vec<(bool, MergeCandidate)>, StoreError> {
-        let mut candidates: Vec<MergeCandidate> = Vec::new();
+    ) -> Result<MergeWorklist, StoreError> {
+        let mut candidates: Vec<(bool, MergeCandidate)> = Vec::new();
         let mut positions: HashMap<ChangeRequestRef, usize> = HashMap::new();
         for (work_id, change) in recorded_change_pairs(store, scope)? {
             if change.repository != config.host.repository
@@ -2331,29 +2832,150 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     // first-seen order so the sort is fully
                     // deterministic.
                     let candidate = &mut candidates[*slot.get()];
-                    candidate.key = candidate.key.min(key);
-                    candidate.members.push(member);
+                    candidate.1.key = candidate.1.key.min(key);
+                    candidate.1.members.push(member);
                 }
                 Entry::Vacant(slot) => {
                     slot.insert(candidates.len());
-                    candidates.push(MergeCandidate {
-                        key,
-                        change,
-                        members: vec![member],
+                    candidates.push((
+                        false,
+                        MergeCandidate {
+                            key,
+                            change,
+                            members: vec![member],
+                        },
+                    ));
+                }
+            }
+        }
+        for (live, candidate) in &mut candidates {
+            *live = candidate
+                .members
+                .iter()
+                .any(|member| live_executions.contains_key(&member.work_id));
+        }
+        // Open unmerged changes on a target branch are the sibling
+        // conflict-repair obligations that keep a recorded merge's
+        // target scan alive (#885). They are read store-wide without
+        // the pass scope: a scoped `--work` refresh must never retire a
+        // target whose obligation lives on an out-of-scope Work. A
+        // branch-named change with no durable target yet is treated
+        // conservatively as an obligation on every branch rather than
+        // silently retiring a real scan.
+        let open_obligations = store_merge_obligations(store, config, self.bound_host.as_ref())?;
+        let mut worklist = MergeWorklist {
+            detections: Vec::new(),
+            scans: Vec::new(),
+            retired: 0,
+            retired_targets: Vec::new(),
+        };
+        let mut scan_ports: HashMap<(String, String), usize> = HashMap::new();
+        for (live, candidate) in candidates {
+            let all_closed = {
+                let mut closed = true;
+                for member in &candidate.members {
+                    if !change_currently_closed(store, &member.work_id, &candidate.change)? {
+                        closed = false;
+                        break;
+                    }
+                }
+                closed
+            };
+            let recorded = candidate
+                .members
+                .iter()
+                .find_map(|member| member.recorded.clone());
+            let Some((_, _, target_branch)) = recorded else {
+                if all_closed {
+                    worklist.retired += 1;
+                    for member in &candidate.members {
+                        worklist.retired_targets.push((
+                            member.work_id.clone(),
+                            PollTarget::MergeCheck(candidate.change.clone()),
+                        ));
+                    }
+                    continue;
+                }
+                worklist.detections.push((live, candidate));
+                continue;
+            };
+            let all_recorded = candidate
+                .members
+                .iter()
+                .all(|member| member.recorded.is_some());
+            if all_closed || all_recorded {
+                let obligation = open_obligations.iter().any(|open| {
+                    open.repository == candidate.change.repository
+                        && (open.target.is_none() || open.target.as_deref() == Some(&target_branch))
+                });
+                if !obligation {
+                    worklist.retired += 1;
+                    for member in &candidate.members {
+                        worklist.retired_targets.push((
+                            member.work_id.clone(),
+                            PollTarget::MergeCheck(candidate.change.clone()),
+                        ));
+                    }
+                    continue;
+                }
+            }
+            let target_live = open_obligations.iter().any(|open| {
+                open.live
+                    && open.repository == candidate.change.repository
+                    && (open.target.is_none() || open.target.as_deref() == Some(&target_branch))
+            });
+            let key = (
+                candidate.change.repository.to_string(),
+                target_branch.clone(),
+            );
+            let group_live = live || target_live;
+            match scan_ports.entry(key) {
+                Entry::Occupied(slot) => {
+                    let group = &mut worklist.scans[*slot.get()];
+                    group.key = group.key.min(candidate.key);
+                    group.live = group.live || group_live;
+                    group.candidates.push(candidate);
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(worklist.scans.len());
+                    worklist.scans.push(MergeScanGroup {
+                        repository: candidate.change.repository.clone(),
+                        target_branch: target_branch.clone(),
+                        key: candidate.key,
+                        live: group_live,
+                        candidates: vec![candidate],
                     });
                 }
             }
         }
-        Ok(candidates
-            .into_iter()
-            .map(|candidate| {
-                let live = candidate
-                    .members
-                    .iter()
-                    .any(|member| live_executions.contains_key(&member.work_id));
-                (live, candidate)
-            })
-            .collect())
+        Ok(worklist)
+    }
+
+    /// Service one grouped recorded-merge scan: the per-target branch
+    /// read and sibling scan run once in the group's first candidate;
+    /// the remaining recorded merges on the branch mint any missing
+    /// evidence and stamp their cursors from the scanned base without
+    /// another remote read (#885).
+    #[allow(clippy::too_many_arguments)]
+    fn service_merge_scan_group(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        scope: Option<&WorkId>,
+        deadline: Option<i64>,
+        clock: &mut dyn FnMut() -> i64,
+        now: i64,
+        report: &mut SourceRefreshReport,
+        state: &mut MergeRecheckState,
+        group: MergeScanGroup,
+    ) -> Result<(), StoreError> {
+        let _ = (&group.repository, &group.target_branch);
+        for candidate in group.candidates {
+            self.service_merge_candidate(
+                store, config, scope, deadline, clock, now, report, state, candidate,
+            )?;
+        }
+        Ok(())
     }
 
     /// Service one merge candidate: detection read for an unobserved
@@ -2395,11 +3017,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             let (head, target_branch, base_hint, newly_detected) = match recorded {
                 Some((head, base, target_branch)) => (head, target_branch, Some(base), false),
                 None => {
-                    if deadline.is_some_and(|d| clock() >= d) {
+                    // The item bound takes attribution precedence:
+                    // once it has bound the pass, the remaining
+                    // candidates count as a bound remainder — a clock
+                    // crossing while deferring them is never a window
+                    // cut (#329 review).
+                    if *merge_checks >= MAX_MERGE_CHECKS_PER_PASS {
                         report.deferred.push(format!("merge-check:{change}"));
                         continue;
                     }
-                    if *merge_checks >= MAX_MERGE_CHECKS_PER_PASS {
+                    if deadline.is_some_and(|d| clock() >= d) {
+                        report.deadline_cut = true;
                         report.deferred.push(format!("merge-check:{change}"));
                         continue;
                     }
@@ -2567,7 +3195,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 }
                 continue;
             }
-            if deadline.is_some_and(|d| clock() >= d) {
+            // The item bound takes attribution precedence: once it
+            // has bound the pass, the remaining candidates count as a
+            // bound remainder — a clock crossing while deferring them
+            // is never a window cut (#329 review).
+            if *merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
                 if newly_detected {
                     // A detection read consumed this pass and discovered
                     // the merge, but the scan window closed before the
@@ -2589,7 +3221,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 report.deferred.push(format!("merge:{change}"));
                 continue;
             }
-            if *merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
+            if deadline.is_some_and(|d| clock() >= d) {
+                report.deadline_cut = true;
                 if newly_detected {
                     for member in &members {
                         self.record_merge_check(
@@ -2789,6 +3422,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     break;
                 }
                 if deadline.is_some_and(|d| clock() >= d) {
+                    report.deadline_cut = true;
                     report.deferred.push(format!("merge-siblings:{change}"));
                     break;
                 }
@@ -2976,6 +3610,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// change with zero submitted reviews still seals the
     /// complete-empty round the enabled review lane needs instead of
     /// showing the review source unavailable with no round at all.
+    ///
+    /// Taisan's own posted verdict-publication reviews are never
+    /// ingested as review evidence (#903): a review authored by the
+    /// Work's bound review actor whose exact body and bound commit
+    /// match a recorded `review_publications` obligation is the
+    /// artifact the obligation itself posted, not an independent review.
+    /// Letting it through would seal a clean empty round from the
+    /// artifact body (which carries no inline findings) and could
+    /// supersede an inconclusive obligation or mask findings.
     #[allow(clippy::too_many_arguments)]
     fn ingest_review_state(
         &mut self,
@@ -3016,12 +3659,96 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let findings = self
             .client
             .review_findings(&change.repository, &change.change_request);
-        if reviews.is_empty() {
-            // The stream answered with no reviews: one fact for the
-            // stream itself, bound to the head GitHub reports now —
-            // the caller's fresh pull read when it has one, otherwise
-            // a pull read of our own. With no head the empty state
-            // binds to nothing and records nothing.
+        // Each recorded publication carries the actor its owning Work
+        // bound for the review role at admission: that Work's binding
+        // is frozen across credential rotation and review-actor
+        // replacement, so the artifact is matched against the actor
+        // that posted the publication, never the current Work's actor.
+        let publications = store.transact(|tx| {
+            let mut publications = Vec::new();
+            for publication in
+                tx.publications_for_change(&change.repository, change.change_request.as_str())?
+            {
+                let posted_actor = tx.work(&publication.work_id)?.and_then(|work| {
+                    work.binding
+                        .actor_for(ActorRole::Review)
+                        .map(|actor| actor.actor.as_str().to_string())
+                });
+                publications.push((publication, posted_actor));
+            }
+            Ok(publications)
+        })?;
+        let matches_publication = |review: &RemoteReview, own_work_only: bool| {
+            publications.iter().any(|(publication, posted_actor)| {
+                posted_actor.as_deref() == Some(review.author.as_str())
+                    && (!own_work_only || &publication.work_id == work_id)
+                    && publication.head.object == review.commit_sha
+                    && (publication.body == review.body
+                        || (!publication.inline_comments.is_empty()
+                            && workloop_core::publication::degraded_review_body(
+                                &publication.body,
+                                &publication.inline_comments,
+                            ) == review.body))
+            })
+        };
+        let is_verdict_publication_artifact =
+            |review: &RemoteReview| matches_publication(review, false);
+        let is_own_verdict_publication = |review: &RemoteReview| matches_publication(review, true);
+        // Top-level inline comments attached to taisan's own
+        // verdict-publication review are part of that artifact too
+        // (#904): never ingest them as independent review findings on
+        // the poll head. Replies on those threads are not part of the
+        // posted artifact — they remain independent review evidence.
+        let own_verdict_review_ids: HashSet<String> = reviews
+            .iter()
+            .filter(|review| is_verdict_publication_artifact(review))
+            .map(|review| review.review_id.clone())
+            .collect();
+        let findings = findings.map(|findings| {
+            findings
+                .into_iter()
+                .filter(|finding| {
+                    finding.is_reply || !own_verdict_review_ids.contains(&finding.review_id)
+                })
+                .collect::<Vec<_>>()
+        });
+        // Replies on taisan's own verdict-publication review threads are
+        // independent review evidence too. Their heads need a review fact
+        // even when no non-artifact review exists on that head.
+        let reply_heads = match &findings {
+            Ok(findings) => {
+                let mut heads: Vec<String> = findings
+                    .iter()
+                    .filter(|finding| {
+                        finding.is_reply && own_verdict_review_ids.contains(&finding.review_id)
+                    })
+                    .map(|finding| finding.commit_sha.clone())
+                    .collect();
+                heads.sort();
+                heads.dedup();
+                heads
+            }
+            Err(_) => Vec::new(),
+        };
+        let reply_heads_without_independent_review: Vec<String> = reply_heads
+            .into_iter()
+            .filter(|head| {
+                !reviews.iter().any(|review| {
+                    !is_verdict_publication_artifact(review) && review.commit_sha == *head
+                })
+            })
+            .collect();
+        let has_independent_review = reviews
+            .iter()
+            .any(|review| !is_verdict_publication_artifact(review));
+        if !has_independent_review {
+            // The stream answered with no independent reviews (either
+            // zero remote reviews, or only taisan's own posted
+            // verdict-publication reviews): one fact for the stream
+            // itself, bound to the head GitHub reports now — the
+            // caller's fresh pull read when it has one, otherwise a
+            // pull read of our own. With no head the empty state binds
+            // to nothing and records nothing.
             let head = match poll_head {
                 Some(head) => head.clone(),
                 None => {
@@ -3056,6 +3783,56 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         .map_err(|detail| StoreError::Internal { detail })?
                 }
             };
+            // Replies left on an own verdict-publication review at a
+            // prior head still need their own review fact on that head.
+            for reply_head in reply_heads_without_independent_review
+                .iter()
+                .filter(|reply_head| **reply_head != head.object)
+            {
+                let reply_commit =
+                    CommitRevision::new(change.repository.clone(), reply_head.clone())
+                        .map_err(|detail| StoreError::Internal { detail })?;
+                let occurrences = match &findings {
+                    Ok(findings) => review_occurrences(&reviews, findings, reply_head),
+                    Err(_) => Vec::new(),
+                };
+                self.record_stream_review_fact(
+                    store,
+                    config,
+                    change,
+                    work_id,
+                    execution_id,
+                    reply_commit,
+                    target_revision.clone(),
+                    Completeness::Complete,
+                    occurrences,
+                    epoch,
+                    dedup_by_content,
+                    now_unix_seconds,
+                )?;
+            }
+            // A verdict-publication review this Work itself posted on
+            // this head is the artifact itself, not an independent
+            // empty stream: never record a complete-empty round for
+            // that head (it would re-ingest the artifact as a clean
+            // review and could supersede its own inconclusive/findings
+            // verdict). A preserved reply on that own review is
+            // independent evidence, so it keeps the round. When the own
+            // reviews sit only on prior heads, this head still gets its
+            // empty-stream fact. A verdict publication recorded for a
+            // *different* Work on this head (a terminal Work's
+            // obligation beside a re-adopted Work) is still excluded
+            // from independent review evidence, but it never suppresses
+            // this Work's complete-empty stream round.
+            let current_head_has_reply =
+                reply_heads_without_independent_review.contains(&head.object);
+            if !current_head_has_reply
+                && reviews.iter().any(|review| {
+                    is_own_verdict_publication(review) && review.commit_sha == head.object
+                })
+            {
+                return Ok(());
+            }
             let (completeness, occurrences) = match &findings {
                 Ok(findings) => (
                     Completeness::Complete,
@@ -3071,53 +3848,26 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     vec![],
                 ),
             };
-            // The head joins the identity: the empty stream observed
-            // at a superseded head is different evidence from the
-            // empty stream at the current one, and an identical re-read
-            // still deduplicates.
-            let token = review_fact_token(&completeness, &occurrences);
-            let exec_label = execution_id
-                .as_ref()
-                .map(|id| id.0.clone())
-                .unwrap_or_else(|| "none".into());
-            let observation = Observation {
-                delivery: Some(DeliveryId {
-                    scope: DeliveryScope::Host {
-                        host: change.repository.host.clone(),
-                    },
-                    source: "github.poll".into(),
-                    event_id: format!(
-                        "review-empty:{}:{exec_label}:{change}@{}#{token}#{epoch}",
-                        work_id.0.as_str(),
-                        head.object
-                    ),
-                }),
-                subject_work_id: Some(work_id.clone()),
-                subject_execution_id: execution_id.clone(),
-                fact: ObservationFact::Review {
-                    target: DiffTarget {
-                        change: change.clone(),
-                        head,
-                        base: None,
-                        target_revision: target_revision.clone(),
-                    },
-                    // No reviewer: the stream itself is the
-                    // source of this fact.
-                    source: "github.reviews".into(),
-                    source_revision: None,
-                    completeness,
-                    occurrences,
-                },
-                observed_unix_seconds: now_unix_seconds,
-            };
-            if dedup_by_content {
-                self.poll_ingest(store, config, observation, now_unix_seconds)?;
-            } else {
-                self.ingest(store, config, observation, now_unix_seconds)?;
-            }
+            self.record_stream_review_fact(
+                store,
+                config,
+                change,
+                work_id,
+                execution_id,
+                head,
+                target_revision.clone(),
+                completeness,
+                occurrences,
+                epoch,
+                dedup_by_content,
+                now_unix_seconds,
+            )?;
             return Ok(());
         }
         for review in &reviews {
+            if is_verdict_publication_artifact(review) {
+                continue;
+            }
             let review_head =
                 CommitRevision::new(change.repository.clone(), review.commit_sha.clone())
                     .map_err(|detail| StoreError::Internal { detail })?;
@@ -3189,7 +3939,99 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 self.ingest(store, config, observation, now_unix_seconds)?;
             }
         }
+        // Replies on an own verdict-publication review whose head has no
+        // independent review fact still become review evidence on that
+        // head.
+        for reply_head in &reply_heads_without_independent_review {
+            let reply_commit = CommitRevision::new(change.repository.clone(), reply_head.clone())
+                .map_err(|detail| StoreError::Internal { detail })?;
+            let occurrences = match &findings {
+                Ok(findings) => review_occurrences(&reviews, findings, reply_head),
+                Err(_) => Vec::new(),
+            };
+            self.record_stream_review_fact(
+                store,
+                config,
+                change,
+                work_id,
+                execution_id,
+                reply_commit,
+                target_revision.clone(),
+                Completeness::Complete,
+                occurrences,
+                epoch,
+                dedup_by_content,
+                now_unix_seconds,
+            )?;
+        }
         Ok(())
+    }
+
+    /// Record one stream-level review fact (`github.reviews`, no
+    /// reviewer): the complete-empty round for a head with no
+    /// independent review, or the reply-only evidence preserved from
+    /// an own verdict-publication review thread (#904).
+    #[allow(clippy::too_many_arguments)]
+    fn record_stream_review_fact(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        change: &ChangeRequestRef,
+        work_id: &WorkId,
+        execution_id: &Option<ExecutionId>,
+        head: CommitRevision,
+        target_revision: Option<CommitRevision>,
+        completeness: Completeness,
+        occurrences: Vec<OccurrenceInput>,
+        epoch: &str,
+        dedup_by_content: bool,
+        now_unix_seconds: i64,
+    ) -> Result<(), StoreError> {
+        // The head joins the identity: the empty stream observed at a
+        // superseded head is different evidence from the empty stream
+        // at the current one, and an identical re-read still
+        // deduplicates.
+        let token = review_fact_token(&completeness, &occurrences);
+        let exec_label = execution_id
+            .as_ref()
+            .map(|id| id.0.clone())
+            .unwrap_or_else(|| "none".into());
+        let observation = Observation {
+            delivery: Some(DeliveryId {
+                scope: DeliveryScope::Host {
+                    host: change.repository.host.clone(),
+                },
+                source: "github.poll".into(),
+                event_id: format!(
+                    "review-empty:{}:{exec_label}:{change}@{}#{token}#{epoch}",
+                    work_id.0.as_str(),
+                    head.object
+                ),
+            }),
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: execution_id.clone(),
+            fact: ObservationFact::Review {
+                target: DiffTarget {
+                    change: change.clone(),
+                    head,
+                    base: None,
+                    target_revision,
+                },
+                // No reviewer: the stream itself is the source of this
+                // fact.
+                source: "github.reviews".into(),
+                source_revision: None,
+                completeness,
+                occurrences,
+            },
+            observed_unix_seconds: now_unix_seconds,
+        };
+        if dedup_by_content {
+            self.poll_ingest(store, config, observation, now_unix_seconds)
+        } else {
+            self.ingest(store, config, observation, now_unix_seconds)?;
+            Ok(())
+        }
     }
 
     /// Resolve every `unknown` intent against GitHub, keyed by action
@@ -4013,64 +4855,141 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }),
                 }
             }
-            HostAction::PublishReviewFeedback { change, head, body } => match self
-                .client
-                .reviews(&intent.repository, &change.change_request)
-            {
-                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
-                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
-                    reason: "review listing failed".into(),
-                }),
-                // A review is bound to the revision it was posted
-                // against: a body-identical review on another head is
-                // not this intent's effect — only a record the remote
-                // binds to the intent's own head can settle it.
-                Ok(reviews) => {
-                    let candidates: Vec<&RemoteReview> = reviews
-                        .iter()
-                        .filter(|review| review.body == *body && review.commit_sha == head.object)
-                        .collect();
-                    match candidates.as_slice() {
-                        [] => Ok(RemoteEffect::Absent {
-                            reason: "reconciled: no review carries the recorded body on the \
-                                     bound head"
-                                .into(),
-                        }),
-                        [review] => {
-                            // Bind the host-reported author: an effect
-                            // the host attributes to somebody else (or
-                            // cannot attribute) must never settle this
-                            // intent — the receipt carries the observed
-                            // actor so the durable ingest records the
-                            // #321 `reviewer_actor_mismatch` class.
-                            let Some(actor) = self.observed_actor(&review.author) else {
-                                return Ok(RemoteEffect::Indeterminate {
-                                    reason: "the review's author is not attributable".into(),
-                                });
-                            };
-                            let body_digest = sha256_hex(
-                                "review-v1",
-                                &canonical_json(&serde_json::json!({
-                                    "body": review.body,
-                                })),
-                            );
-                            Ok(RemoteEffect::Present {
-                                actor: Some(actor),
-                                fact: Box::new(NormalizedEffectFact::ReviewPublished {
-                                    change: change.clone(),
-                                    review_id: review.review_id.clone(),
-                                    head: head.clone(),
-                                    body_digest,
-                                }),
+            HostAction::PublishReviewFeedback {
+                change,
+                head,
+                body,
+                inline_comments,
+            } => {
+                let degraded_body =
+                    workloop_core::publication::degraded_review_body(body, inline_comments);
+                match self
+                    .client
+                    .reviews(&intent.repository, &change.change_request)
+                {
+                    Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                    Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
+                        reason: "review listing failed".into(),
+                    }),
+                    // A review is bound to the revision it was posted
+                    // against: a body-identical review on another head is
+                    // not this intent's effect — only a record the remote
+                    // binds to the intent's own head can settle it.
+                    Ok(reviews) => {
+                        let candidates: Vec<(&RemoteReview, bool)> = reviews
+                            .iter()
+                            .filter_map(|review| {
+                                if review.commit_sha != head.object {
+                                    return None;
+                                }
+                                if review.body == *body {
+                                    Some((review, false))
+                                } else if !inline_comments.is_empty()
+                                    && review.body == degraded_body
+                                {
+                                    Some((review, true))
+                                } else {
+                                    None
+                                }
                             })
+                            .collect();
+                        match candidates.as_slice() {
+                            [] => Ok(RemoteEffect::Absent {
+                                reason: "reconciled: no review carries the recorded body on the \
+                                         bound head"
+                                    .into(),
+                            }),
+                            [(review, degraded)] => {
+                                // Bind the host-reported author: an effect
+                                // the host attributes to somebody else (or
+                                // cannot attribute) must never settle this
+                                // intent — the receipt carries the observed
+                                // actor so the durable ingest records the
+                                // #321 `reviewer_actor_mismatch` class.
+                                let Some(actor) = self.observed_actor(&review.author) else {
+                                    return Ok(RemoteEffect::Indeterminate {
+                                        reason: "the review's author is not attributable".into(),
+                                    });
+                                };
+                                // Observe the inline comments the remote review
+                                // actually carries — never assume the intent's
+                                // payload landed. A lost or refused findings read
+                                // stays indeterminate; a body-identical review
+                                // with missing/mutated/extra comments never settles.
+                                let findings = match self
+                                    .client
+                                    .review_findings(&intent.repository, &change.change_request)
+                                {
+                                    Ok(findings) => findings,
+                                    Err(ApiError::Refused { reason }) => {
+                                        return Ok(RemoteEffect::Indeterminate {
+                                            reason: format!(
+                                                "review findings read refused: {reason}"
+                                            ),
+                                        });
+                                    }
+                                    Err(ApiError::Unknown { reason, .. }) => {
+                                        return Ok(RemoteEffect::Indeterminate {
+                                            reason: format!(
+                                                "review findings read failed: {reason}"
+                                            ),
+                                        });
+                                    }
+                                };
+                                let observed = observed_review_comments(
+                                    &findings,
+                                    &review.review_id,
+                                    &head.object,
+                                );
+                                let comments_match = if *degraded {
+                                    observed.is_empty()
+                                } else {
+                                    workloop_core::publication::inline_comments_match(
+                                        &observed,
+                                        inline_comments,
+                                    )
+                                };
+                                if !comments_match {
+                                    return Ok(RemoteEffect::Indeterminate {
+                                        reason: "the review's observed inline comments do not \
+                                                 match the recorded payload"
+                                            .into(),
+                                    });
+                                }
+                                let body_digest = sha256_hex(
+                                    "review-v1",
+                                    &canonical_json(&serde_json::json!({
+                                        "body": review.body,
+                                    })),
+                                );
+                                let comments_digest = if observed.is_empty() {
+                                    None
+                                } else {
+                                    Some(workloop_core::publication::review_comments_digest(
+                                        &observed,
+                                    ))
+                                };
+                                Ok(RemoteEffect::Present {
+                                    actor: Some(actor),
+                                    fact: Box::new(NormalizedEffectFact::ReviewPublished {
+                                        change: change.clone(),
+                                        review_id: review.review_id.clone(),
+                                        head: head.clone(),
+                                        body_digest,
+                                        comments_digest,
+                                        comments_degraded: *degraded,
+                                    }),
+                                })
+                            }
+                            _ => Ok(RemoteEffect::Indeterminate {
+                                reason:
+                                    "multiple reviews carry the recorded body on the bound head"
+                                        .into(),
+                            }),
                         }
-                        _ => Ok(RemoteEffect::Indeterminate {
-                            reason: "multiple reviews carry the recorded body on the bound head"
-                                .into(),
-                        }),
                     }
                 }
-            },
+            }
             HostAction::ReplyToThread {
                 change,
                 thread_id,
@@ -4718,6 +5637,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 let status = match read_error {
                                     ApiError::Unknown {
                                         reason: read_reason,
+                                        ..
                                     } => HostActionStatus::Unknown {
                                         reason: format!(
                                             "{read_reason} (stale_head: fresh position unobserved)"
@@ -4752,7 +5672,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             }
                         }
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -4835,7 +5755,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -4965,7 +5885,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5090,7 +6010,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5206,7 +6126,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         )?;
                         return Ok(AttemptOutcome::Attempted);
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5311,7 +6231,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5325,7 +6245,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }
                 }
             }
-            HostAction::PublishReviewFeedback { change, head, body } => {
+            HostAction::PublishReviewFeedback {
+                change,
+                head,
+                body,
+                inline_comments,
+            } => {
                 // Same immediate head re-read as the comment write:
                 // the review binds the revision it was posted against,
                 // so a moved head aborts before the write lands on a
@@ -5382,12 +6307,108 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 {
                     return Ok(AttemptOutcome::Attempted);
                 }
-                match self.client.publish_review(
+                let degraded_body =
+                    workloop_core::publication::degraded_review_body(body, inline_comments);
+                let mut degraded = false;
+                let published = match self.client.publish_review(
                     &intent.repository,
                     &change.change_request,
                     &head.object,
                     body,
+                    inline_comments,
                 ) {
+                    Ok(review) => Ok(review),
+                    // The host refused the inline anchors (for example a
+                    // line outside the reviewed diff): the refused call had
+                    // no effect, so degrade once to a body-only review whose
+                    // body folds the intended inline entries. A lost response
+                    // is never retried blindly — only a definite refusal.
+                    Err(ApiError::Refused { reason }) if !inline_comments.is_empty() => {
+                        // The refused first call consumed a round trip:
+                        // re-read the head before the degraded retry so a
+                        // move across that window still aborts rather than
+                        // landing on a superseded revision.
+                        let fresh = match self
+                            .client
+                            .read_pull(&intent.repository, &change.change_request)
+                        {
+                            Ok(pull) => pull,
+                            Err(ApiError::Refused { reason }) => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id.clone(),
+                                        HostActionStatus::Failed { reason },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                                return Ok(AttemptOutcome::Attempted);
+                            }
+                            Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                        };
+                        if fresh.head_sha != head.object {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(result(
+                                    intent.action_id.clone(),
+                                    HostActionStatus::Failed {
+                                        reason: "expected head moved".into(),
+                                    },
+                                    vec![],
+                                )),
+                                now,
+                            )?;
+                            let observed = CommitRevision::new(
+                                intent.repository.clone(),
+                                fresh.head_sha.clone(),
+                            )
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                            self.ingest(
+                                store,
+                                config,
+                                obs(ObservationFact::ChangeHead {
+                                    change: change.clone(),
+                                    head: observed,
+                                }),
+                                now,
+                            )?;
+                            return Ok(AttemptOutcome::Attempted);
+                        }
+                        if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                            == IntentWriteGate::Resolve
+                        {
+                            return Ok(AttemptOutcome::Attempted);
+                        }
+                        degraded = true;
+                        match self.client.publish_review(
+                            &intent.repository,
+                            &change.change_request,
+                            &head.object,
+                            &degraded_body,
+                            &[],
+                        ) {
+                            Ok(review) => Ok(review),
+                            Err(ApiError::Refused {
+                                reason: retry_reason,
+                            }) => Err(ApiError::Refused {
+                                reason: format!(
+                                    "{reason}; degraded body-only retry refused: {retry_reason}"
+                                ),
+                            }),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                let expected_body = if degraded {
+                    degraded_body.as_str()
+                } else {
+                    body.as_str()
+                };
+                match published {
                     Ok(review) if review.commit_sha != head.object => {
                         // The host bound the review to a different
                         // revision than the guarded head — the effect
@@ -5406,7 +6427,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Ok(review) if review.body != *body => {
+                    Ok(review) if review.body != expected_body => {
                         // A normalized, mutated or missing response
                         // body is not this intent's recorded payload —
                         // never settle `applied` from it.
@@ -5440,18 +6461,96 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             )?;
                             return Ok(AttemptOutcome::Attempted);
                         };
+                        // Observe the inline comments the posted review
+                        // actually carries — including an empty-payload
+                        // intent, where any observed comment is an unbound
+                        // partial effect. A review whose comments differ from
+                        // the payload is never `applied`.
+                        let observed = match self
+                            .client
+                            .review_findings(&intent.repository, &change.change_request)
+                        {
+                            Ok(findings) => {
+                                observed_review_comments(&findings, &review.review_id, &head.object)
+                            }
+                            Err(ApiError::Refused { reason }) => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Unknown {
+                                            reason: format!(
+                                                "review posted but inline comments read was refused: {reason}"
+                                            ),
+                                        },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                                return Ok(AttemptOutcome::Attempted);
+                            }
+                            Err(ApiError::Unknown { reason, .. }) => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Unknown {
+                                            reason: format!(
+                                                "review posted but inline comments read failed: {reason}"
+                                            ),
+                                        },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                                return Ok(AttemptOutcome::Attempted);
+                            }
+                        };
+                        let comments_match = if degraded {
+                            observed.is_empty()
+                        } else {
+                            workloop_core::publication::inline_comments_match(
+                                &observed,
+                                inline_comments,
+                            )
+                        };
+                        if !comments_match {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(result(
+                                    intent.action_id,
+                                    HostActionStatus::Unknown {
+                                        reason: "the posted review's observed inline comments do not match the recorded payload"
+                                            .into(),
+                                    },
+                                    vec![],
+                                )),
+                                now,
+                            )?;
+                            return Ok(AttemptOutcome::Attempted);
+                        }
                         self.applied.push(format!(
                             "publish_review_feedback:{}:{}",
                             intent.repository, change.change_request
                         ));
-                        // The digest covers the stored body verified
-                        // against the recorded payload.
+                        // The digest covers the stored body and the inline
+                        // comments observed on the remote review.
                         let body_digest = sha256_hex(
                             "review-v1",
                             &canonical_json(&serde_json::json!({
                                 "body": review.body,
                             })),
                         );
+                        let comments_digest = if observed.is_empty() {
+                            None
+                        } else {
+                            Some(workloop_core::publication::review_comments_digest(
+                                &observed,
+                            ))
+                        };
                         self.ingest(
                             store,
                             config,
@@ -5464,6 +6563,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                     review_id: review.review_id,
                                     head: head.clone(),
                                     body_digest,
+                                    comments_digest,
+                                    comments_degraded: degraded,
                                 }],
                             )),
                             now,
@@ -5481,7 +6582,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5626,7 +6727,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5856,7 +6957,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -6059,7 +7160,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -6076,6 +7177,28 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         }
         Ok(AttemptOutcome::Attempted)
     }
+}
+
+/// The inline comments a remote review actually carries, ordered as the
+/// host reports them (#904): observed through the findings surface so a
+/// receipt's `comments_digest` binds the landed payload, never a
+/// recomputation from the intent.
+fn observed_review_comments(
+    findings: &[RemoteReviewFinding],
+    review_id: &str,
+    head_object: &str,
+) -> Vec<workloop_core::publication::InlineReviewComment> {
+    findings
+        .iter()
+        .filter(|finding| {
+            !finding.is_reply && finding.review_id == review_id && finding.commit_sha == head_object
+        })
+        .map(|finding| workloop_core::publication::InlineReviewComment {
+            path: finding.path.clone().unwrap_or_default(),
+            line: finding.line.unwrap_or(0),
+            body: finding.body.clone(),
+        })
+        .collect()
 }
 
 /// The occurrence set one target's review facts carry: every review
@@ -6240,7 +7363,7 @@ fn recorded_source_revision(
 /// Render a transport failure without exposing credential material.
 fn api_reason(error: &ApiError) -> &str {
     match error {
-        ApiError::Refused { reason } | ApiError::Unknown { reason } => reason,
+        ApiError::Refused { reason } | ApiError::Unknown { reason, .. } => reason,
     }
 }
 
@@ -6431,20 +7554,82 @@ pub(crate) fn capability_grant(
     }
 }
 
+/// Every review-lane capability: the effects the review lane's
+/// dedicated reviewer identities perform rather than the publication
+/// role. Used by scoped capability refresh to keep these rows in
+/// scope even when an accepted Work's frozen `required_capabilities`
+/// set predates them.
+const REVIEW_LANE_CAPABILITIES: [HostCapability; 3] = [
+    HostCapability::ReviewFeedback,
+    HostCapability::ThreadReply,
+    HostCapability::ThreadResolve,
+];
+
+/// Capabilities a Work's frozen `required_capabilities` omits yet
+/// Work-driven effects depend on: every review-lane capability plus
+/// `CommentWrite`, which the publication-role signal comments and
+/// review-role shadow-status comment require. A scoped capability refresh must re-probe and
+/// refresh these rows rather than carry a stale Authorized row
+/// verbatim under a downgraded credential.
+const SCOPED_IMPLICIT_CAPABILITIES: [HostCapability; 4] = [
+    HostCapability::CommentWrite,
+    HostCapability::ReviewFeedback,
+    HostCapability::ThreadReply,
+    HostCapability::ThreadResolve,
+];
+
+/// Whether a capability's operation is performed under a dedicated
+/// reviewer identity (review-lane effects: verdict feedback and
+/// thread reply/resolve) rather than the publication role.
+fn capability_is_review_lane(capability: &HostCapability) -> bool {
+    REVIEW_LANE_CAPABILITIES.contains(capability)
+}
+
+/// Whether a review-lane capability's write is also executable under
+/// the `discussion` role binding (thread reply/resolve), so its
+/// authorization must hold on the discussion credential too — never
+/// borrowed from the `review` credential that actually performed it.
+fn capability_is_discussion_thread_write(capability: &HostCapability) -> bool {
+    matches!(
+        capability,
+        HostCapability::ThreadReply | HostCapability::ThreadResolve
+    )
+}
+
 /// One entry's authorization state: `unknown` when the permission
 /// read could not confirm the grant — unconfirmed is never granted.
+/// When a capability is executable under more than one bound role
+/// (thread writes under `review` and `discussion`), every role's
+/// probe must grant it: a definite denial on any role is `denied`,
+/// an unproven or unconfirmable role leaves it `unknown`, and only
+/// all-granted is `authorized`.
 fn capability_authorization(
     capability: HostCapability,
-    permissions: Option<&RepositoryPermissions>,
+    probes: &[Option<&RepositoryPermissions>],
 ) -> CapabilityState {
-    let Some(permissions) = permissions else {
+    if probes.is_empty() {
         return CapabilityState::Unknown;
-    };
-    match capability_grant(&capability, permissions) {
-        Some(true) => CapabilityState::Authorized,
-        Some(false) => CapabilityState::Denied,
-        None => CapabilityState::Unknown,
     }
+    let mut state = CapabilityState::Authorized;
+    for permissions in probes {
+        match permissions {
+            None => {
+                if state != CapabilityState::Denied {
+                    state = CapabilityState::Unknown;
+                }
+            }
+            Some(permissions) => match capability_grant(&capability, permissions) {
+                Some(true) => {}
+                Some(false) => state = CapabilityState::Denied,
+                None => {
+                    if state != CapabilityState::Denied {
+                        state = CapabilityState::Unknown;
+                    }
+                }
+            },
+        }
+    }
+    state
 }
 
 /// The latest capability report recorded for `host`, on canonical
@@ -6498,7 +7683,7 @@ fn same_capability_set(a: &[CapabilityEntry], b: &[CapabilityEntry]) -> bool {
         })
 }
 
-fn work_bound_to_config(
+pub(crate) fn work_bound_to_config(
     store: &impl Store,
     config: &WorkloopConfig,
     bound_host: Option<&HostInstanceId>,
@@ -6514,7 +7699,7 @@ fn work_bound_to_config(
     })
 }
 
-fn poll_fact_is_new(
+pub(crate) fn poll_fact_is_new(
     store: &impl Store,
     work_id: &WorkId,
     execution_id: &Option<ExecutionId>,
@@ -6680,7 +7865,7 @@ fn change_pair_key(
     )
 }
 
-fn attributed_change_pairs(
+pub(crate) fn attributed_change_pairs(
     store: &impl Store,
     scope: Option<&WorkId>,
 ) -> Result<Vec<(WorkId, ChangeRequestRef)>, StoreError> {

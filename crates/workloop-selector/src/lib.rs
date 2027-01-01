@@ -127,6 +127,14 @@ pub struct SelectionPolicy {
     pub task_constraints: BTreeSet<String>,
     /// Verification requirements attached to every task input.
     pub verification_argv: Vec<String>,
+    /// Additional verification commands appended after the primary
+    /// `verification_argv` command in every task input (#855). Each
+    /// entry is one complete argv; the primary command occupies
+    /// `verification_argv[0]` and these occupy the following slots in
+    /// order. Absent/empty keeps the pre-#855 request and proposal
+    /// identity byte-identical.
+    #[serde(default)]
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// Writable output areas every task input's spec declares (#672).
     pub verification_writable_paths: Vec<String>,
     /// Permissions the resulting Work will need — declared on the
@@ -150,6 +158,11 @@ pub struct TaskInput {
     pub intent: String,
     pub constraints: Vec<String>,
     pub verification_argv: Vec<String>,
+    /// Additional verification commands after the primary one (#855).
+    /// Omitted from the wire/identity when empty so pre-#855 bytes
+    /// stay identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// The spec's declared writable output areas (#672) — verbatim
     /// from the policy.
     pub verification_writable_paths: Vec<String>,
@@ -380,6 +393,7 @@ fn proposal(
         intent: fact.title.clone(),
         constraints: policy.task_constraints.iter().cloned().collect(),
         verification_argv: policy.verification_argv.clone(),
+        additional_verification_argv: policy.additional_verification_argv.clone(),
         verification_writable_paths: policy.verification_writable_paths.clone(),
     };
     let source = SourceBinding {
@@ -492,10 +506,13 @@ fn semantic_payload(
         },
         "required_permissions": required_permissions,
     });
-    // #672: the declaration joins proposal identity only when it is
-    // present — a task that declares nothing keeps the exact key
-    // recipe proposals minted before the member existed, so an
-    // upgrade replays them instead of re-admitting.
+    // #855: additional verification commands join proposal identity
+    // only when declared — a task that declares none keeps the exact
+    // key recipe proposals minted before the member existed.
+    if !task.additional_verification_argv.is_empty() {
+        value["task"]["additional_verification_argv"] =
+            serde_json::json!(task.additional_verification_argv);
+    }
     if !task.verification_writable_paths.is_empty() {
         value["task"]["verification_writable_paths"] =
             serde_json::json!(task.verification_writable_paths);

@@ -493,6 +493,37 @@ esac
 }
 
 #[test]
+fn find_comment_ignores_an_embedded_marker_outside_the_trailing_envelope() {
+    let dir = tempdir("comment-marker-tail");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  graphql) echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}' ;;
+  repos/owner/repo/issues/7/comments)
+    if echo "$@" | grep -q -- '--paginate'; then
+      printf '%s
+' '[[{"id":41,"user":{"login":"pub-agent"},"body":"resolution: acknowledge_many\nevidenc: attention class <!-- shadow-status --> under work w-1\n\n<!-- wl-review-resolution-r1 -->"},{"id":42,"user":{"login":"pub-agent"},"body":"<!-- shadow-status -->\n🤖 **Shadow review status**\n\n<!-- shadow-status -->"}]]'
+    fi ;;
+esac
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let repo = repository();
+    let change = change_id();
+    let found = api
+        .find_comment(&repo, &change, "shadow-status", Some("pub-agent"))
+        .unwrap()
+        .expect("the trailing-envelope status comment is found");
+    assert_eq!(
+        found.comment_id, "42",
+        "an embedded `<!-- shadow-status -->` in the earlier resolution comment is never adopted"
+    );
+    assert!(found.body.ends_with("\n\n<!-- shadow-status -->"));
+}
+
+#[test]
 fn issue_comments_returns_the_typed_comment_rows() {
     let dir = tempdir("issue-comments");
     let gh = stub_gh(
@@ -588,7 +619,7 @@ case "$2" in
     fi ;;
   repos/owner/repo/pulls/7/comments)
     if echo "$@" | grep -q -- '--paginate'; then
-      echo '[[{"id":55,"pull_request_review_id":100,"body":"inline","original_commit_id":"rev-x"}]]'
+      echo '[[{"id":55,"pull_request_review_id":100,"path":"src/a.rs","line":12,"body":"inline","original_commit_id":"rev-x"},{"id":56,"pull_request_review_id":100,"in_reply_to_id":55,"path":"src/a.rs","line":12,"body":"reply","original_commit_id":"rev-x"}]]'
     fi ;;
 esac
 "#,
@@ -604,12 +635,17 @@ esac
     assert_eq!(reviews[0].author, "rev1");
 
     let findings = api.review_findings(&repo, &change).unwrap();
-    assert_eq!(findings.len(), 1);
+    assert_eq!(findings.len(), 2);
     assert_eq!(findings[0].finding_id, "55");
     assert_eq!(findings[0].review_id, "100");
     // The finding's commit is its review's examined revision — not
     // the comment's own original_commit_id fallback.
     assert_eq!(findings[0].commit_sha, "rev-a");
+    assert_eq!(findings[0].path.as_deref(), Some("src/a.rs"));
+    assert_eq!(findings[0].line, Some(12));
+    assert!(!findings[0].is_reply);
+    assert_eq!(findings[1].finding_id, "56");
+    assert!(findings[1].is_reply, "in_reply_to_id marks a reply");
 }
 
 #[test]
@@ -998,13 +1034,31 @@ exit 0
     api.set_read_deadline(Some(
         std::time::Instant::now() + std::time::Duration::from_secs(3),
     ));
+    let second = api.read_issue(&issue).unwrap_err();
     assert!(
-        matches!(api.read_issue(&issue), Err(ApiError::Unknown { .. })),
-        "the second call dies at the shared deadline, not a fresh budget"
+        matches!(second, ApiError::Unknown { .. }),
+        "the second call dies at the shared deadline, not a fresh budget: {second:?}"
     );
     assert!(
-        matches!(api.read_issue(&issue), Err(ApiError::Unknown { .. })),
-        "a later call never gets a fresh per-call budget"
+        second.is_deadline_cut(),
+        "the bounded wait timeout is a deadline cut: {second:?}"
+    );
+    assert!(
+        second.exhausts_read_deadline(),
+        "the shared read deadline was the tighter bound: {second:?}"
+    );
+    let third = api.read_issue(&issue).unwrap_err();
+    assert!(
+        matches!(third, ApiError::Unknown { .. }),
+        "a later call never gets a fresh per-call budget: {third:?}"
+    );
+    assert!(
+        third.is_deadline_cut(),
+        "the elapsed deadline refusal is a deadline cut: {third:?}"
+    );
+    assert!(
+        third.exhausts_read_deadline(),
+        "the elapsed shared read deadline is exhausted: {third:?}"
     );
     assert_eq!(
         calls(&dir).lines().count(),
@@ -1035,14 +1089,54 @@ esac
     api.set_read_deadline(Some(
         std::time::Instant::now() - std::time::Duration::from_secs(1),
     ));
+    let err = api.read_issue(&issue).unwrap_err();
     assert!(
-        matches!(api.read_issue(&issue), Err(ApiError::Unknown { .. })),
-        "an elapsed absolute deadline refuses rather than respawning"
+        matches!(err, ApiError::Unknown { .. }),
+        "an elapsed absolute deadline refuses rather than respawning: {err:?}"
+    );
+    assert!(
+        err.is_deadline_cut(),
+        "the elapsed read deadline is a deadline cut: {err:?}"
+    );
+    assert!(
+        err.exhausts_read_deadline(),
+        "the elapsed read deadline is exhausted: {err:?}"
     );
     assert_eq!(
         calls(&dir).lines().count(),
         1,
         "the expired call never reached the stub"
+    );
+}
+
+/// #881 shadow finding: a per-call timeout cut while the shared read
+/// deadline still has budget is a deadline cut for that call, but it
+/// does not exhaust the shared read deadline.
+#[test]
+fn a_per_call_timeout_does_not_exhaust_the_shared_read_deadline() {
+    let dir = tempdir("read-deadline-per-call");
+    let gh = stub_gh(&dir, "gh", "sleep 30\nexit 0\n");
+    let mut api = GhCliApi::with_gh(gh).with_timeout(std::time::Duration::from_millis(200));
+    let issue = IssueRef {
+        repository: repository(),
+        issue: IssueId::trusted("7"),
+        display_number: Some(7),
+    };
+    api.set_read_deadline(Some(
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    ));
+    let err = api.read_issue(&issue).unwrap_err();
+    assert!(
+        matches!(err, ApiError::Unknown { .. }),
+        "the hung call times out as unknown: {err:?}"
+    );
+    assert!(
+        err.is_deadline_cut(),
+        "the per-call ceiling is a transport deadline cut: {err:?}"
+    );
+    assert!(
+        !err.exhausts_read_deadline(),
+        "the shared read deadline still has budget: {err:?}"
     );
 }
 
@@ -1299,6 +1393,8 @@ mode=$(cat "MODE_FILE" 2>/dev/null || echo 429)
 case "$mode" in
   429) echo 'gh: Too Many Requests (HTTP 429)' >&2; exit 1 ;;
   408) echo 'gh: Request Timeout (HTTP 408)' >&2; exit 1 ;;
+  504) echo 'gh: Gateway Timeout (HTTP 504)' >&2; exit 1 ;;
+  raw-timeout) echo 'gh: request timed out' >&2; exit 1 ;;
   403rl) echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1 ;;
   403) echo 'gh: Forbidden (HTTP 403)' >&2; exit 1 ;;
   422) echo 'gh: Validation Failed (HTTP 422)' >&2; exit 1 ;;
@@ -1313,6 +1409,12 @@ exit 0
     for (mode, expect_unknown, label) in [
         ("429", true, "a throttle is retryable"),
         ("408", true, "a request timeout is retryable"),
+        ("504", true, "a gateway timeout is host unavailability"),
+        (
+            "raw-timeout",
+            true,
+            "a host detail ending in timed out is not a deadline cut",
+        ),
         ("403rl", true, "a rate-limited 403 is retryable"),
         ("403", false, "a plain 403 is a definite refusal"),
         ("422", false, "a validation refusal stays definite"),
@@ -1322,8 +1424,13 @@ exit 0
         let err = api.read_branch(&repository(), "b").unwrap_err();
         if expect_unknown {
             assert!(matches!(err, ApiError::Unknown { .. }), "{label}: {err:?}");
+            assert!(
+                !err.is_deadline_cut(),
+                "{label}: host HTTP errors are not deadline cuts: {err:?}"
+            );
         } else {
             assert!(matches!(err, ApiError::Refused { .. }), "{label}: {err:?}");
+            assert!(!err.is_deadline_cut(), "{label}: {err:?}");
         }
     }
     // The write path classifies through the same surface: a throttled
@@ -2157,7 +2264,7 @@ esac
     );
     let mut api = GhCliApi::with_gh(gh);
     let review = api
-        .publish_review(&repository(), &change_id(), "head-9", "feedback")
+        .publish_review(&repository(), &change_id(), "head-9", "feedback", &[])
         .unwrap();
     assert_eq!(review.review_id, "501");
     assert_eq!(review.commit_sha, "head-9");
@@ -2170,6 +2277,48 @@ esac
             && body.contains("\"body\":\"feedback\""),
         "the POST binds the examined revision as a comment review: {body}"
     );
+    assert!(
+        !body.contains("\"comments\""),
+        "an empty inline comment list is omitted from the POST: {body}"
+    );
+}
+
+#[test]
+fn publish_review_posts_inline_comments_anchored_on_the_right_side() {
+    let dir = tempdir("publish-review-inline");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$1 $2" in
+  "api graphql") echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}' ;;
+esac
+case "$2" in
+  repos/owner/repo/pulls/7/reviews) echo '{"id":502,"commit_id":"head-9","body":"summary","user":{"login":"rev-bot"}}' ;;
+esac
+"#,
+    );
+    let comments = vec![workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    }];
+    let mut api = GhCliApi::with_gh(gh);
+    let review = api
+        .publish_review(&repository(), &change_id(), "head-9", "summary", &comments)
+        .unwrap();
+    assert_eq!(review.review_id, "502");
+    let body = stdin_json(&dir);
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["commit_id"], "head-9");
+    assert_eq!(payload["body"], "summary");
+    assert_eq!(payload["event"], "COMMENT");
+    let posted = payload["comments"].as_array().expect("comments array");
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0]["path"], "src/a.rs");
+    assert_eq!(posted[0]["line"], 12);
+    assert_eq!(posted[0]["side"], "RIGHT");
+    assert_eq!(posted[0]["body"], "finding body");
 }
 
 #[test]
@@ -2197,7 +2346,7 @@ esac
     let mut api = GhCliApi::with_gh(&gh);
     assert!(
         matches!(
-            api.publish_review(&repository(), &change_id(), "head-9", "b"),
+            api.publish_review(&repository(), &change_id(), "head-9", "b", &[]),
             Err(ApiError::Refused { .. })
         ),
         "a 422 is a definite refusal"
@@ -2205,7 +2354,7 @@ esac
     fs::write(dir.join("mode.txt"), "lost").unwrap();
     assert!(
         matches!(
-            api.publish_review(&repository(), &change_id(), "head-9", "b"),
+            api.publish_review(&repository(), &change_id(), "head-9", "b", &[]),
             Err(ApiError::Unknown { .. })
         ),
         "a lost response is unknown — the review may have landed"

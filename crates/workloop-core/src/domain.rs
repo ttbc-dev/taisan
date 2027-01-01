@@ -276,6 +276,9 @@ pub enum WaitingReason {
     HumanJudgment,
     HostWrite,
     Reconciliation,
+    /// A Review dispatch awaits the next target-branch revision
+    /// observation; bounded by `target_observation_wait_seconds`.
+    TargetObservation,
 }
 
 /// The action an `uncertain`/`stopping` Execution wants once the writer is
@@ -337,7 +340,11 @@ pub struct InvocationInput {
 pub struct ExecutionBudget {
     /// All Invocation creation attempts count, including `not_started`.
     pub max_invocations: u32,
-    /// Every review Invocation consumes one round, including head-driven re-reviews.
+    /// Every ordinary review Invocation consumes one round, including head-driven
+    /// re-reviews. A target-branch-only move's credited reassessment (automatic
+    /// reassessment or operator-authorized credited admission) replaces the
+    /// superseded round's charge instead of adding a round, while the first
+    /// review on a zero-round Execution still charges normally (#893).
     pub max_review_rounds: u32,
     /// From first dispatch (ready), not acceptance.
     pub runtime_limit_seconds: u64,
@@ -366,11 +373,12 @@ impl Default for ExecutionBudget {
 /// Executions and configuration changes cannot reset these bounds;
 /// limits compose — reaching any applicable limit prohibits another
 /// automatic attempt. The only mutation paths are the explicitly
-/// authorized operator commands `extend-budget` and
-/// `extend-fix-budget`, which widen `automatic_time_limit_seconds`
-/// and `max_fix_invocations` under recorded `budget_extension` /
-/// `fix_budget_extension` decisions (#709/#769;
-/// halt-recovery-policy.md §8).
+/// authorized operator commands `extend-budget`, `extend-fix-budget`,
+/// and `extend-transport-budget`, which widen
+/// `automatic_time_limit_seconds`, `max_fix_invocations`, and
+/// `transport_max_retries` under recorded `budget_extension` /
+/// `fix_budget_extension` / `transport_budget_extension` decisions
+/// (#709/#769/#579/#911; halt-recovery-policy.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkPolicy {
     /// Bounded host-corrective dispatch: fix Invocations across the
@@ -399,7 +407,9 @@ pub struct WorkPolicy {
     pub automatic_time_limit_seconds: u64,
     /// Bounded review spend per change request: the maximum number of
     /// armed review passes the deferred-arm gate may record for one
-    /// `(repository, change_request)` pair. `recovery.max_review_arms_per_change`
+    /// `(repository, change_request)` pair, and the maximum number of
+    /// automatic target-move reassessments (#893) the review lane may
+    /// record for that same change. `recovery.max_review_arms_per_change`
     /// in the recovery policy; rows written before the bound existed
     /// decode to the documented default.
     #[serde(default = "default_max_review_arms_per_change")]
@@ -420,6 +430,13 @@ pub struct WorkPolicy {
     /// bound existed decode to the documented default.
     #[serde(default = "default_max_review_publication_attempts")]
     pub max_review_publication_attempts: u32,
+    /// Bounded wait for a target-branch revision observation after a
+    /// Review dispatch refused `request.target_unobserved`. A fresh
+    /// `branch_state` observation proceeds immediately; expiry pauses
+    /// the Execution for an operator decision (`target_observation_timeout`).
+    /// Rows written before the bound existed decode to the default.
+    #[serde(default = "default_target_observation_wait_seconds")]
+    pub target_observation_wait_seconds: u64,
 }
 
 fn default_transport_backoff_seconds() -> Vec<u64> {
@@ -438,6 +455,10 @@ fn default_max_review_publication_attempts() -> u32 {
     8
 }
 
+fn default_target_observation_wait_seconds() -> u64 {
+    600
+}
+
 impl Default for WorkPolicy {
     fn default() -> Self {
         Self {
@@ -451,6 +472,7 @@ impl Default for WorkPolicy {
             max_review_arms_per_change: default_max_review_arms_per_change(),
             unavailable_retries: default_unavailable_retries(),
             max_review_publication_attempts: default_max_review_publication_attempts(),
+            target_observation_wait_seconds: default_target_observation_wait_seconds(),
         }
     }
 }
@@ -471,8 +493,10 @@ pub enum FailureClass {
     /// fix Invocations under `recovery.max_fix_invocations`.
     Repair,
     /// The same normalized failure signature recurring — bounded under
-    /// `recovery.equivalent_failure_limit` (classifier key: stage,
-    /// stable check id, error category, normalized diagnostics).
+    /// `recovery.equivalent_failure_limit` (requirement identity +
+    /// stable failure kind + sorted deduplicated normalized failure
+    /// identity set, shared across required checks and bound
+    /// verification; #914).
     EquivalentFailure,
     /// No material progress inside the window — `Attention` only under
     /// `recovery.no_progress_seconds`, never a stop or a retry.
@@ -576,8 +600,24 @@ pub struct WorkUsage {
     pub work_id: WorkId,
     pub fix_invocations_used: u32,
     pub transport_retries_used: u32,
-    /// Consecutive equivalent failed validations. A material-progress
-    /// event resets the streak; it never returns spent attempts.
+    /// Definite no-effect failures of advisory/review-delivery host
+    /// effects (review-signal comments, status upserts, review-lane
+    /// bookkeeping). Cumulative like the publication account, but it
+    /// never gates `push_ref` publication: review-delivery delivery is
+    /// bounded by the review obligation's own attempt ledger
+    /// (`max_review_publication_attempts`). Absent on rows written
+    /// before the field existed — those decode to 0.
+    #[serde(default)]
+    pub advisory_transport_retries_used: u32,
+    /// Consecutive equivalent failed validations across validation
+    /// paths (required checks and bound verification). A passing
+    /// validation resets only the streak recorded by the same path: a
+    /// required check turning passing clears a required-checks streak
+    /// whose failing set names that check, and a bound verification
+    /// resolving all-positive clears a bound-verification streak.
+    /// Accepting a new produced artifact does not reset either (#914),
+    /// so the same failure keeps accumulating across fix revisions. It
+    /// never returns spent attempts.
     pub equivalent_failure_streak: u32,
     /// The normalized signature of the last counted failure.
     pub equivalent_signature: Option<String>,
@@ -604,6 +644,29 @@ pub struct WorkUsage {
     /// Total recorded human-decision waiting, subtracted from elapsed
     /// wall time when computing automatic usage.
     pub human_wait_seconds_total: u64,
+    /// The still-open human-decision wait's anchor — `Some(t)` while
+    /// the Work holds no nonterminal Execution and no open arm could
+    /// still mint one (#831). From `t` the Work can advance only on a
+    /// human Command or a fresh external event, so the span is
+    /// human-decision waiting: the derivation
+    /// (`automatic_seconds_used`) charges it meanwhile, and it folds
+    /// into `human_wait_seconds_total` when the next Execution is
+    /// minted. `None` on rows written before the field existed — they
+    /// read exactly as before.
+    #[serde(default)]
+    pub human_wait_open_since_unix_seconds: Option<i64>,
+    /// `human_wait_seconds_total` (plus any still-open wait's span) at
+    /// the instant `first_dispatch_unix_seconds` anchored (#831): the
+    /// automatic window starts at first dispatch, so waiting recorded
+    /// before it — a queued Work's execution-less wait folded on the
+    /// next mint — is not subtracted from it. `None` on rows written
+    /// before the field existed: pre-dispatch pause spans (#710) may
+    /// already sit in `human_wait_seconds_total`, but the pre-dispatch
+    /// share cannot be reconstructed for an already-dispatched row, so
+    /// the baseline reads `0` and the pre-#831 derivation is preserved
+    /// — no retroactive usage correction for existing Works.
+    #[serde(default)]
+    pub human_wait_seconds_at_first_dispatch: Option<u64>,
     /// The "last serviced" record for each recorded change on the Work
     /// — one entry per pair, updated in place on every service. The
     /// merge-detection and merge-scan passes order by it; keeping it
@@ -885,6 +948,7 @@ impl WorkUsage {
             work_id: work_id.clone(),
             fix_invocations_used: 0,
             transport_retries_used: 0,
+            advisory_transport_retries_used: 0,
             equivalent_failure_streak: 0,
             equivalent_signature: None,
             first_dispatch_unix_seconds: None,
@@ -892,6 +956,8 @@ impl WorkUsage {
             last_progress_unix_seconds: None,
             last_progress_basis: None,
             human_wait_seconds_total: 0,
+            human_wait_open_since_unix_seconds: None,
+            human_wait_seconds_at_first_dispatch: None,
             merge_check_services: Vec::new(),
             source_refresh_services: Vec::new(),
             change_poll_services: Vec::new(),
@@ -1244,6 +1310,25 @@ pub enum WorkProvenance {
     Adopted,
 }
 
+/// A durable operator terminal intent for the Work itself. Recorded on
+/// the Work row so a later-created Execution can never infer the Work
+/// back to a live state; `cancel` writes `cancelled`, and no automatic
+/// reconciler path may reopen the Work without an explicit operator
+/// recovery command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkTerminalIntent {
+    Cancelled,
+}
+
+impl WorkTerminalIntent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// The immutable adoption record for a Work that converges an
 /// already-open change request (#382): recorded at acceptance from the
 /// `adopt` Command, never derived from remote evidence — the binding is
@@ -1286,8 +1371,10 @@ pub struct Work {
     pub source_gate: SourceGate,
     /// The recovery policy recorded at acceptance; fixed against
     /// successors and config drift except the recorded `extend-budget`
-    /// widening of `automatic_time_limit_seconds` (#709) and the
-    /// `extend-fix-budget` widening of `max_fix_invocations` (#769).
+    /// widening of `automatic_time_limit_seconds` (#709), the
+    /// `extend-fix-budget` widening of `max_fix_invocations` (#769),
+    /// and the `extend-transport-budget` widening of
+    /// `transport_max_retries` (#579/#911).
     pub policy: WorkPolicy,
     /// Whether this Work produces lane changes or carries an adopted
     /// (unowned) change for review evidence. Rows written before
@@ -1301,6 +1388,15 @@ pub struct Work {
     /// absent from pre-v23 rows and decodes as `None`.
     #[serde(default)]
     pub change_binding: Option<Box<ChangeBinding>>,
+    /// Durable operator terminal intent (`cancel` writes `cancelled`).
+    /// Absent from pre-v46 rows and decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_intent: Option<WorkTerminalIntent>,
+    /// The committed sequence of the Command that recorded
+    /// `terminal_intent` — the Work's `work_terminal` Attention boundary.
+    /// Absent from pre-v46 rows and decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_intent_seq: Option<EventSequence>,
 }
 
 /// The `artifact_id` prefix every adopted-head provenance row carries
@@ -1431,6 +1527,16 @@ pub struct Execution {
     /// the field existed stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_note: Option<String>,
+    /// The Waiting lane reason a source-gate repair pause interrupted
+    /// (#892): the pause holds dispatch/publication dependent on the
+    /// source but must preserve the produced lane's pending
+    /// verification/publication obligation. On requeue, admission
+    /// restores `waiting` with this reason instead of minting a default
+    /// Coding successor; a concrete role continuation supersedes and
+    /// clears it. `None` for every other pause/queued transition so
+    /// rows written before the field existed stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_waiting_reason: Option<WaitingReason>,
 }
 
 /// Which budget bound a next Invocation would exceed. Exhaustion is a
@@ -1465,7 +1571,7 @@ impl BudgetLimit {
 
 /// A recorded u64 seconds bound clamped into the i64 wall-clock domain
 /// the deadline arithmetic works in (#709).
-fn bounded_seconds(seconds: u64) -> i64 {
+pub(crate) fn bounded_seconds(seconds: u64) -> i64 {
     seconds.min(i64::MAX as u64) as i64
 }
 
@@ -1567,6 +1673,14 @@ impl Execution {
                 | ExecutionState::Running
                 | ExecutionState::Waiting
         ) && self.budget_exhaustion(role).is_none()
+    }
+
+    /// Whether this Execution is the `kind: review_arm` successor vehicle
+    /// minted for an armed review obligation (#894, #912). Such a successor
+    /// owes review of the arm's current observed target head, never the
+    /// Work-wide predecessor handoff's older produced commit.
+    pub fn is_review_arm_successor(&self) -> bool {
+        self.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm")
     }
 }
 
@@ -1797,13 +1911,82 @@ pub struct ArtifactHandoff {
 
 /// What one declared verification argv did on the handed-off commit.
 /// `Inconclusive` is a runner/environment failure — distinct from a
-/// check that ran and failed.
+/// check that ran and failed. `Insufficient` and `InfrastructureError`
+/// are the typed exit-contract classes (#854): a verifier whose own
+/// input/target was insufficient (exit 2) or whose verification
+/// infrastructure failed (exit 3) is neither an invariant violation
+/// (`Fail`) nor a retried `Inconclusive`, never satisfies proof, and
+/// holds no finality over its binding — the slot stays re-runnable
+/// so a post-repair re-verification can land a verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationOutcome {
     Pass,
     Fail,
     Inconclusive,
+    Insufficient,
+    InfrastructureError,
+}
+
+impl VerificationOutcome {
+    /// A settled **verdict** row: `Pass`/`Fail` are final under their
+    /// binding (a contradicting verdict contests the slot) and never
+    /// retried. Only `Pass` is proof and `Fail` a violation, so a
+    /// verdict asserts something about the artifact and no later
+    /// delivery may silently rewrite it (#602 Stage B, D-5). The
+    /// typed exit classes are *not* verdicts — see
+    /// [`Self::is_typed_non_verdict`].
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Pass | Self::Fail)
+    }
+
+    /// The typed exit-contract non-verdict classes (#854): the
+    /// verifier reported its own input/target insufficiency (exit 2)
+    /// or its infrastructure failure (exit 3). They assert nothing
+    /// about the artifact — never proof, never a violation — so they
+    /// hold no terminal finality over their binding: the drives
+    /// re-run the slot and a later verdict under the same binding
+    /// legitimately supersedes them (the operator repairs, the
+    /// re-verification lands). A *recorded* verdict still stands over
+    /// an incoming non-verdict.
+    pub fn is_typed_non_verdict(&self) -> bool {
+        matches!(self, Self::Insufficient | Self::InfrastructureError)
+    }
+
+    /// The only outcome that satisfies `proof.mechanical`.
+    pub fn satisfies_proof(&self) -> bool {
+        matches!(self, Self::Pass)
+    }
+}
+
+/// The exact reserved leading argv element that opts a declared
+/// verification command into the typed exit-code contract v1 (#854).
+/// The element is stripped before execution on both the local and the
+/// remote runner while the declared argv (marker included) stays
+/// verbatim in the command-set digest, proof binding, and evidence.
+/// Every argv without this exact first element keeps the legacy
+/// semantics: exit 0 = `Pass`, any nonzero = `Fail`.
+pub const VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN: &str = "taisan-verify-exit-contract=v1";
+
+/// Which exit-code contract a declared verification argv opted into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationExitContract {
+    /// Exit 0 = `Pass`, any other exit code = `Fail`.
+    Legacy,
+    /// Exit 0 = `Pass`, 1 = `Fail`, 2 = `Insufficient`,
+    /// 3 = `InfrastructureError`, any other nonzero exit = `Inconclusive`.
+    TypedV1,
+}
+
+/// Split a declared argv into its exit-code contract and the argv the
+/// runner executes. Only the exact reserved element at index 0 opts
+/// in; it is never passed to the executable.
+pub fn verification_outcome_contract(argv: &[String]) -> (VerificationExitContract, &[String]) {
+    if argv.first().map(String::as_str) == Some(VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN) {
+        (VerificationExitContract::TypedV1, &argv[1..])
+    } else {
+        (VerificationExitContract::Legacy, argv)
+    }
 }
 
 /// What a base-revision verification baseline row records
@@ -2135,7 +2318,8 @@ pub struct RecoveryDecision {
     /// e.g. `correction_required`, `transport`, `equivalent_failure`,
     /// `capability_repair`, `source_hold`, `budget`, `human_hold`,
     /// `automatic_time_limit`, `budget_extension`,
-    /// `fix_budget_extension`.
+    /// `fix_budget_extension`, `transport_budget_extension`,
+    /// `review_delivery_warning`.
     pub classification: String,
     pub signature: Option<String>,
     pub prerequisites: Vec<RepairPrerequisite>,

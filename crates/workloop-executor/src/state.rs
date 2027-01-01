@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use workloop_core::domain::sha256_hex;
 use workloop_core::executor::ExecutorLimits;
+use workloop_core::lifecycle_evidence::InvocationLifecycle;
 use workloop_exec::isolation::sanitize_key;
 
 /// Records under the state root carry a self-check digest: the tagged
@@ -259,7 +260,7 @@ impl RequestRecord {
     }
 
     /// Whether the Invocation may still be executing remotely —
-    /// occupies the single execution slot.
+    /// occupies one of the endpoint's bounded execution slots.
     pub fn is_live(&self) -> bool {
         matches!(self.state.as_str(), "started" | "live_unknown")
     }
@@ -476,6 +477,37 @@ impl EndpointState {
         let dir = self.request_dir(&record.request_id);
         std::fs::create_dir_all(dir.join("ops")).map_err(io(&dir))?;
         write_record(&dir.join("binding.json"), &seal(record))
+    }
+
+    /// The durable incremental Invocation lifecycle record (#888):
+    /// retained as metadata for the installation's life, bounded and
+    /// sealed like every other endpoint record. A corrupt record is an
+    /// error, never a silent absence.
+    pub fn lifecycle(&self, request_id: &str) -> Result<Option<InvocationLifecycle>, StateError> {
+        match read_typed::<InvocationLifecycle>(
+            &self.request_dir(request_id).join("lifecycle.json"),
+        )? {
+            Some(record) => {
+                record
+                    .validate()
+                    .map_err(|detail| StateError::Corrupt { detail })?;
+                Ok(Some(record))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn put_lifecycle(
+        &self,
+        request_id: &str,
+        record: &InvocationLifecycle,
+    ) -> Result<(), StateError> {
+        record
+            .validate()
+            .map_err(|detail| StateError::Corrupt { detail })?;
+        let dir = self.request_dir(request_id);
+        std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+        write_record(&dir.join("lifecycle.json"), &seal(record))
     }
 
     // --- operation ledger ------------------------------------------------

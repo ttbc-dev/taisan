@@ -53,7 +53,9 @@ use workloop_core::observation::{
 use workloop_core::store::{Effect, Store, StoreError};
 use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
 
+use crate::remote_dispatch::RemoteStore;
 use crate::supervisor::ExecError;
+use workloop_core::lifecycle_evidence::{InvocationLifecycle, LifecycleObserver};
 
 /// The replay fan-out one pass admits for one request — a restart
 /// behind many unreceipted operations drains them across passes, so a
@@ -177,24 +179,40 @@ pub(crate) use workloop_core::capacity::{
     terminal_receipt, transient_admission_refusal, writer_state,
 };
 
-/// Whether the bound endpoint's single execution slot may still be
+/// Whether the bound endpoint's execution slots may all still be
 /// occupied — the store-scoped convenience wrapper around
 /// `workloop_core::capacity::remote_slot_busy`, which the admission
-/// transaction runs over its own `ReadView` (#324). `excluding` names
-/// the caller's own request or verification id so a drive checking
+/// transaction runs over its own `ReadView` (#324). `limit` is the
+/// caller's bound `max_concurrent_invocations` — the mint-time seal
+/// the slot probe counts against (#696). `excluding` names the
+/// caller's own request or verification id so a drive checking
 /// mid-lifecycle never fences itself.
 pub(crate) fn remote_slot_busy(
     store: &impl Store,
     endpoint_id: &str,
     excluding: &str,
+    limit: u32,
 ) -> Result<bool, StoreError> {
     store.transact(|tx| {
         Ok(workloop_core::capacity::remote_slot_busy(
             tx,
             endpoint_id,
             excluding,
+            limit,
         ))
     })
+}
+
+/// Whether a `refused` start-leg receipt is the endpoint's
+/// execution-slot saturation answer (#696) — transient backpressure
+/// the dispatch and verify paths wait out, never a terminal verdict.
+/// The classification lives in `workloop_core::executor` so every
+/// ledger layer applies the identical rule: `limit_scope` naming
+/// `execution_slots`, or the absent member a pre-#696 endpoint
+/// minted, is transient; a foreign scope names a different bound and
+/// stays terminal.
+pub(crate) fn receipt_is_slot_saturation(receipt: &ExecutorReceiptV1) -> bool {
+    workloop_core::executor::receipt_is_slot_saturation(receipt)
 }
 
 /// What one reconcile pass did for each bound request.
@@ -416,6 +434,18 @@ pub fn ensure_started(
             record_and_issue(store, transport, op)?
         }
     };
+    if let Some(receipt) = &receipt
+        && let Ok(Some(request)) = store.transact(|tx| tx.request(request_id))
+    {
+        let remote: &dyn RemoteStore = store;
+        record_receipt_lifecycle(
+            remote,
+            &request,
+            &fields.invocation_id,
+            receipt,
+            now_unix_seconds,
+        );
+    }
     let status = receipt
         .as_ref()
         .and_then(|r| r.result.get("status"))
@@ -551,6 +581,109 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
             Ok(Answer::Receipt(Box::new(receipt)))
         }
         Err(_) => Ok(Answer::Fault),
+    }
+}
+
+/// Build the durable `InvocationLifecycle` observation one operation
+/// receipt carries (#888), validating identity and bounds. A missing,
+/// malformed, or foreign snapshot is ignored — lifecycle evidence is
+/// supplemental and never fabricates an identity or blocks a receipt.
+pub(crate) fn lifecycle_observation(
+    request: &InvocationRequest,
+    invocation_id: &str,
+    receipt: &ExecutorReceiptV1,
+    now_unix_seconds: i64,
+) -> Option<Observation> {
+    let raw = receipt.result.get("lifecycle")?.clone();
+    let evidence: InvocationLifecycle = serde_json::from_value(raw).ok()?;
+    if evidence.validate().is_err()
+        || evidence.request_id != request.request_id
+        || evidence.invocation_id != invocation_id
+        || evidence.request_id != receipt.request_id
+        || evidence.invocation_id != receipt.invocation_id
+        || evidence.execution_id.as_deref() != Some(request.execution_id.0.as_str())
+        || evidence.work_id.as_deref() != Some(request.work_id.0.as_str())
+        || evidence.role.as_ref() != Some(&request.role)
+        // Every receipt lifecycle snapshot adopted here belongs to a
+        // worker Invocation; verification runs carry no Invocation row.
+        || evidence.task_kind != "worker"
+        || evidence.bound_incarnation_id.as_deref() != Some(receipt.bound_incarnation_id.as_str())
+    {
+        return None;
+    }
+    let LifecycleObserver::Executor {
+        endpoint_id,
+        incarnation_id,
+    } = &evidence.observer
+    else {
+        return None;
+    };
+    if endpoint_id != &receipt.endpoint_id
+        || incarnation_id != &receipt.responder_incarnation_id
+        || request
+            .placement
+            .as_ref()
+            .and_then(|p| p.endpoint.as_ref())
+            .is_some_and(|endpoint| endpoint.endpoint_id != *endpoint_id)
+    {
+        return None;
+    }
+    let event_id = format!("rec:{}:lifecycle:{}", request.request_id, evidence.digest());
+    Some(Observation {
+        delivery: Some(DeliveryId {
+            scope: DeliveryScope::Local,
+            // One namespace for every receipt-derived lifecycle
+            // snapshot, whether dispatch or reconcile observes it
+            // first: the digest-derived event id then dedupes the
+            // identical snapshot across both paths, as the contract
+            // requires.
+            source: "remote_lifecycle".into(),
+            event_id,
+        }),
+        subject_work_id: Some(request.work_id.clone()),
+        subject_execution_id: Some(request.execution_id.clone()),
+        fact: ObservationFact::InvocationLifecycle {
+            evidence: Box::new(evidence),
+        },
+        observed_unix_seconds: now_unix_seconds,
+    })
+}
+
+/// Persist one lifecycle observation durably into the coordinator
+/// store; an identical snapshot replay is an idempotent duplicate.
+pub(crate) fn record_lifecycle_observation(
+    store: &dyn RemoteStore,
+    observation: &Observation,
+) -> Result<(), ExecError> {
+    match store.transact(&mut |tx| {
+        tx.apply(&Effect::InsertObservation {
+            observation: observation.clone(),
+        })
+    }) {
+        Ok(()) => Ok(()),
+        Err(StoreError::ConstraintConflict { detail })
+            if detail.contains("observations.delivery_event_id") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(ExecError::Store(e)),
+    }
+}
+
+/// Persist the lifecycle snapshot a receipt carries, if any. Evidence
+/// is diagnostic-only: a missing, malformed, or unstorable snapshot
+/// degrades to missing evidence and never aborts the receipt path.
+pub(crate) fn record_receipt_lifecycle(
+    store: &dyn RemoteStore,
+    request: &InvocationRequest,
+    invocation_id: &str,
+    receipt: &ExecutorReceiptV1,
+    now_unix_seconds: i64,
+) {
+    if let Some(observation) =
+        lifecycle_observation(request, invocation_id, receipt, now_unix_seconds)
+    {
+        let _ = record_lifecycle_observation(store, &observation);
     }
 }
 
@@ -921,19 +1054,33 @@ fn reconcile_one_inner(
             break;
         }
         issued += 1;
-        if let Answer::Fault = issue_or_replay(store, transport, op)? {
-            return count_fault(
-                store,
-                config,
-                &request_id,
-                &prior,
-                &policy,
-                max_faults,
-                RemoteFenceClass::TransportExhausted,
-                &format!("transport fault replaying {}", op.operation_id),
-                now_unix_seconds,
-                report,
-            );
+        match issue_or_replay(store, transport, op)? {
+            Answer::Fault => {
+                return count_fault(
+                    store,
+                    config,
+                    &request_id,
+                    &prior,
+                    &policy,
+                    max_faults,
+                    RemoteFenceClass::TransportExhausted,
+                    &format!("transport fault replaying {}", op.operation_id),
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            Answer::Receipt(receipt) => {
+                if let Some(request) = &request {
+                    let remote: &dyn RemoteStore = store;
+                    record_receipt_lifecycle(
+                        remote,
+                        request,
+                        &fields.invocation_id,
+                        &receipt,
+                        now_unix_seconds,
+                    );
+                }
+            }
         }
     }
     let ops = if issued > 0 {
@@ -991,6 +1138,16 @@ fn reconcile_one_inner(
                 );
             }
             Answer::Receipt(receipt) => {
+                if let Some(request) = &request {
+                    let remote: &dyn RemoteStore = store;
+                    record_receipt_lifecycle(
+                        remote,
+                        request,
+                        &fields.invocation_id,
+                        &receipt,
+                        now_unix_seconds,
+                    );
+                }
                 // The sealed never-started verdict — reachable on a
                 // dead incarnation only by a record still `prepared` —
                 // closes the writer question for good.
@@ -1012,11 +1169,17 @@ fn reconcile_one_inner(
                             report,
                         );
                     }
-                    // A transient busy answer — unreachable under a
-                    // dead incarnation, which never runs admission —
-                    // is never a verdict: the row stays unanswered for
-                    // the next pass's resend.
-                    (Some("refused"), Some("limit_exceeded")) => {
+                    // A slot-scoped transient busy answer —
+                    // unreachable under a dead incarnation, which
+                    // never runs admission — is never a verdict: the
+                    // row stays unanswered for the next pass's
+                    // resend. A `limit_exceeded` naming any other
+                    // bound is a durable verdict that cannot prove
+                    // the start never ran — it fences with every
+                    // other ambiguous refusal below (contract §4).
+                    (Some("refused"), Some("limit_exceeded"))
+                        if receipt_is_slot_saturation(&receipt) =>
+                    {
                         report.awaiting_dispatch.push(request_id.clone());
                         return reset_cursor(store, &request_id, &prior);
                     }
@@ -1267,10 +1430,20 @@ fn reconcile_driven(
         )?;
         let op = ExecutorOperation::new(&command)
             .map_err(|e| ExecError::Fault(format!("observe command cannot seal: {e}")))?;
-        return match record_and_issue(store, transport, op)? {
-            Some(receipt)
-                if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
-                    && proof_binds(&receipt, &fields.bound_incarnation_id) =>
+        let receipt = record_and_issue(store, transport, op)?;
+        if let Some(receipt) = &receipt {
+            if let Some(request) = &request {
+                let remote: &dyn RemoteStore = store;
+                record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    receipt,
+                    now_unix_seconds,
+                );
+            }
+            if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
+                && proof_binds(receipt, &fields.bound_incarnation_id)
             {
                 adopt_terminal(
                     store,
@@ -1278,72 +1451,70 @@ fn reconcile_driven(
                     &request,
                     &invocation,
                     fields,
-                    &receipt,
+                    receipt,
                     now_unix_seconds,
                     report,
                 )?;
-                reset_cursor(store, &request_id, &prior)
+                return reset_cursor(store, &request_id, &prior);
             }
-            Some(_) | None => {
-                let detail = format!(
-                    "responder incarnation {session_incarnation} differs from bound \
-                     {} with a possibly-live writer",
-                    fields.bound_incarnation_id
-                );
-                if invocation.is_none() {
-                    // A pending request's only possibly-live residue
-                    // is the start slot, and the endpoint settles that
-                    // question on its own bounded window: the
-                    // dead-incarnation sweep commits the durable stop
-                    // proof once the shared
-                    // `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` bounds
-                    // mature — the intent-age gate, then the
-                    // `sweep_observed` marker, two serial windows at
-                    // worst. Fencing on the first non-adoptable probe
-                    // would freeze every later mint (§14) and park
-                    // the request on a named Attention a
-                    // self-resolving answer could have spared — the
-                    // probe instead paces one window per attempt, and
-                    // only the window the endpoint's settle can need
-                    // in full elapsing claims the fence. The spent
-                    // count rides `next_attempt`'s sub-second residue
-                    // (`pending_probes_spent`), which only this arm
-                    // writes nonzero — fault history accrued through
-                    // any other cursor writer starts the window
-                    // fresh rather than spending it.
-                    if pending_probes_spent(prior.as_ref()) >= PENDING_PROBE_WINDOWS {
-                        emit_fence(
-                            store,
-                            config,
-                            &request_id,
-                            RemoteFenceClass::IncarnationChanged,
-                            &detail,
-                            now_unix_seconds,
-                            report,
-                        )
-                    } else {
-                        defer_pending_probe(
-                            store,
-                            &request_id,
-                            &prior,
-                            pending_probes_spent(prior.as_ref()) + 1,
-                            &detail,
-                            now_unix_seconds,
-                            report,
-                        )
-                    }
-                } else {
-                    emit_fence(
-                        store,
-                        config,
-                        &request_id,
-                        RemoteFenceClass::IncarnationChanged,
-                        &detail,
-                        now_unix_seconds,
-                        report,
-                    )
-                }
+        }
+        let detail = format!(
+            "responder incarnation {session_incarnation} differs from bound \
+             {} with a possibly-live writer",
+            fields.bound_incarnation_id
+        );
+        return if invocation.is_none() {
+            // A pending request's only possibly-live residue
+            // is the start slot, and the endpoint settles that
+            // question on its own bounded window: the
+            // dead-incarnation sweep commits the durable stop
+            // proof once the shared
+            // `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` bounds
+            // mature — the intent-age gate, then the
+            // `sweep_observed` marker, two serial windows at
+            // worst. Fencing on the first non-adoptable probe
+            // would freeze every later mint (§14) and park
+            // the request on a named Attention a
+            // self-resolving answer could have spared — the
+            // probe instead paces one window per attempt, and
+            // only the window the endpoint's settle can need
+            // in full elapsing claims the fence. The spent
+            // count rides `next_attempt`'s sub-second residue
+            // (`pending_probes_spent`), which only this arm
+            // writes nonzero — fault history accrued through
+            // any other cursor writer starts the window
+            // fresh rather than spending it.
+            if pending_probes_spent(prior.as_ref()) >= PENDING_PROBE_WINDOWS {
+                emit_fence(
+                    store,
+                    config,
+                    &request_id,
+                    RemoteFenceClass::IncarnationChanged,
+                    &detail,
+                    now_unix_seconds,
+                    report,
+                )
+            } else {
+                defer_pending_probe(
+                    store,
+                    &request_id,
+                    &prior,
+                    pending_probes_spent(prior.as_ref()) + 1,
+                    &detail,
+                    now_unix_seconds,
+                    report,
+                )
             }
+        } else {
+            emit_fence(
+                store,
+                config,
+                &request_id,
+                RemoteFenceClass::IncarnationChanged,
+                &detail,
+                now_unix_seconds,
+                report,
+            )
         };
     }
 
@@ -1467,23 +1638,33 @@ fn drive_stop(
     let op = ExecutorOperation::new(&stop)
         .map_err(|e| ExecError::Fault(format!("request_stop command cannot seal: {e}")))?;
     match record_and_issue(store, transport, op)? {
-        Some(receipt)
+        Some(receipt) => {
+            if let Some(request) = request {
+                let remote: &dyn RemoteStore = store;
+                record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    &receipt,
+                    now_unix_seconds,
+                );
+            }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
-                && proof_binds(&receipt, &fields.bound_incarnation_id) =>
-        {
-            adopt_terminal(
-                store,
-                config,
-                request,
-                invocation,
-                fields,
-                &receipt,
-                now_unix_seconds,
-                report,
-            )?;
-            return reset_cursor(store, &request_id, prior);
+                && proof_binds(&receipt, &fields.bound_incarnation_id)
+            {
+                adopt_terminal(
+                    store,
+                    config,
+                    request,
+                    invocation,
+                    fields,
+                    &receipt,
+                    now_unix_seconds,
+                    report,
+                )?;
+                return reset_cursor(store, &request_id, prior);
+            }
         }
-        Some(_) => {}
         None => {
             return count_fault(
                 store,
@@ -1511,34 +1692,46 @@ fn drive_stop(
     let op = ExecutorOperation::new(&observe)
         .map_err(|e| ExecError::Fault(format!("observe command cannot seal: {e}")))?;
     match record_and_issue(store, transport, op)? {
-        Some(receipt)
+        Some(receipt) => {
+            if let Some(request) = request {
+                let remote: &dyn RemoteStore = store;
+                record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    &receipt,
+                    now_unix_seconds,
+                );
+            }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
-                && proof_binds(&receipt, &fields.bound_incarnation_id) =>
-        {
-            adopt_terminal(
-                store,
-                config,
-                request,
-                invocation,
-                fields,
-                &receipt,
-                now_unix_seconds,
-                report,
-            )?;
-            reset_cursor(store, &request_id, prior)
+                && proof_binds(&receipt, &fields.bound_incarnation_id)
+            {
+                adopt_terminal(
+                    store,
+                    config,
+                    request,
+                    invocation,
+                    fields,
+                    &receipt,
+                    now_unix_seconds,
+                    report,
+                )?;
+                reset_cursor(store, &request_id, prior)
+            } else {
+                count_fault(
+                    store,
+                    config,
+                    &request_id,
+                    prior,
+                    policy,
+                    max_faults,
+                    RemoteFenceClass::Unanswerable,
+                    "stop intent accepted but the recorded writer is not provably stopped",
+                    now_unix_seconds,
+                    report,
+                )
+            }
         }
-        Some(_) => count_fault(
-            store,
-            config,
-            &request_id,
-            prior,
-            policy,
-            max_faults,
-            RemoteFenceClass::Unanswerable,
-            "stop intent accepted but the recorded writer is not provably stopped",
-            now_unix_seconds,
-            report,
-        ),
         None => count_fault(
             store,
             config,
@@ -1582,6 +1775,16 @@ fn drive_observe(
         .map_err(|e| ExecError::Fault(format!("observe command cannot seal: {e}")))?;
     match record_and_issue(store, transport, op)? {
         Some(receipt) => {
+            if let Some(request) = request {
+                let remote: &dyn RemoteStore = store;
+                record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    &receipt,
+                    now_unix_seconds,
+                );
+            }
             let status = receipt
                 .result
                 .get("status")
@@ -1762,6 +1965,16 @@ pub(crate) fn adopt_terminal(
     now_unix_seconds: i64,
     report: &mut ReconcileReport,
 ) -> Result<(), ExecError> {
+    if let Some(request) = request {
+        let remote: &dyn RemoteStore = store;
+        record_receipt_lifecycle(
+            remote,
+            request,
+            &fields.invocation_id,
+            receipt,
+            now_unix_seconds,
+        );
+    }
     if let (Some(request), Some(invocation)) = (request, invocation)
         && invocation.state.is_unresolved_writer()
     {

@@ -14,6 +14,7 @@ pub mod credentials;
 pub mod egress;
 pub mod guard;
 pub mod handoff;
+pub(crate) mod invariant_evidence;
 pub mod isolation;
 pub(crate) mod launcher;
 pub mod remote_collect;

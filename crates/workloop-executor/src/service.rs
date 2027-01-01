@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use workloop_core::executor::{
-    ClockMeasurement, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1, ExecutorHelloReplyV1,
-    ExecutorHelloV1, ExecutorReceiptV1, ExecutorTransferV1, OperationKind,
-    endpoint_identity_digest, launch_config_digest,
+    ClockMeasurement, EXECUTION_SLOTS_LIMIT_SCOPE, EnvelopeError, ExecutorChunkV1,
+    ExecutorCommandV1, ExecutorHelloReplyV1, ExecutorHelloV1, ExecutorReceiptV1,
+    ExecutorTransferV1, OperationKind, endpoint_identity_digest, launch_config_digest,
 };
 use workloop_core::ports::ProcessControlPort;
 use workloop_exec::remote_transfer::{ChunkOutcome, TransferBound, TransferError, TransferStore};
@@ -23,6 +23,7 @@ use workloop_exec::remote_transfer::{ChunkOutcome, TransferBound, TransferError,
 use crate::auth::{CredentialAck, CredentialDelivery};
 use crate::channel::{self, FrameClass, SessionError};
 use crate::config::EndpointConfig;
+use crate::lifecycle as lifecycle_evidence;
 use crate::runner::{
     CollectChunkRequest, CollectOutcome, CollectTransferOutcome, LaunchOutcome, ObserveOutcome,
     Runner, StageItem, StopOutcome,
@@ -102,7 +103,8 @@ struct LaunchGate {
 }
 
 /// The executor service: one configured endpoint identity, one
-/// incarnation, one execution slot, a durable receipt store.
+/// incarnation, a bounded set of execution slots, a durable receipt
+/// store.
 pub struct ExecutorService {
     config: EndpointConfig,
     state: EndpointState,
@@ -115,8 +117,8 @@ pub struct ExecutorService {
     coordinator_credential: Vec<u8>,
     endpoint_identity_digest: String,
     incarnation: String,
-    /// Serializes durable-state access — the single execution slot is
-    /// a fact about this lock, not about the session count.
+    /// Serializes durable-state access — the bounded execution slots
+    /// are a fact about this lock, not about the session count.
     lock: Mutex<()>,
 }
 
@@ -364,12 +366,7 @@ impl ExecutorService {
                         // before that rule).
                         let transient = command.operation_kind == OperationKind::Start
                             && ExecutorReceiptV1::parse(&bytes)
-                                .map(|r| {
-                                    r.result.get("status").and_then(|s| s.as_str())
-                                        == Some("refused")
-                                        && r.result.get("reason").and_then(|s| s.as_str())
-                                            == Some("limit_exceeded")
-                                })
+                                .map(|r| workloop_core::executor::receipt_is_slot_saturation(&r))
                                 .unwrap_or(false);
                         if !transient {
                             return Ok(bytes);
@@ -428,8 +425,7 @@ impl ExecutorService {
         // replaying a busy answer the request could never outlive.
         // The returned receipt still carries the answer to the caller.
         let transient = command.operation_kind == OperationKind::Start
-            && result.get("status").and_then(|s| s.as_str()) == Some("refused")
-            && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded");
+            && workloop_core::executor::result_is_slot_saturation(&result);
         let bytes = self.receipt(command, result)?;
         // The operation ledger records the answer; a lost write is a
         // durable gap the coordinator reconciles by replay.
@@ -471,27 +467,24 @@ impl ExecutorService {
                 .collect();
             result["diagnostic"] = json!(truncated);
         }
-        let build = |result: serde_json::Value| -> Result<Vec<u8>, EnvelopeError> {
-            ExecutorReceiptV1::new(
-                command_identity(command),
-                self.incarnation.clone(),
-                command.operation_id.clone(),
-                command.operation_kind,
-                command.payload_digest.clone(),
-                command.command_digest.clone(),
-                result,
-            )?
-            .to_canonical_bytes()
+        // Attach the bounded durable lifecycle snapshot to worker
+        // operation receipts (#888). The snapshot is supplemental
+        // evidence; a missing/corrupt record never fabricates one,
+        // and attachment never changes an otherwise-valid verdict or
+        // pushes a near-bound receipt over MAX_RECEIPT_BYTES.
+        let lifecycle = if let Ok(Some(record)) = self.state.request(&command.request_id)
+            && record.task_kind == "worker"
+            && let Ok(Some(mut lifecycle)) = self.state.lifecycle(&command.request_id)
+        {
+            // The snapshot rides this incarnation's receipt, so its
+            // observer names the responding incarnation even when the
+            // durable record predates a restart.
+            lifecycle_evidence::stamp_observer(&mut lifecycle, &record, &self.incarnation);
+            serde_json::to_value(lifecycle).ok()
+        } else {
+            None
         };
-        let bytes = build(result)?;
-        if ExecutorReceiptV1::parse(&bytes).is_err() {
-            return build(json!({
-                "status": "unknown",
-                "reason": "unavailable",
-                "diagnostic": "operation result failed the contract vocabulary check",
-            }));
-        }
-        Ok(bytes)
+        build_receipt_with_lifecycle(command, &self.incarnation, result, lifecycle)
     }
 
     /// Resume an effect whose command committed before its receipt:
@@ -574,7 +567,12 @@ impl ExecutorService {
                         // receipt finds its authorization on the
                         // proving operation.
                         if let Some(r) = &record {
-                            let _ = self.runner.finalize_proof(r, proof, &command.operation_id);
+                            let _ = self.runner.finalize_proof(
+                                r,
+                                proof,
+                                &command.operation_id,
+                                &self.incarnation,
+                            );
                         }
                         // `stopped` is only ever backed by a
                         // committed, operation-bound durable proof:
@@ -1127,6 +1125,22 @@ impl ExecutorService {
         };
         let mut record = record;
         record.input_manifest_digest = manifest_digest;
+        // Durable incremental lifecycle evidence: the Prepared snapshot
+        // commits with the request's own binding before any process can
+        // exist (#888). Evidence is diagnostic-only: a lifecycle write
+        // failure never changes the prepare verdict or blocks the
+        // operational binding.
+        let request_body = items
+            .iter()
+            .find(|i| i.dest == "request")
+            .map(|i| i.bytes.as_slice());
+        let _ = lifecycle_evidence::initial(
+            &self.state,
+            &record,
+            request_body,
+            &self.incarnation,
+            Self::now_seconds(),
+        );
         // Identity before answer: the binding commits before the
         // `prepared` receipt exists.
         if let Err(e) = self.state.put_request(&record) {
@@ -1653,28 +1667,57 @@ impl ExecutorService {
                 "diagnostic": "a new incarnation cannot adopt a bound request",
             });
         }
-        // One execution slot: another live Invocation refuses a start.
-        // The check fails closed — an enumeration error (one corrupt
-        // binding record aborts the scan) cannot skip the guard and
-        // admit a second live Invocation.
+        // A durable start verdict that cannot prove the start never
+        // ran — a foreign-scope `limit_exceeded` — is the recorded
+        // answer: a fresh start id returns it verbatim instead of
+        // re-running admission over it (contract §4 one-start slot,
+        // §4.1 never-re-admit rows).
+        if let Some(result) = self.stored_ambiguous_start_verdict(&record.request_id) {
+            return result;
+        }
+        // Bounded execution slots (#696): a start admitted while
+        // `max_concurrent_invocations` other request records already
+        // hold a live state refuses. The check fails closed — an
+        // enumeration error (one corrupt binding record aborts the
+        // scan) cannot skip the guard and admit one Invocation too
+        // many. Occupancy counts `started` and `live_unknown` (the
+        // durable start intent — a spawn may already exist) across
+        // every incarnation: a dead incarnation's live record still
+        // holds its slot. A `prepared` record whose stored start
+        // receipt is an ambiguous durable refusal (a foreign-scope
+        // `limit_exceeded` — contract §4.1's fail-closed rows) counts
+        // too: the coordinator probe reads it possibly-live, so the
+        // endpoint never admits a fresh start over it.
         // `limit_exceeded` is transient backpressure, not a terminal
         // answer: the staged credential stays (the record remains
         // `prepared`, so its retention bound is unchanged) and the
         // busy answer is never sealed as the operation's receipt — a
-        // replay re-runs this admission instead.
+        // replay re-runs this admission instead. `limit_scope`
+        // distinguishes slot saturation from any other
+        // `limit_exceeded` refusal the vocabulary carries.
         match self.state.requests() {
-            Ok(requests)
-                if requests
+            Ok(requests) => {
+                let occupied = requests
                     .iter()
-                    .any(|r| r.request_id != record.request_id && r.is_live()) =>
-            {
-                return json!({
-                    "status": "refused",
-                    "reason": "limit_exceeded",
-                    "diagnostic": "the endpoint's single execution slot is occupied",
-                });
+                    .filter(|r| r.request_id != record.request_id)
+                    .filter(|r| {
+                        r.is_live()
+                            || (r.state == "prepared"
+                                && self.ambiguous_start_refusal_holds_slot(&r.request_id))
+                    })
+                    .count() as u64;
+                if occupied >= u64::from(self.config.max_concurrent_invocations) {
+                    return json!({
+                        "status": "refused",
+                        "reason": "limit_exceeded",
+                        "limit_scope": EXECUTION_SLOTS_LIMIT_SCOPE,
+                        "diagnostic": format!(
+                            "the endpoint's execution slots are occupied ({} of {})",
+                            occupied, self.config.max_concurrent_invocations
+                        ),
+                    });
+                }
             }
-            Ok(_) => {}
             Err(e) => {
                 release_staged(&record);
                 return json!({
@@ -1706,7 +1749,16 @@ impl ExecutorService {
                 "diagnostic": format!("start intent could not be committed: {e}"),
             });
         }
-        match self.runner.launch(&record) {
+        let now = Self::now_seconds();
+        // Lifecycle evidence is diagnostic-only: a corrupt or
+        // unwritable lifecycle record must never abort the start after
+        // the live_unknown intent committed, which would leave the
+        // single execution slot held without a process or a closure
+        // path.
+        let _ = lifecycle_evidence::update(&self.state, &record, &self.incarnation, now, |lc| {
+            lifecycle_evidence::note_start_intent(lc, now);
+        });
+        match self.runner.launch(&record, &self.incarnation) {
             LaunchOutcome::Started {
                 evidence_ref,
                 identity_digest,
@@ -1715,7 +1767,10 @@ impl ExecutorService {
                 // Best effort — a lost write leaves `live_unknown`,
                 // which still holds the slot and fences a second
                 // start, while the durable process record replays
-                // this spawn's identity.
+                // this spawn's identity. The lifecycle snapshot is
+                // already committed at the durable spawn inside
+                // `launch`, and restart recovery restores it from
+                // the ProcessRecord when that write was lost.
                 let _ = self.state.put_request(&record);
                 json!({
                     "status": "started",
@@ -1738,6 +1793,16 @@ impl ExecutorService {
                         "diagnostic": format!("start intent could not be released: {e}"),
                     });
                 }
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_launch_refused(lc, now, Some(code));
+                    },
+                );
                 json!({
                     "status": "known_not_started",
                     "reason": code,
@@ -1748,6 +1813,16 @@ impl ExecutorService {
                 // The committed `live_unknown` already records the
                 // unproven outcome — a second start can never spawn a
                 // replacement writer.
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_start_unknown(lc, now);
+                    },
+                );
                 json!({
                     "status": "unknown",
                     "reason": code,
@@ -1755,6 +1830,111 @@ impl ExecutorService {
                 })
             }
         }
+    }
+
+    /// Whether a `prepared` request's stored start receipt is an
+    /// ambiguous durable refusal (contract §4.1's fail-closed rows): a
+    /// foreign-scope `limit_exceeded` verdict occupies an execution
+    /// slot like a possibly-live writer — the coordinator's probe
+    /// counts it and a fresh start id must never re-admit over it.
+    /// Saturation answers are stored by no current build (and are
+    /// transient anyway) and never-started proofs release the slot. A
+    /// readable-ops failure or a stored receipt that cannot decode is
+    /// corrupt — fail closed to occupied.
+    fn ambiguous_start_refusal_holds_slot(&self, request_id: &str) -> bool {
+        let Ok(ops) = self.state.operations_for(request_id) else {
+            return true;
+        };
+        // Every receipt-bearing start operation is inspected — never
+        // just the latest: the ledger sorts by operation id, not issue
+        // order, and a durable verdict is never superseded, so one
+        // ambiguous refusal or one corrupt receipt anywhere fails the
+        // slot closed.
+        ops.iter()
+            .filter(|o| o.operation_kind == OperationKind::Start.as_str())
+            .filter(|o| o.receipt_body_b64.is_some())
+            .any(|op| {
+                match op
+                    .receipt_body_b64
+                    .as_deref()
+                    .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
+                    .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok())
+                {
+                    None => true,
+                    Some(receipt) => {
+                        !workloop_core::executor::receipt_is_slot_saturation(&receipt)
+                            && !workloop_core::capacity::receipt_proves_never_started(&receipt)
+                    }
+                }
+            })
+    }
+
+    /// The durable start verdict a request's own fresh start id must
+    /// answer over: an ambiguous durable refusal — a foreign-scope
+    /// `limit_exceeded` — is the recorded answer, and a fresh start
+    /// operation id returns it verbatim instead of re-running
+    /// admission over it (contract §4 one-start slot, §4.1 never-
+    /// re-admit rows). `None` admits: no stored start receipt, a
+    /// transient saturation answer, or a never-started proof. A stored
+    /// receipt that cannot decode fails closed to an `unknown` answer —
+    /// the executor cannot prove the start outcome, so no fresh start
+    /// ever dispatches over it.
+    fn stored_ambiguous_start_verdict(&self, request_id: &str) -> Option<serde_json::Value> {
+        // An unreadable operation ledger cannot prove the prior
+        // start's outcome — fail closed to `unknown` rather than
+        // re-running admission over a possibly-live writer (contract
+        // §4.1: unreadable ops refuse).
+        let ops = match self.state.operations_for(request_id) {
+            Ok(ops) => ops,
+            Err(e) => {
+                return Some(json!({
+                    "status": "unknown",
+                    "reason": "unavailable",
+                    "diagnostic": format!("operation ledger unreadable: {e}"),
+                }));
+            }
+        };
+        // Every receipt-bearing start operation is inspected — never
+        // just the latest: the ledger sorts by operation id, not issue
+        // order, and a durable verdict is never superseded. One corrupt
+        // receipt anywhere fails closed to `unknown` before any verdict
+        // is answered; otherwise the first ambiguous refusal answers
+        // the fresh start id verbatim.
+        let starts = ops
+            .iter()
+            .filter(|o| o.operation_kind == OperationKind::Start.as_str())
+            .filter(|o| o.receipt_body_b64.is_some());
+        let mut decoded_receipts = Vec::new();
+        for op in starts {
+            let decoded = op
+                .receipt_body_b64
+                .as_deref()
+                .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
+                .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok());
+            let Some(receipt) = decoded else {
+                return Some(json!({
+                    "status": "unknown",
+                    "reason": "unavailable",
+                    "diagnostic": "the stored start receipt is unreadable; the executor cannot prove the start outcome",
+                }));
+            };
+            decoded_receipts.push(receipt);
+        }
+        for receipt in decoded_receipts {
+            if receipt.result.get("status").and_then(|s| s.as_str()) != Some("refused")
+                || workloop_core::executor::receipt_is_slot_saturation(&receipt)
+                || workloop_core::capacity::receipt_proves_never_started(&receipt)
+            {
+                // A transient saturation answer, a never-started
+                // proof, or an `unknown` outcome: the prepared record
+                // re-runs admission on the fresh start id (an unknown
+                // outcome with a `prepared` record never committed its
+                // start intent).
+                continue;
+            }
+            return Some(receipt.result);
+        }
+        None
     }
 
     // -----------------------------------------------------------------
@@ -1810,9 +1990,12 @@ impl ExecutorService {
                 "sequence": sequence,
             }),
             ObserveOutcome::Stopped { proof } => {
-                let _ = self
-                    .runner
-                    .finalize_proof(&record, proof, &command.operation_id);
+                let _ = self.runner.finalize_proof(
+                    &record,
+                    proof,
+                    &command.operation_id,
+                    &self.incarnation,
+                );
                 // `stopped` is only ever backed by a committed,
                 // operation-bound durable proof — the answer's
                 // commit point, the same rule the prove functions
@@ -1905,11 +2088,21 @@ impl ExecutorService {
                 "diagnostic": format!("stop intent could not be persisted: {e}"),
             });
         }
+        {
+            let now = Self::now_seconds();
+            let _ =
+                lifecycle_evidence::update(&self.state, &record, &self.incarnation, now, |lc| {
+                    lifecycle_evidence::note_stop_requested(lc, now, Some(&command.operation_id));
+                });
+        }
         match self.runner.stop(&record, &self.incarnation) {
             StopOutcome::Stopped { proof } => {
-                let _ = self
-                    .runner
-                    .finalize_proof(&record, proof, &command.operation_id);
+                let _ = self.runner.finalize_proof(
+                    &record,
+                    proof,
+                    &command.operation_id,
+                    &self.incarnation,
+                );
                 // Same commit point `observe` runs: only a
                 // committed, operation-bound durable proof earns
                 // `stopped` — the `proven` intent, the record
@@ -1994,6 +2187,27 @@ impl ExecutorService {
                 let mut record = record;
                 record.state = "collected".into();
                 let _ = self.state.put_request(&record);
+                let now = Self::now_seconds();
+                let item_names: Vec<String> =
+                    items.iter().map(|(item, _)| item.item_id.clone()).collect();
+                let request_dir = self.state.request_path(&record.request_id);
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_collection_collected(
+                            lc,
+                            &collection_id,
+                            &collection_digest,
+                            item_names.len() as u64,
+                            &request_dir,
+                            &item_names,
+                            now,
+                        );
+                    },
+                );
                 let items_json: Vec<serde_json::Value> = items
                     .iter()
                     .map(|(item, body)| {
@@ -2013,21 +2227,39 @@ impl ExecutorService {
                     "items": items_json,
                 })
             }
-            CollectOutcome::Incomplete { code, detail } => json!({
-                "status": "incomplete",
-                "reason": code,
-                "diagnostic": detail,
-            }),
-            CollectOutcome::Invalid { code, detail } => json!({
-                "status": "invalid",
-                "reason": code,
-                "diagnostic": detail,
-            }),
-            CollectOutcome::Unknown { code, detail } => json!({
-                "status": "unknown",
-                "reason": code,
-                "diagnostic": detail,
-            }),
+            CollectOutcome::Incomplete { code, detail } => {
+                self.note_collect_failure(&record, true, code);
+                json!({
+                    "status": "incomplete",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectOutcome::Invalid { code, detail } => {
+                self.note_collect_failure(&record, false, code);
+                json!({
+                    "status": "invalid",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectOutcome::Unknown { code, detail } => {
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_collection_unknown(lc, code, now);
+                    },
+                );
+                json!({
+                    "status": "unknown",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
         }
     }
 
@@ -2135,6 +2367,14 @@ impl ExecutorService {
     /// its body — and `finalize` answers the `collected` seal whose
     /// item descriptors carry no bodies (the coordinator already
     /// holds them under its own transfer store).
+    fn note_collect_failure(&self, record: &RequestRecord, incomplete: bool, code: &str) {
+        let now = Self::now_seconds();
+        let out_dir = self.state.request_path(&record.request_id).join("out");
+        let _ = lifecycle_evidence::update(&self.state, record, &self.incarnation, now, |lc| {
+            lifecycle_evidence::note_collection_failure(lc, &out_dir, incomplete, code, now);
+        });
+    }
+
     fn collect_transfer_result(
         &self,
         record: &RequestRecord,
@@ -2167,6 +2407,27 @@ impl ExecutorService {
                 let mut record = record.clone();
                 record.state = "collected".into();
                 let _ = self.state.put_request(&record);
+                let now = Self::now_seconds();
+                let item_names: Vec<String> =
+                    items.iter().map(|item| item.item_id.clone()).collect();
+                let request_dir = self.state.request_path(&record.request_id);
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_collection_collected(
+                            lc,
+                            &collection_id,
+                            &collection_digest,
+                            item_names.len() as u64,
+                            &request_dir,
+                            &item_names,
+                            now,
+                        );
+                    },
+                );
                 let items_json: Vec<serde_json::Value> = items
                     .iter()
                     .map(|item| {
@@ -2185,21 +2446,34 @@ impl ExecutorService {
                     "items": items_json,
                 })
             }
-            CollectTransferOutcome::Incomplete { code, detail } => json!({
-                "status": "incomplete",
-                "reason": code,
-                "diagnostic": detail,
-            }),
-            CollectTransferOutcome::Invalid { code, detail } => json!({
-                "status": "invalid",
-                "reason": code,
-                "diagnostic": detail,
-            }),
-            CollectTransferOutcome::Unknown { code, detail } => json!({
-                "status": "unknown",
-                "reason": code,
-                "diagnostic": detail,
-            }),
+            CollectTransferOutcome::Incomplete { code, detail } => {
+                self.note_collect_failure(record, true, code);
+                json!({
+                    "status": "incomplete",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectTransferOutcome::Invalid { code, detail } => {
+                self.note_collect_failure(record, false, code);
+                json!({
+                    "status": "invalid",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectTransferOutcome::Unknown { code, detail } => {
+                let now = Self::now_seconds();
+                let _ =
+                    lifecycle_evidence::update(&self.state, record, &self.incarnation, now, |lc| {
+                        lifecycle_evidence::note_collection_unknown(lc, code, now);
+                    });
+                json!({
+                    "status": "unknown",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
         }
     }
 
@@ -2267,6 +2541,10 @@ impl ExecutorService {
         let mut record = record;
         record.state = "acknowledged".into();
         let _ = self.state.put_request(&record);
+        let now = Self::now_seconds();
+        let _ = lifecycle_evidence::update(&self.state, &record, &self.incarnation, now, |lc| {
+            lifecycle_evidence::note_acknowledged(lc, now);
+        });
         // Remote retention releases under the tombstone: bodies are
         // reclaimed, metadata stays.
         if self.state.reclaim_bodies(&record.request_id).is_ok() {
@@ -2456,5 +2734,133 @@ fn command_identity(command: &ExecutorCommandV1) -> workloop_core::executor::Exe
         request_id: command.request_id.clone(),
         invocation_id: command.invocation_id.clone(),
         request_digest: command.request_digest.clone(),
+    }
+}
+
+fn build_receipt_bytes(
+    command: &ExecutorCommandV1,
+    incarnation: &str,
+    result: serde_json::Value,
+) -> Result<Vec<u8>, EnvelopeError> {
+    ExecutorReceiptV1::new(
+        command_identity(command),
+        incarnation.to_string(),
+        command.operation_id.clone(),
+        command.operation_kind,
+        command.payload_digest.clone(),
+        command.command_digest.clone(),
+        result,
+    )?
+    .to_canonical_bytes()
+}
+
+/// Build the operation receipt, attaching optional lifecycle evidence
+/// only when the resulting receipt still parses under the contract
+/// bound and vocabulary. If attachment would overflow the receipt
+/// or fail validation, omit the supplemental snapshot and seal the
+/// original verdict instead; only an invalid base result degrades to
+/// the `unknown`/`unavailable` fallback.
+fn build_receipt_with_lifecycle(
+    command: &ExecutorCommandV1,
+    incarnation: &str,
+    result: serde_json::Value,
+    lifecycle: Option<serde_json::Value>,
+) -> Result<Vec<u8>, EnvelopeError> {
+    if let Some(lifecycle) = lifecycle
+        && let Some(base) = result.as_object()
+        && !base.contains_key("lifecycle")
+    {
+        let mut with = result.clone();
+        if let Some(map) = with.as_object_mut() {
+            map.insert("lifecycle".into(), lifecycle);
+        }
+        if let Ok(bytes) = build_receipt_bytes(command, incarnation, with)
+            && ExecutorReceiptV1::parse(&bytes).is_ok()
+        {
+            return Ok(bytes);
+        }
+    }
+    let bytes = build_receipt_bytes(command, incarnation, result)?;
+    if ExecutorReceiptV1::parse(&bytes).is_err() {
+        return build_receipt_bytes(
+            command,
+            incarnation,
+            json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": "operation result failed the contract vocabulary check",
+            }),
+        );
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workloop_core::executor::{ExecutorIdentity, MAX_RECEIPT_BYTES};
+
+    #[test]
+    fn lifecycle_attachment_that_overflows_receipt_bound_is_omitted_without_changing_verdict() {
+        let command = ExecutorCommandV1::new(
+            ExecutorIdentity {
+                installation_id: "install-a".into(),
+                endpoint_id: "executor-a".into(),
+                endpoint_identity_digest: "e".repeat(64),
+                bound_incarnation_id: "inc-1".into(),
+                request_id: "e-1:inv:0".into(),
+                invocation_id: "inv-1".into(),
+                request_digest: "d".repeat(64),
+            },
+            "op-observe-1",
+            OperationKind::Observe,
+            json!({}),
+        )
+        .unwrap();
+        let base_result = json!({
+            "status": "running",
+            "sequence": 1,
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+            "padding": "",
+        });
+        let base_len = build_receipt_bytes(&command, "inc-1", base_result.clone())
+            .unwrap()
+            .len();
+        let padding_len = (MAX_RECEIPT_BYTES as usize).saturating_sub(base_len + 16);
+        let mut result = base_result;
+        result["padding"] = json!("x".repeat(padding_len));
+        let base_bytes = build_receipt_bytes(&command, "inc-1", result.clone()).unwrap();
+        assert!(base_bytes.len() as u64 <= MAX_RECEIPT_BYTES);
+        let base_receipt = ExecutorReceiptV1::parse(&base_bytes).unwrap();
+
+        let lifecycle = serde_json::to_value(
+            workloop_core::lifecycle_evidence::InvocationLifecycle::prepared(
+                workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+                    endpoint_id: "executor-a".into(),
+                    incarnation_id: "inc-1".into(),
+                },
+                "e-1:inv:0",
+                "inv-1",
+                Some("e-1".into()),
+                Some("w-1".into()),
+                Some(workloop_core::domain::InvocationRole::Coding),
+                "worker",
+                Some("inc-1".into()),
+                true,
+                100,
+            ),
+        )
+        .unwrap();
+        let bytes =
+            build_receipt_with_lifecycle(&command, "inc-1", result, Some(lifecycle)).unwrap();
+        assert!(bytes.len() as u64 <= MAX_RECEIPT_BYTES);
+        let receipt = ExecutorReceiptV1::parse(&bytes).unwrap();
+        assert_eq!(receipt.result, base_receipt.result);
+        assert_eq!(receipt.result_digest, base_receipt.result_digest);
+        assert_eq!(
+            receipt.result.get("status").and_then(|s| s.as_str()),
+            Some("running"),
+            "omitting the supplemental lifecycle snapshot preserves the verdict"
+        );
     }
 }

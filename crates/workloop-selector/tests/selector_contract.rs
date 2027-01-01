@@ -50,6 +50,7 @@ fn policy(repos: &[&str]) -> SelectionPolicy {
         max_proposals: 10,
         task_constraints: BTreeSet::from(["keep the diff minimal".to_string()]),
         verification_argv: vec!["cargo".into(), "test".into()],
+        additional_verification_argv: vec![],
         verification_writable_paths: vec![],
         required_permissions: BTreeSet::from(["workspace_write".to_string()]),
     }

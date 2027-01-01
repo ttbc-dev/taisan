@@ -107,9 +107,13 @@ fn artifact(kind: &str) -> RequiredArtifact {
 }
 
 fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    submit_with(store, &config(), key)
+}
+
+fn submit_with(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
     let d = handle_command(
         store,
-        &config(),
+        config,
         &CommandRequest {
             actor: Actor {
                 kind: ActorKind::Human,
@@ -328,7 +332,7 @@ fn push_and_open(
     // so host-reported write attribution matches the bound actor.
     adapter.client_mut().set_host_instance("test-host");
     adapter.client_mut().set_viewer("pub-agent");
-    let (work_id, _eid) = submit(store, key);
+    let (work_id, _eid) = submit_with(store, config, key);
     let branch = format!("work/{key}");
     insert_intent(
         store,
@@ -977,6 +981,120 @@ fn the_fixture_and_the_real_adapter_run_the_same_integration_port() {
     drives_the_port(&mut Adapter::new(InMemoryGitHub::new()), "port-adapter");
 }
 
+/// #831: a delayed webhook keeps the event's older timestamp as
+/// evidence rank (`observed_unix_seconds`) but anchors human-wait
+/// state at the processing/delivery time — a delayed check failure
+/// pauses with `paused_since` = delivery time, never `emitted_at`.
+#[test]
+fn a_delayed_webhook_anchors_human_wait_at_processing_time() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "wh-late-wait");
+    adapter
+        .refresh_change(&store, &config, &change, NOW)
+        .unwrap();
+
+    for (index, delivered) in [(1, NOW + 100), (2, NOW + 101)] {
+        let event_id = format!("late-check-{index}");
+        let delivery = WebhookDelivery {
+            event_id: event_id.clone(),
+            emitted_at: NOW + 10,
+            fact: WebhookFact::Check {
+                change: change.clone(),
+                head: head.clone(),
+                check_id: "ci".into(),
+                producer: publisher(),
+                conclusion: CheckConclusion::Failure,
+            },
+        };
+        let receipt = adapter
+            .deliver_webhook(&store, &config, &delivery, delivered)
+            .unwrap();
+        assert_eq!(receipt, IngestReceipt::Recorded);
+        let recorded = observations(&store, &work_id);
+        let webhook = recorded
+            .iter()
+            .find(|o| {
+                o.delivery
+                    .as_ref()
+                    .is_some_and(|d| d.source == "github.webhook" && d.event_id == event_id)
+            })
+            .expect("webhook observation recorded");
+        assert_eq!(
+            webhook.observed_unix_seconds,
+            NOW + 10,
+            "evidence still ranks by the clamped event time"
+        );
+    }
+    let execution = store
+        .transact(|tx| {
+            let execution = tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .expect("execution exists");
+            Ok(execution)
+        })
+        .unwrap();
+    assert_eq!(execution.state, ExecutionState::Paused);
+    assert_eq!(
+        execution.paused_since_unix_seconds,
+        Some(NOW + 101),
+        "human-wait accounting anchors at processing time, not emitted_at"
+    );
+}
+
+/// #831: out-of-order webhook deliveries must not move an existing
+/// pause anchor backwards either — after a later delivery pauses the
+/// Execution, an older delivery leaves `paused_since` where it was.
+#[test]
+fn an_out_of_order_delivery_never_backdates_paused_since() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "wh-ooo-wait");
+    adapter
+        .refresh_change(&store, &config, &change, NOW)
+        .unwrap();
+    let delivery = |event_id: &str| WebhookDelivery {
+        event_id: event_id.into(),
+        emitted_at: NOW + 10,
+        fact: WebhookFact::Check {
+            change: change.clone(),
+            head: head.clone(),
+            check_id: "ci".into(),
+            producer: publisher(),
+            conclusion: CheckConclusion::Failure,
+        },
+    };
+    for (event_id, delivered) in [
+        ("ooo-check-1", NOW + 100),
+        ("ooo-check-2", NOW + 101),
+        ("ooo-check-3", NOW + 90),
+    ] {
+        let receipt = adapter
+            .deliver_webhook(&store, &config, &delivery(event_id), delivered)
+            .unwrap();
+        assert_eq!(receipt, IngestReceipt::Recorded);
+    }
+    let execution = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .expect("execution exists"))
+        })
+        .unwrap();
+    assert_eq!(execution.state, ExecutionState::Paused);
+    assert_eq!(
+        execution.paused_since_unix_seconds,
+        Some(NOW + 101),
+        "the older delivery does not move the pause anchor backwards"
+    );
+}
+
 #[test]
 fn webhook_deliveries_deduplicate_on_source_event_id() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -1557,6 +1675,7 @@ fn a_stale_head_with_an_unobservable_fresh_position_reports_the_reads_verdict() 
         1,
         ApiError::Unknown {
             reason: "response lost".into(),
+            deadline_cut: None,
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -2732,6 +2851,7 @@ fn review_feedback_applies_bound_to_the_examined_head() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -2743,6 +2863,7 @@ fn review_feedback_applies_bound_to_the_examined_head() {
                 review_id,
                 head: bound,
                 body_digest,
+                ..
             },
         ] => {
             assert_eq!(*seen, change);
@@ -2786,6 +2907,7 @@ fn review_feedback_aborts_when_the_head_moved() {
             change: change.clone(),
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -2813,6 +2935,741 @@ fn review_feedback_aborts_when_the_head_moved() {
     );
 }
 
+/// #904 shadow-verdict round: a refused inline-anchor review POST
+/// degrades once to a body-only review whose body folds the intended
+/// inline finding entries; a degraded review observed from the listing
+/// settles the receipt as degraded too.
+#[test]
+fn a_refused_inline_anchor_degrades_to_one_body_only_review_and_settles_delivered() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) =
+        push_and_open(&mut adapter, &store, &cfg, "review-inline-degrade");
+    adapter.client_mut().set_viewer("review-agent");
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change.clone(),
+            head: head.clone(),
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    adapter.client_mut().refuse_next(
+        "publish_review",
+        "Validation Failed: line must be part of the diff",
+    );
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Applied);
+    let reviews = adapter
+        .client_mut()
+        .reviews(&repo(), &change.change_request)
+        .unwrap();
+    assert_eq!(reviews.len(), 1, "one body-only degraded review posts");
+    let degraded = workloop_core::publication::degraded_review_body(
+        "summary body",
+        std::slice::from_ref(&comment),
+    );
+    assert_eq!(reviews[0].body, degraded);
+    assert!(
+        reviews[0]
+            .body
+            .contains("Findings not posted inline (host rejected the inline anchors):")
+    );
+    assert!(reviews[0].body.contains("finding body"));
+    assert_eq!(
+        adapter
+            .client()
+            .stored_review_comments(&reviews[0].review_id),
+        Some(&[][..]),
+        "the degraded retry attaches no inline comments"
+    );
+    match &intent_status_effects(&store, &action_id)[..] {
+        [
+            NormalizedEffectFact::ReviewPublished {
+                body_digest,
+                comments_digest,
+                comments_degraded,
+                ..
+            },
+        ] => {
+            assert!(*comments_degraded);
+            assert_eq!(*comments_digest, None);
+            let expected = sha256_hex(
+                "review-v1",
+                &canonical_json(&serde_json::json!({ "body": degraded })),
+            );
+            assert_eq!(*body_digest, expected);
+        }
+        other => panic!("degraded review receipt missing ReviewPublished: {other:?}"),
+    }
+    assert_eq!(
+        adapter
+            .client()
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with("publish_review_feedback:"))
+            .count(),
+        1,
+        "the refused first call had no effect; only the degraded retry wrote"
+    );
+
+    // The degraded body is also identifiable from the listing: a lost
+    // response reconciles applied with comments_degraded=true and no
+    // second write.
+    let (work2, change2, head2) = push_and_open(&mut adapter, &store, &cfg, "review-degraded-list");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change2.change_request.as_str(),
+        "rv-degraded",
+        &head2.object,
+        "review-agent",
+        &degraded,
+    );
+    let writes_before = adapter.client().writes().len();
+    let reconcile_id = insert_intent_as(
+        &store,
+        &work2,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change2,
+            head: head2,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    adapter.apply_outbox(&store, &cfg, NOW + 10).unwrap();
+    assert_eq!(
+        intent_status(&store, &reconcile_id),
+        HostActionStatus::Applied
+    );
+    assert_eq!(adapter.client().writes().len(), writes_before);
+    assert!(matches!(
+        &intent_status_effects(&store, &reconcile_id)[..],
+        [NormalizedEffectFact::ReviewPublished {
+            comments_degraded: true,
+            ..
+        }]
+    ));
+}
+
+/// #904 shadow-verdict round: the receipt's comments digest is derived
+/// from the inline comments actually observed on the remote review —
+/// never recomputed from the intent payload. A body/head/author match
+/// whose observed comments are missing or different never settles.
+#[test]
+fn review_receipt_comments_digest_observes_remote_inline_comments_and_rejects_mismatch() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let expected_digest =
+        workloop_core::publication::review_comments_digest(std::slice::from_ref(&comment));
+
+    // Post-write path: the adapter reads the posted review's findings back
+    // and binds the observed digest.
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-observed-post");
+    adapter.client_mut().set_viewer("review-agent");
+    let post_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change.clone(),
+            head: head.clone(),
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(intent_status(&store, &post_id), HostActionStatus::Applied);
+    match &intent_status_effects(&store, &post_id)[..] {
+        [
+            NormalizedEffectFact::ReviewPublished {
+                comments_digest,
+                comments_degraded,
+                ..
+            },
+        ] => {
+            assert!(!*comments_degraded);
+            assert_eq!(comments_digest.as_deref(), Some(expected_digest.as_str()));
+        }
+        other => panic!("observed review receipt missing ReviewPublished: {other:?}"),
+    }
+
+    // Lost-response reconcile path observes the same comments and binds
+    // the same digest.
+    let (work2, change2, head2) = push_and_open(&mut adapter, &store, &cfg, "review-observed-lost");
+    adapter.client_mut().set_viewer("review-agent");
+    let lost_id = insert_intent_as(
+        &store,
+        &work2,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change2,
+            head: head2,
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    adapter.client_mut().lose_response("publish_review");
+    adapter.apply_outbox(&store, &cfg, NOW + 10).unwrap();
+    assert!(matches!(
+        intent_status(&store, &lost_id),
+        HostActionStatus::Unknown { .. }
+    ));
+    let resolved = adapter
+        .reconcile_outstanding(&store, &cfg, NOW + 20)
+        .unwrap();
+    assert_eq!(resolved, vec![lost_id.clone()]);
+    match &intent_status_effects(&store, &lost_id)[..] {
+        [
+            NormalizedEffectFact::ReviewPublished {
+                comments_digest,
+                comments_degraded,
+                ..
+            },
+        ] => {
+            assert!(!*comments_degraded);
+            assert_eq!(comments_digest.as_deref(), Some(expected_digest.as_str()));
+        }
+        other => panic!("reconciled review receipt missing ReviewPublished: {other:?}"),
+    }
+
+    // A same-actor, same-body, bound-head review whose observed inline
+    // comments are missing never settles the intent and authorizes no
+    // second write.
+    let (work3, change3, head3) = push_and_open(&mut adapter, &store, &cfg, "review-observed-miss");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change3.change_request.as_str(),
+        "rv-no-comments",
+        &head3.object,
+        "review-agent",
+        "summary body",
+    );
+    let mismatch_id = insert_intent_as(
+        &store,
+        &work3,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change3,
+            head: head3,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW + 30).unwrap();
+    assert_eq!(
+        intent_status(&store, &mismatch_id),
+        HostActionStatus::Pending,
+        "a body-identical review with missing inline comments never settles"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "an indeterminate comment observation authorizes no blind second write"
+    );
+}
+
+/// #904 shadow-verdict review round: when the degraded body-only retry
+/// is also refused, the vehicle settles a definite `failed` receipt
+/// with both refusal reasons — never `unknown`, never a second write.
+#[test]
+fn a_refused_degraded_retry_fails_with_combined_reason_and_never_settles() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) =
+        push_and_open(&mut adapter, &store, &cfg, "review-degrade-refused");
+    adapter.client_mut().set_viewer("review-agent");
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let change_id = change.change_request.as_str().to_string();
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    adapter.client_mut().refuse_next(
+        "publish_review",
+        "Validation Failed: line must be part of the diff",
+    );
+    adapter.client_mut().fail_after(
+        "publish_review",
+        1,
+        ApiError::Refused {
+            reason: "second refusal".into(),
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Failed {
+            reason: "Validation Failed: line must be part of the diff; degraded body-only retry refused: second refusal".into()
+        },
+        "a second definite refusal is Failed, never Unknown"
+    );
+    assert_eq!(adapter.client().writes().len(), writes_before);
+    assert!(
+        adapter
+            .client_mut()
+            .reviews(&repo(), &ChangeRequestId::trusted(&change_id))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// #904 shadow-verdict review on af0d2e2cd3: post-write verification
+/// observes the posted review's inline comments even when the intent's
+/// payload is empty, so a review that actually carries inline comments
+/// never settles `applied` with `comments_digest: None`.
+#[test]
+fn empty_payload_review_receipt_observes_extra_remote_inline_comments() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-empty-extra");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter
+        .client_mut()
+        .tamper_next_published_review_comments(vec![
+            workloop_core::publication::InlineReviewComment {
+                path: "src/a.rs".into(),
+                line: 12,
+                body: "unexpected inline comment".into(),
+            },
+        ]);
+    let id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: Vec::new(),
+        },
+    );
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert!(
+        matches!(intent_status(&store, &id), HostActionStatus::Unknown { .. }),
+        "an empty-payload intent whose posted review carries inline comments stays Unknown"
+    );
+    assert_eq!(
+        adapter
+            .client()
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with("publish_review_feedback:"))
+            .count(),
+        1,
+        "only the single review POST happened"
+    );
+}
+
+/// #904 shadow-verdict review round: observed inline comments that are
+/// mutated or carry an extra entry never settle either the reconcile or
+/// post-write path.
+#[test]
+fn review_receipt_rejects_mutated_and_extra_observed_inline_comments() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+
+    // Reconcile: same review id carries a mutated body at the anchor.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-observed-mutated");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-mutated",
+        &head.object,
+        "review-agent",
+        "summary body",
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-mutated",
+        &head.object,
+        "src/a.rs",
+        12,
+        "mutated body",
+    );
+    let mutated_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &mutated_id),
+        HostActionStatus::Pending
+    );
+    assert_eq!(adapter.client().writes().len(), writes_before);
+
+    // Reconcile: the review carries the expected comment plus an extra one.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-observed-extra");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-extra",
+        &head.object,
+        "review-agent",
+        "summary body",
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-extra",
+        &head.object,
+        "src/a.rs",
+        12,
+        "finding body",
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-extra",
+        &head.object,
+        "src/b.rs",
+        20,
+        "extra body",
+    );
+    let extra_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW + 10).unwrap();
+    assert_eq!(intent_status(&store, &extra_id), HostActionStatus::Pending);
+    assert_eq!(adapter.client().writes().len(), writes_before);
+
+    // Post-write: the review POST succeeds but the host stores a mutated
+    // observed comment — the receipt stays Unknown, not Applied.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-observed-tamper");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter
+        .client_mut()
+        .tamper_next_published_review_comments(vec![
+            workloop_core::publication::InlineReviewComment {
+                path: "src/a.rs".into(),
+                line: 12,
+                body: "mutated body".into(),
+            },
+        ]);
+    let tamper_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    adapter.apply_outbox(&store, &cfg, NOW + 20).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &tamper_id),
+            HostActionStatus::Unknown { .. }
+        ),
+        "a post-write observed-comment mismatch stays Unknown"
+    );
+    assert_eq!(
+        adapter
+            .client()
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with("publish_review_feedback:"))
+            .count(),
+        1,
+        "only the tamper path published one review POST"
+    );
+}
+
+/// #904 shadow-verdict round 2: a head move between the refused inline
+/// POST and the degraded body-only retry aborts the retry with the
+/// fresh ChangeHead instead of posting on the superseded revision.
+#[test]
+fn a_degraded_retry_aborts_when_head_moves_after_inline_refusal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) =
+        push_and_open(&mut adapter, &store, &cfg, "review-degrade-headmove");
+    adapter.client_mut().set_viewer("review-agent");
+    let change_id = change.change_request.as_str().to_string();
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    adapter.client_mut().refuse_next(
+        "publish_review",
+        "Validation Failed: line must be part of the diff",
+    );
+    adapter
+        .client_mut()
+        .move_head_after_next_publish_refusal("head-2");
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Failed {
+            reason: "expected head moved".into()
+        },
+        "the degraded retry re-reads the head and aborts when it moved"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "no degraded retry write lands on the moved head"
+    );
+    assert!(
+        adapter
+            .client_mut()
+            .reviews(&repo(), &ChangeRequestId::trusted(&change_id))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(observations(&store, &work_id).iter().any(|o| matches!(
+        &o.fact,
+        ObservationFact::ChangeHead { change: seen, head }
+            if seen.change_request.as_str() == change_id && head.object == "head-2"
+    )));
+}
+
+/// #904 shadow-verdict round 2: the observed-comment read itself is
+/// fail-closed; replies on the review thread do not count as extra
+/// observed comments; a degraded review carrying a stray inline comment
+/// never settles.
+#[test]
+fn review_receipt_observed_read_failure_and_stray_degraded_comment_never_settle() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let inline_intent =
+        |change: ChangeRequestRef, head: CommitRevision| HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        };
+
+    // Post-write findings read refused: the review POST landed, but the
+    // receipt stays Unknown because the observed comments are unproven.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "observed-read-refused");
+    adapter.client_mut().set_viewer("review-agent");
+    let refused_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        inline_intent(change, head),
+    );
+    adapter
+        .client_mut()
+        .refuse_next("review_findings", "FORBIDDEN");
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &refused_id),
+            HostActionStatus::Unknown { .. }
+        ),
+        "a refused observed-comments read keeps the receipt Unknown"
+    );
+    assert_eq!(adapter.client().writes().len(), writes_before + 1);
+
+    // Post-write findings read lost/unknown: same fail-closed result.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "observed-read-lost");
+    adapter.client_mut().set_viewer("review-agent");
+    let lost_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        inline_intent(change, head),
+    );
+    adapter.client_mut().lose_response("review_findings");
+    adapter.apply_outbox(&store, &cfg, NOW + 10).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &lost_id),
+            HostActionStatus::Unknown { .. }
+        ),
+        "an unknown observed-comments read keeps the receipt Unknown"
+    );
+
+    // A human reply on the review thread is not an extra observed
+    // comment: reconcile still adopts the review with the expected one.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "observed-thread-reply");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-reply",
+        &head.object,
+        "review-agent",
+        "summary body",
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-reply",
+        &head.object,
+        "src/a.rs",
+        12,
+        "finding body",
+    );
+    adapter.client_mut().seed_review_reply_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-reply",
+        &head.object,
+        "src/a.rs",
+        12,
+        "reply from reviewer",
+    );
+    let reply_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        inline_intent(change, head),
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW + 20).unwrap();
+    assert_eq!(intent_status(&store, &reply_id), HostActionStatus::Applied);
+    assert_eq!(adapter.client().writes().len(), writes_before);
+
+    // A degraded body carrying a stray inline comment is not a degraded
+    // delivery: reconcile stays indeterminate and issues no second write.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "degraded-stray");
+    adapter.client_mut().set_viewer("review-agent");
+    let degraded = workloop_core::publication::degraded_review_body(
+        "summary body",
+        std::slice::from_ref(&comment),
+    );
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-stray",
+        &head.object,
+        "review-agent",
+        &degraded,
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-stray",
+        &head.object,
+        "src/a.rs",
+        12,
+        "finding body",
+    );
+    let stray_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        inline_intent(change, head),
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW + 30).unwrap();
+    assert_eq!(intent_status(&store, &stray_id), HostActionStatus::Pending);
+    assert_eq!(adapter.client().writes().len(), writes_before);
+}
+
 /// The lost-response reconcile for review feedback: `publish_review`
 /// landed but its response died — the intent stays `unknown` until
 /// the listing read finds the review bound to the recorded head and
@@ -2833,6 +3690,7 @@ fn a_lost_review_response_reconciles_from_the_listing() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.client_mut().lose_response("publish_review");
@@ -2893,6 +3751,7 @@ fn review_feedback_reconcile_identifies_by_body_and_head() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -2923,6 +3782,7 @@ fn review_feedback_reconcile_identifies_by_body_and_head() {
             change: change2.clone(),
             head: head2,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -3133,6 +3993,7 @@ fn foreign_authored_review_never_settles_a_review_intent() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     let writes_before = adapter.client().writes().len();
@@ -3199,6 +4060,7 @@ fn foreign_authored_review_never_settles_a_review_intent() {
             change: change2,
             head: head2,
             body: "own feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW + 20).unwrap();
@@ -3286,6 +4148,7 @@ fn unattributable_review_author_is_indeterminate_not_present() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     let writes_before = adapter.client().writes().len();
@@ -3390,6 +4253,7 @@ fn foreign_attributed_effect_reconcile_appends_no_duplicate_receipt() {
             change,
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -3751,6 +4615,7 @@ fn definite_read_refusals_cover_all_actions_and_bounded_reconcile() {
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.client_mut().refuse_next("reviews", "FORBIDDEN");
@@ -4313,6 +5178,7 @@ fn indeterminate_reconcile_never_overwrites_attribution_verdict() {
             change,
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -4379,6 +5245,7 @@ fn post_write_readbacks_bind_host_reported_attribution() {
             change,
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -4511,6 +5378,7 @@ fn malformed_write_responses_record_unknown() {
             change,
             head,
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();
@@ -5675,6 +6543,916 @@ fn a_new_heads_review_inherits_no_finding_from_a_previous_head() {
     );
 }
 
+/// #903 shadow-review round 2: when the remote stream holds only
+/// taisan's own verdict-publication reviews from a prior head and the
+/// current head has no independent review, the poll still records the
+/// complete-empty stream round for the current head (the exclusion of
+/// own reviews must not suppress the empty-stream branch).
+#[test]
+fn own_verdict_review_on_a_prior_head_records_the_empty_stream_round_for_the_new_head() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "prior-own-review");
+    let eid = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .map(|e| e.id))
+        })
+        .unwrap()
+        .unwrap();
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &work_id,
+                &eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: DiffTarget {
+                        change: change.clone(),
+                        head: head.clone(),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-genuine".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-1".into(),
+                        content_digest: None,
+                        severity: None,
+                        position: None,
+                        thread_id: None,
+                        summary: Some("prior finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+
+    // A new head arrives with no independent review on it: the remote
+    // stream contains only the prior head's own verdict-publication
+    // review.
+    adapter
+        .client_mut()
+        .set_pull_head(&repo(), change.change_request.as_str(), "head-2");
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+
+    let recorded = observations(&store, &work_id);
+    assert!(
+        recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                target,
+                completeness: Completeness::Complete,
+                occurrences,
+                source,
+                ..
+            } if target.head.object == "head-2"
+                && occurrences.is_empty()
+                && source == "github.reviews"
+        )),
+        "the current head records its complete-empty stream round"
+    );
+    let rounds = store.transact(|tx| tx.rounds_for_work(&work_id)).unwrap();
+    let current = rounds
+        .iter()
+        .find(|round| round.target.head.object == "head-2")
+        .expect("the empty stream seals a round for the new head");
+    assert_eq!(current.completeness, "complete");
+    assert!(
+        store
+            .transact(|tx| tx.occurrences(&current.id))
+            .unwrap()
+            .is_empty(),
+        "the current-head round is the complete-empty round"
+    );
+}
+
+/// #903 shadow-review finding: own-verdict suppression is scoped to
+/// the Work in the implementation, not global to the change. A terminal
+/// Work's recorded publication on the same head is still taisan's own
+/// artifact and never becomes independent review evidence, but when a
+/// new Work is re-adopted on that head it must still record and seal the
+/// complete-empty stream round for its current target instead of
+/// returning early on the prior Work's own review.
+#[test]
+fn a_readopted_work_records_the_empty_stream_round_past_a_prior_works_own_verdict_review() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    adapter.client_mut().set_host_instance("test-host");
+    adapter.client_mut().set_viewer("pub-agent");
+    let head = rev(&hex40('a'));
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "feat-adopted", &head.object);
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "main", &hex40('b'));
+    let pull = adapter
+        .client_mut()
+        .open_pull(&repo(), "feat-adopted", "main", "t", "b")
+        .unwrap();
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted(pull.id.clone()),
+        display_number: Some(pull.display_number),
+    };
+    let adopt = |key: &str| -> (WorkId, ExecutionId) {
+        let d = handle_command(
+            &store,
+            &cfg,
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: key.into(),
+                body: CommandBody::Adopt {
+                    intent: "converge the existing change".into(),
+                    sources: vec![],
+                    constraints: vec![],
+                    verification_argv: vec![],
+                    verification_writable_paths: vec![],
+                    invariant_set: None,
+                    binding: Box::new(AdoptBinding {
+                        change: change.clone(),
+                        source_branch: "feat-adopted".into(),
+                        target_branch: "main".into(),
+                        head: head.clone(),
+                        base: rev(&hex40('b')),
+                    }),
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        let CommandDecision::Accepted {
+            work_id,
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } = d
+        else {
+            panic!("adopt {key}: {d:?}")
+        };
+        (work_id.unwrap(), execution_id)
+    };
+    // The terminal Work's findings verdict committed a publication on
+    // this head.
+    let (old_work, old_eid) = adopt("k-adopt-old-own-verdict");
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &old_work,
+                &old_eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: DiffTarget {
+                        change: change.clone(),
+                        head: head.clone(),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-old".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-old".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:1".into()),
+                        thread_id: None,
+                        summary: Some("old finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&old_work))
+        .unwrap()
+        .remove(0);
+    finish_execution(&store, &old_eid);
+    // The new Work is re-adopted on the same head, beside the terminal
+    // Work's surviving binding.
+    let (new_work, _new_eid) = adopt("k-adopt-new-own-verdict");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+
+    let recorded = observations(&store, &new_work);
+    assert!(
+        recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                target,
+                completeness: Completeness::Complete,
+                occurrences,
+                source,
+                ..
+            } if target.head.object == head.object
+                && occurrences.is_empty()
+                && source == "github.reviews"
+        )),
+        "the re-adopted Work records its complete-empty stream round"
+    );
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source_revision: Some(id),
+                ..
+            } if id == "rv-publication"
+        )),
+        "the prior Work's own verdict review stays excluded as review evidence"
+    );
+    let rounds = store.transact(|tx| tx.rounds_for_work(&new_work)).unwrap();
+    let current = rounds
+        .iter()
+        .find(|round| round.target.head.object == head.object)
+        .expect("the empty stream seals a round for the re-adopted Work");
+    assert_eq!(current.completeness, "complete");
+    assert!(
+        store
+            .transact(|tx| tx.occurrences(&current.id))
+            .unwrap()
+            .is_empty(),
+        "the re-adopted Work's current-head round is the complete-empty round"
+    );
+}
+
+/// #903 shadow-review finding: a recorded publication is matched to
+/// its posting actor through the owning Work's frozen review binding,
+/// not the current Work's actor. After a documented review-actor
+/// replacement, a Work re-adopted on the same head as a terminal Work
+/// still excludes the old Work's own verdict review as an artifact and
+/// records/seals its complete-empty stream round under the new actor.
+#[test]
+fn a_readopted_work_records_the_empty_stream_round_after_a_review_actor_replacement() {
+    let old_actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("old-reviewer[bot]"),
+    };
+    let new_actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("new-reviewer[bot]"),
+    };
+    let mut cfg_old = config();
+    cfg_old.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: old_actor.clone(),
+        credential_ref: CredentialRef::trusted("cred-old-review"),
+    });
+    let mut cfg_new = config();
+    cfg_new.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: new_actor,
+        credential_ref: CredentialRef::trusted("cred-new-review"),
+    });
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    adapter.client_mut().set_host_instance("test-host");
+    adapter.client_mut().set_viewer("pub-agent");
+    let head = rev(&hex40('a'));
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "feat-adopted", &head.object);
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "main", &hex40('b'));
+    let pull = adapter
+        .client_mut()
+        .open_pull(&repo(), "feat-adopted", "main", "t", "b")
+        .unwrap();
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted(pull.id.clone()),
+        display_number: Some(pull.display_number),
+    };
+    let adopt = |cfg: &WorkloopConfig, key: &str| -> (WorkId, ExecutionId) {
+        let d = handle_command(
+            &store,
+            cfg,
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: key.into(),
+                body: CommandBody::Adopt {
+                    intent: "converge the existing change".into(),
+                    sources: vec![],
+                    constraints: vec![],
+                    verification_argv: vec![],
+                    verification_writable_paths: vec![],
+                    invariant_set: None,
+                    binding: Box::new(AdoptBinding {
+                        change: change.clone(),
+                        source_branch: "feat-adopted".into(),
+                        target_branch: "main".into(),
+                        head: head.clone(),
+                        base: rev(&hex40('b')),
+                    }),
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        let CommandDecision::Accepted {
+            work_id,
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } = d
+        else {
+            panic!("adopt {key}: {d:?}")
+        };
+        (work_id.unwrap(), execution_id)
+    };
+    let (old_work, old_eid) = adopt(&cfg_old, "k-adopt-old-actor");
+    adapter
+        .ingest(
+            &store,
+            &cfg_old,
+            obs(
+                &old_work,
+                &old_eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: DiffTarget {
+                        change: change.clone(),
+                        head: head.clone(),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: old_actor.actor.as_str().into(),
+                    source_revision: Some("rv-old".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-old".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:1".into()),
+                        thread_id: None,
+                        summary: Some("old finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&old_work))
+        .unwrap()
+        .remove(0);
+    finish_execution(&store, &old_eid);
+    let (new_work, _new_eid) = adopt(&cfg_new, "k-adopt-new-actor");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        old_actor.actor.as_str(),
+        &publication.body,
+    );
+
+    adapter
+        .refresh_change(&store, &cfg_new, &change, NOW + 10)
+        .unwrap();
+
+    let recorded = observations(&store, &new_work);
+    assert!(
+        recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                target,
+                completeness: Completeness::Complete,
+                occurrences,
+                source,
+                ..
+            } if target.head.object == head.object
+                && occurrences.is_empty()
+                && source == "github.reviews"
+        )),
+        "the re-adopted Work records its complete-empty stream round"
+    );
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source_revision: Some(id),
+                ..
+            } if id == "rv-publication"
+        )),
+        "the old Work's verdict review is excluded despite the actor replacement"
+    );
+    let rounds = store.transact(|tx| tx.rounds_for_work(&new_work)).unwrap();
+    let current = rounds
+        .iter()
+        .find(|round| round.target.head.object == head.object)
+        .expect("the empty stream seals a round for the re-adopted Work");
+    assert_eq!(current.completeness, "complete");
+    assert!(
+        store
+            .transact(|tx| tx.occurrences(&current.id))
+            .unwrap()
+            .is_empty(),
+        "the re-adopted Work's current-head round is the complete-empty round"
+    );
+}
+
+/// #903 shadow-review FIND-003: taisan's own posted verdict review is
+/// never ingested as review evidence. The production review poll reads
+/// every remote review; a review authored by the bound review actor
+/// whose exact body and commit match a recorded publication obligation
+/// is taisan's own artifact, not an independent review — letting it
+/// through would seal a clean empty round from the findings-free review
+/// body and could supersede an inconclusive/findings verdict.
+#[test]
+fn own_verdict_publication_review_is_never_ingested_as_review_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "self-ingest");
+    let eid = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .map(|e| e.id))
+        })
+        .unwrap()
+        .unwrap();
+    let target = DiffTarget {
+        change: change.clone(),
+        head: head.clone(),
+        base: None,
+        target_revision: None,
+    };
+    // A genuine review fact seals a findings round and commits a
+    // publication obligation for this exact head.
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &work_id,
+                &eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: target.clone(),
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-genuine".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-1".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:1".into()),
+                        thread_id: None,
+                        summary: Some("real finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        publication.verdict,
+        workloop_core::publication::PublicationVerdict::Findings
+    );
+    let round_before = store
+        .transact(|tx| tx.latest_round(&work_id))
+        .unwrap()
+        .expect("findings round sealed")
+        .set_digest;
+    // The remote now carries taisan's own posted verdict review: exact
+    // recorded body, bound head, bound review actor.
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+    let publications_before = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .len();
+
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+
+    let recorded = observations(&store, &work_id);
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source,
+                source_revision: Some(id),
+                ..
+            } if source == "review-agent" && id == "rv-publication"
+        )),
+        "taisan's own posted verdict review must not become review evidence"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.latest_round(&work_id))
+            .unwrap()
+            .expect("round remains")
+            .set_digest,
+        round_before,
+        "the own verdict review cannot seal a new clean pass round"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.publications_for_work(&work_id))
+            .unwrap()
+            .len(),
+        publications_before,
+        "no pass publication supersedes the findings obligation"
+    );
+
+    // A genuine review by the same actor with a different body is still
+    // ingested: the exclusion keys on the recorded publication body.
+    adapter.client_mut().seed_changes_requested_review(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-real",
+        &head.object,
+        "review-agent",
+        "real reviewer findings",
+    );
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 20)
+        .unwrap();
+    let recorded = observations(&store, &work_id);
+    assert!(
+        recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source_revision: Some(id),
+                ..
+            } if id == "rv-real"
+        )),
+        "a genuine review by the same actor remains review evidence"
+    );
+}
+
+/// #904 — inline comments attached to taisan's own verdict-publication
+/// review are part of that artifact, never independent review
+/// findings: a poll that also sees an independent review must filter
+/// the own review's inline comments out of the ingested occurrence set.
+#[test]
+fn own_verdict_publication_inline_comments_are_not_ingested_as_review_findings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "self-inline-ingest");
+    let eid = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .map(|e| e.id))
+        })
+        .unwrap()
+        .unwrap();
+    let target = DiffTarget {
+        change: change.clone(),
+        head: head.clone(),
+        base: None,
+        target_revision: None,
+    };
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &work_id,
+                &eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: target.clone(),
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-genuine".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-1".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:1".into()),
+                        thread_id: None,
+                        summary: Some("real finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    assert_eq!(publication.inline_comments.len(), 1);
+    let own_comment_body = publication.inline_comments[0].body.clone();
+
+    // The remote holds taisan's own verdict review (summary body and
+    // its attached inline comment) plus a genuine independent review on
+    // the same head.
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+    adapter.client_mut().seed_review_finding(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        &own_comment_body,
+    );
+    adapter.client_mut().seed_review_reply_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "src/a.rs",
+        1,
+        "human reply on own artifact",
+    );
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-real",
+        &head.object,
+        "review-agent",
+        "independent review",
+    );
+    adapter.client_mut().seed_review_finding(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-real",
+        &head.object,
+        "real independent finding",
+    );
+
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+    let recorded = observations(&store, &work_id);
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source_revision: Some(id),
+                ..
+            } if id == "rv-publication"
+        )),
+        "taisan's own verdict review is never a review fact"
+    );
+    let real = recorded
+        .iter()
+        .find_map(|o| match &o.fact {
+            ObservationFact::Review {
+                source_revision: Some(id),
+                occurrences,
+                ..
+            } if id == "rv-real" => Some(occurrences),
+            _ => None,
+        })
+        .expect("independent review fact");
+    assert!(
+        !real
+            .iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some(own_comment_body.as_str())),
+        "own verdict inline comments must not enter the occurrence set"
+    );
+    assert!(
+        real.iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some("real independent finding")),
+        "an independent review's findings are still ingested"
+    );
+    assert!(
+        real.iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some("human reply on own artifact")),
+        "replies attached to taisan's own review remain independent review evidence"
+    );
+}
+
+/// #904 shadow-review round on `d874a66c99ff`: a reply on taisan's own
+/// verdict-publication review thread is independent review evidence even
+/// when that own review is the only review on the current head — the poll
+/// records it instead of taking the own-artifact early return.
+#[test]
+fn own_verdict_publication_reply_alone_is_ingested_as_review_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "self-reply-ingest");
+    let eid = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .map(|e| e.id))
+        })
+        .unwrap()
+        .unwrap();
+    let target = DiffTarget {
+        change: change.clone(),
+        head: head.clone(),
+        base: None,
+        target_revision: None,
+    };
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &work_id,
+                &eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: target.clone(),
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-genuine".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-1".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:1".into()),
+                        thread_id: None,
+                        summary: Some("real finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    let own_comment_body = publication.inline_comments[0].body.clone();
+
+    // The only review on the head is taisan's own publication review,
+    // carrying its top-level inline comment and a human reply on that
+    // thread.
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "src/a.rs",
+        1,
+        &own_comment_body,
+    );
+    adapter.client_mut().seed_review_reply_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "src/a.rs",
+        1,
+        "human reply on own artifact",
+    );
+
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+    let recorded = observations(&store, &work_id);
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source_revision: Some(id),
+                ..
+            } if id == "rv-publication"
+        )),
+        "taisan's own verdict review is never a review fact"
+    );
+    let stream = recorded
+        .iter()
+        .find_map(|o| match &o.fact {
+            ObservationFact::Review {
+                target,
+                completeness: Completeness::Complete,
+                occurrences,
+                source,
+                ..
+            } if target.head.object == head.object && source == "github.reviews" => {
+                Some(occurrences)
+            }
+            _ => None,
+        })
+        .expect("reply-only review fact on the current head");
+    assert!(
+        stream
+            .iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some("human reply on own artifact")),
+        "a reply on an own verdict review thread is ingested as review evidence"
+    );
+    assert!(
+        !stream
+            .iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some(own_comment_body.as_str())),
+        "the own verdict inline comment stays excluded"
+    );
+}
+
 #[test]
 fn an_empty_review_stream_seals_a_complete_round_and_passes_the_review_lane() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -6438,5 +8216,124 @@ fn an_upsert_comment_already_current_writes_nothing_and_records_no_write() {
             .any(|a| a.starts_with("upsert_comment:")),
         "a no-op upsert records no host write: {:?}",
         adapter.applied()
+    );
+}
+
+/// #902 — an identical leading-marker shadow-status body is a no-op
+/// even when the stored comment carries the transport's trailing copy
+/// of the same marker: `logical_comment_body` strips only the tail.
+#[test]
+fn a_shadow_status_upsert_with_identical_leading_marker_body_writes_nothing() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, opened_head) = push_and_open(&mut adapter, &store, &config, "shadowcur");
+    let body = "<!-- shadow-status -->\n<!-- shadow-status {\"current_head\":\"h1\"} -->\n🤖 **Shadow review status** — head `h1` · updated 2023-11-14T22:13:20Z\n\n**✅ No open findings**\nNo open findings are recorded at this head.\n\nNext: nothing to chase — any later finding appears in a fresh verdict.\n\n| Severity | Finding | Thread |\n|---|---|---|\n| — | (none open at last verdict) | — |\n\n<sub>verdict `—` · snapshot `—` · latest evidence head `h1`</sub>";
+    adapter.client_mut().seed_comment(
+        &repo(),
+        change.change_request.as_str(),
+        "shadow-status",
+        &format!("{body}\n\n<!-- shadow-status -->"),
+        "pub-agent",
+    );
+
+    let upsert = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change.clone(),
+            expected_head: opened_head,
+            marker: "shadow-status".into(),
+            body: body.into(),
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(intent_status(&store, &upsert), HostActionStatus::Applied);
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "the current stored body needs no write: {:?}",
+        adapter.client().writes()
+    );
+    assert!(
+        !adapter
+            .applied()
+            .iter()
+            .any(|a| a.starts_with("upsert_comment:")),
+        "a no-op upsert records no host write: {:?}",
+        adapter.applied()
+    );
+    let comments = adapter
+        .client_mut()
+        .issue_comments(&repo(), &change.change_request)
+        .unwrap();
+    assert_eq!(comments.len(), 1);
+}
+
+/// #902 — the hermes shadow-status marker locates and patches the one
+/// status comment in place even though the logical body itself starts
+/// with `<!-- shadow-status -->` and the transport appends its own
+/// trailing copy of the same marker.
+#[test]
+fn a_shadow_status_upsert_keeps_one_marked_comment_across_states() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, opened_head) = push_and_open(&mut adapter, &store, &config, "shadowst");
+
+    let first_body = "<!-- shadow-status -->\n<!-- shadow-status {\"current_head\":\"h1\"} -->\n🤖 **Shadow review status** — head `h1` · updated 2023-11-14T22:13:20Z\n\n**⏳ Review in progress on this head**\nA review of `h1` is dispatched and has not concluded.\n\nNext: wait for the in-flight review — its verdict replaces this state.\n\n| Severity | Finding | Thread |\n|---|---|---|\n| — | (none open at last verdict) | — |\n\n<sub>verdict `—` · snapshot `—` · latest evidence head `h1`</sub>";
+    let second_body =
+        first_body.replace("⏳ Review in progress on this head", "✅ No open findings");
+
+    let first = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change.clone(),
+            expected_head: opened_head.clone(),
+            marker: "shadow-status".into(),
+            body: first_body.into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(intent_status(&store, &first), HostActionStatus::Applied);
+
+    let second = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change.clone(),
+            expected_head: opened_head,
+            marker: "shadow-status".into(),
+            body: second_body.clone(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(intent_status(&store, &second), HostActionStatus::Applied);
+
+    let comments = adapter
+        .client_mut()
+        .issue_comments(&repo(), &change.change_request)
+        .unwrap();
+    assert_eq!(
+        comments.len(),
+        1,
+        "one status comment, patched in place: {comments:?}"
+    );
+    assert!(comments[0].body.starts_with("<!-- shadow-status -->"));
+    assert!(comments[0].body.contains("**✅ No open findings**"));
+    assert!(comments[0].author == "pub-agent");
+    let status_writes: Vec<_> = adapter
+        .client()
+        .writes()
+        .iter()
+        .filter(|w| w.starts_with("upsert_comment:") || w.starts_with("post_comment:"))
+        .collect();
+    assert_eq!(
+        status_writes.len(),
+        2,
+        "one create + one patch, no duplicate create: {:?}",
+        adapter.client().writes()
     );
 }

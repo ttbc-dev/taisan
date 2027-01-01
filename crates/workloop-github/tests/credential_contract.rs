@@ -643,6 +643,7 @@ fn review_feedback_binds_the_configured_reviewer_app_identity() {
                 change: change(),
                 head: rev("head-1"),
                 body: body.into(),
+                inline_comments: Vec::new(),
             },
         )
     };
@@ -744,6 +745,7 @@ fn a_foreign_identity_receipt_records_reviewer_actor_mismatch() {
             change: change(),
             head: rev("head-1"),
             body: "ship it".into(),
+            inline_comments: Vec::new(),
         },
     );
 
@@ -766,6 +768,8 @@ fn a_foreign_identity_receipt_records_reviewer_actor_mismatch() {
                     review_id: "r-1".into(),
                     head: rev("head-1"),
                     body_digest: "digest".into(),
+                    comments_digest: None,
+                    comments_degraded: false,
                 }],
             },
             observed_unix_seconds: NOW,

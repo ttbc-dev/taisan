@@ -1146,7 +1146,8 @@ fn review_reports_findings() {
     git(&ws, &["commit", "--allow-empty", "-qm", "head-commit"]);
     let base = git(&ws, &["rev-parse", "HEAD~1"]);
     let head = git(&ws, &["rev-parse", "HEAD"]);
-    let block = "```taisan-result\n{\"findings\":[{\"key\":\"f-1\",\"summary\":\"off-by-one in loop\",\"severity\":\"medium\",\"position\":\"file.txt:1\"}]}\n```";
+    let capture = dir.join("prompt.txt");
+    let block = "```taisan-result\n{\"findings\":[{\"key\":\"f-1\",\"summary\":\"off-by-one in loop\",\"severity\":\"style\",\"position\":\"file.txt:1\"}]}\n```";
     let events = events_file(&dir, &format!("reviewed\n\n{block}"), json!({}));
     let req = request_json(
         "review",
@@ -1177,9 +1178,18 @@ fn review_reports_findings() {
         &request_path,
         &out_dir,
         &ws,
-        &[("FAKE_EVENTS", events.to_str().unwrap())],
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_PROMPT_CAPTURE", capture.to_str().unwrap()),
+        ],
     );
     assert!(out.status.success(), "{:?}", out.stderr);
+    let prompt = fs::read_to_string(&capture).unwrap();
+    assert!(
+        prompt.contains("\"severity\":\"bug|security|data|concurrency|style|docs|other\""),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("low|medium|high"), "{prompt}");
     let r = report(&out_dir);
     assert_eq!(r["status"], "negative");
     assert_eq!(r["reason"]["code"], "findings_reported");
@@ -1855,6 +1865,183 @@ fn fix_failed_evidence_output_is_fence_neutralized() {
     // does not — a run's failure summary lives at the end.
     assert!(prompt.contains("FORGED-MARKER-AT-TAIL"));
     assert!(!prompt.contains("HEAD-MARKER"));
+}
+
+#[test]
+fn fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail() {
+    let dir = tmp("fix-ev-identities");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let events = events_file(&dir, "fixed", json!({}));
+    let capture = dir.join("prompt.txt");
+    let req = request_json(
+        "fix",
+        json!({
+            "kind": "fix",
+            "goal": goal_ref(),
+            "issues": [],
+            "predecessor": {"artifact_id": "art-9", "manifest_digest": hex(0x14), "produced": hex(0x15)},
+            "origin": {
+                "kind": "prepublication",
+                "failed_evidence": [
+                    {"evidence_id": "ev-test", "kind": "verification", "digest": hex(0x19)},
+                    {"evidence_id": "ev-lint", "kind": "verification", "digest": hex(0x1a)},
+                    {"evidence_id": "ev-timeout", "kind": "verification", "digest": hex(0x1b)},
+                    {"evidence_id": "ev-long-lint", "kind": "verification", "digest": hex(0x1c)},
+                    {"evidence_id": "ev-remote-timeout", "kind": "verification", "digest": hex(0x1d)},
+                ],
+            },
+            "constraints": [],
+            "verification_argv": [["sh", "-c", "exit 0"]],
+        }),
+        &ws,
+        false,
+    );
+    let test_output = format!(
+        "not ok 2208 - the readiness deadline starts after the version probe, not at function entry (issue #249 review)\n{}\n# tests 3523\n# pass 3521\n# fail 2\n",
+        "noise line\n".repeat(1000)
+    );
+    let test_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-test",
+        "kind": "verification",
+        "requirement": "verification_argv[0]",
+        "argv": ["npm", "test"],
+        "produced": hex(0x15),
+        "result": "fail",
+        "output": test_output,
+    }));
+    let lint_output = format!(
+        "src/worker.ts(42,7): error TS6133: 'outDir' is declared but its value is never read.\n{}",
+        "noise line\n".repeat(1000)
+    );
+    let lint_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-lint",
+        "kind": "verification",
+        "requirement": "verification_argv[1]",
+        "argv": ["npm", "run", "lint"],
+        "produced": hex(0x15),
+        "result": "fail",
+        "output": lint_output,
+    }));
+    let timeout_output = format!(
+        "runner exceeded 5s\nnot ok 1 - timed out local failure\n{}\n# fail 1\n",
+        "noise line\n".repeat(1000)
+    );
+    let timeout_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-timeout",
+        "kind": "verification",
+        "requirement": "verification_argv[2]",
+        "argv": ["npm", "test"],
+        "produced": hex(0x15),
+        "result": "inconclusive",
+        "output": timeout_output,
+    }));
+    let long_lint_path = format!("src/{}/{}", "deep/".repeat(60), "worker.ts");
+    let long_lint_output = format!(
+        "{long_lint_path}(42,7): error TS6133: 'outDir' is declared but its value is never read.\n{}",
+        "noise line\n".repeat(1000)
+    );
+    let long_lint_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-long-lint",
+        "kind": "verification",
+        "requirement": "verification_argv[3]",
+        "argv": ["npm", "run", "lint"],
+        "produced": hex(0x15),
+        "result": "fail",
+        "output": long_lint_output,
+    }));
+    let remote_timeout_output = format!(
+        "runner exceeded 30000ms\nnot ok 1 - remote timeout failure\n{}\n# fail 1\n",
+        "noise line\n".repeat(1000)
+    );
+    let remote_timeout_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-remote-timeout",
+        "kind": "verification",
+        "requirement": "verification_argv[4]",
+        "argv": ["npm", "test"],
+        "produced": hex(0x15),
+        "result": "inconclusive",
+        "output": remote_timeout_output,
+    }));
+    let (request_path, _, out_dir) = dispatch(
+        "fix-ev-identities",
+        &req,
+        &[
+            ("goal.md", "Repair it.\n"),
+            (
+                "evidence-0.json",
+                std::str::from_utf8(&test_evidence).unwrap(),
+            ),
+            (
+                "evidence-1.json",
+                std::str::from_utf8(&lint_evidence).unwrap(),
+            ),
+            (
+                "evidence-2.json",
+                std::str::from_utf8(&timeout_evidence).unwrap(),
+            ),
+            (
+                "evidence-3.json",
+                std::str::from_utf8(&long_lint_evidence).unwrap(),
+            ),
+            (
+                "evidence-4.json",
+                std::str::from_utf8(&remote_timeout_evidence).unwrap(),
+            ),
+        ],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_COMMIT", "1"),
+            ("FAKE_PROMPT_CAPTURE", capture.to_str().unwrap()),
+        ],
+    );
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let r = report(&out_dir);
+    assert_eq!(r["status"], "success");
+    let prompt = fs::read_to_string(&capture).unwrap();
+    assert!(
+        prompt.contains("not ok 2208 - the readiness deadline starts after the version probe"),
+        "failing test identity reaches the fix prompt: {prompt}"
+    );
+    assert!(prompt.contains("# fail 2"), "{prompt}");
+    assert!(prompt.contains("failure identities:"), "{prompt}");
+    assert!(
+        prompt.contains("src/worker.ts(42,7): error TS6133"),
+        "lint diagnostic reaches the fix prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("runner exceeded 5s"),
+        "the local synthetic diagnostic reaches the fix prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("runner exceeded 30000ms"),
+        "the endpoint timeout diagnostic reaches the fix prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("error TS6133"),
+        "a long diagnostic's marker survives bounding into the fix prompt: {prompt}"
+    );
 }
 
 #[test]
@@ -3414,6 +3601,80 @@ fn a_remote_overwrite_of_tracked_content_stays_in_the_produced_commit() {
         git(&ws, &["show", "HEAD:artifact.json"]),
         "{\"format_version\":\"taisan.worker.artifact/1\",\"worker\":\"fake\",\"request_id\":\"x\",\"invocation_id\":\"x\",\"status\":\"success\",\"reason\":{},\"claimed_head\":null,\"claimed_checks\":[]}",
         "the produced slot entry is the runtime's own bytes, never a drop"
+    );
+}
+
+/// The runtime cannot launder tracked content into the debris class
+/// by *committing* its overwrite: post-run HEAD then carries
+/// manifest-shaped bytes at the slot, so a gate that re-reads HEAD
+/// would read debris, rewrite the slot, and have the sweep launder
+/// the overwrite into a silent `D` of tracked content. The custody
+/// classification is captured from the pre-run HEAD tree, so the
+/// committed overwrite stays in the produced commit as the runtime's
+/// own modification — and the collection's `Unfulfillable` collision
+/// verdict stands.
+#[test]
+fn a_committed_runtime_overwrite_never_strips_tracked_content() {
+    let dir = tmp("remote-committed-laundered-slot");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    fs::write(ws.join("artifact.json"), "real repository content\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-qm", "upstream ships artifact.json"]);
+    let base = git(&ws, &["rev-parse", "HEAD"]);
+
+    let events = events_file(
+        &dir,
+        "worked\n\n```taisan-result\n{\"notes\":\"done\"}\n```",
+        json!({}),
+    );
+    let req = request_json(
+        "coding",
+        json!({
+            "kind": "coding",
+            "goal": goal_ref(),
+            "issues": [],
+            "constraints": [],
+            "verification_argv": [],
+        }),
+        &ws,
+        false,
+    );
+    let (request_path, _, out_dir) =
+        dispatch("remote-committed-laundered", &req, &[("goal.md", "goal\n")]);
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_WRITE", "produced.txt"),
+            ("FAKE_WRITE_MANIFEST", "1"),
+            ("FAKE_COMMIT", "1"),
+            ("TAISAN_REMOTE_INVOCATION", "1"),
+        ],
+    );
+    assert!(out.status.success(), "run failed: {:?}", out.stderr);
+
+    assert_eq!(
+        git(&ws, &["diff", "--name-status", &base, "HEAD"]),
+        "M\tartifact.json\nA\tproduced.txt",
+        "the runtime's committed overwrite stays — a `D` would be laundered evidence"
+    );
+    assert_eq!(
+        git(&ws, &["show", "HEAD:artifact.json"]),
+        "{\"format_version\":\"taisan.worker.artifact/1\",\"worker\":\"fake\",\"request_id\":\"x\",\"invocation_id\":\"x\",\"status\":\"success\",\"reason\":{},\"claimed_head\":null,\"claimed_checks\":[]}",
+        "the produced slot entry is the runtime's own bytes, never a drop"
+    );
+    // The shim's write gate skipped: the workspace file is the
+    // runtime's bytes, and the member binds those same bytes — the
+    // collection refuses `Unfulfillable` with the produced slot present.
+    let workspace_slot = fs::read(ws.join("artifact.json")).unwrap();
+    assert_eq!(
+        fs::read(out_dir.join("artifact.json")).unwrap(),
+        workspace_slot,
+        "the member binds the workspace bytes, which the collection refuses Unfulfillable"
     );
 }
 

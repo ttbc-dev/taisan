@@ -240,6 +240,76 @@ fn scoped_observation_reads_match_the_full_scan_filter() {
         },
         NOW + 4,
     );
+    // An applied host-action receipt carries the change identity inside
+    // its normalized effect rather than a top-level change slot; the
+    // change-scoped read must still return it so receipt evidence is
+    // visible to the same durable lookup as direct observation slots.
+    insert_at(
+        &store,
+        &w1,
+        ObservationFact::HostActionResult {
+            action_id: "act-open".into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ChangeOpened {
+                change: change.clone(),
+                head: rev("h-1"),
+                source_branch: "work/sc-1".into(),
+                target_branch: "main".into(),
+            }],
+        },
+        NOW + 4,
+    );
+    // A non-applied receipt's effect is attempt evidence, never
+    // change-scoped fact evidence; the scoped read must exclude it.
+    insert_at(
+        &store,
+        &w1,
+        ObservationFact::HostActionResult {
+            action_id: "act-open-failed".into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Failed {
+                reason: "host refused the open".into(),
+            },
+            effects: vec![NormalizedEffectFact::ChangeOpened {
+                change: ChangeRequestRef {
+                    display_number: Some(42),
+                    ..change.clone()
+                },
+                head: rev("h-1"),
+                source_branch: "work/sc-1".into(),
+                target_branch: "main".into(),
+            }],
+        },
+        NOW + 11,
+    );
+    // An effect's nested `target.change` is not a separate change
+    // identity: the effect's own top-level `change` is authoritative,
+    // matching NormalizedEffectFact::change(). This row belongs to
+    // other_change and must not surface for `change` even though its
+    // target names `change`.
+    insert_at(
+        &store,
+        &w1,
+        ObservationFact::HostActionResult {
+            action_id: "act-thread".into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ThreadResolved {
+                change: other_change.clone(),
+                thread_id: "t-1".into(),
+                target: DiffTarget {
+                    change: change.clone(),
+                    head: rev("h-1"),
+                    base: None,
+                    target_revision: None,
+                },
+                observed: rev("h-1"),
+                relation: RefRelation::Equal,
+            }],
+        },
+        NOW + 12,
+    );
     // Facts the scoped read must NOT return: other changes, and kinds
     // carrying no change slot.
     insert_at(
@@ -297,7 +367,7 @@ fn scoped_observation_reads_match_the_full_scan_filter() {
         .unwrap()
         .into_iter()
         .filter(|o| {
-            o.fact.change().is_some_and(|c| {
+            o.fact.changes().iter().any(|c| {
                 c.change_request == change.change_request
                     && c.repository.repository == change.repository.repository
             })
@@ -310,7 +380,7 @@ fn scoped_observation_reads_match_the_full_scan_filter() {
     );
     // The pre-unification host spelling row is inside the scoped set —
     // the parsed fact's canonicalized comparison is what callers apply.
-    assert_eq!(scoped.len(), 5);
+    assert_eq!(scoped.len(), 6);
 
     // observations_of_kind == the full scan filtered on the kind tag.
     for kind in ["capability_report", "branch_state", "host_read", "review"] {

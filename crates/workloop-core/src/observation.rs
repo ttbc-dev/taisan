@@ -55,6 +55,13 @@ pub struct Observation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObservationFact {
+    /// Durable incremental Invocation lifecycle evidence (#888): the
+    /// bounded record the local supervisor and remote executor write at
+    /// meaningful transitions. Diagnostic evidence only — it never
+    /// satisfies a gate or replaces writer-stop proof.
+    InvocationLifecycle {
+        evidence: Box<crate::lifecycle_evidence::InvocationLifecycle>,
+    },
     ProcessState {
         invocation_id: InvocationId,
         process_identity: String,
@@ -197,23 +204,28 @@ pub enum ObservationFact {
         log: Option<WorkerReportEvidence>,
         /// The approved-set invariant ids this report's
         /// `invariant_items` claimed `violates` (#772): the durable,
-        /// enumerable identity of a judged violation — the scope an
+        /// enumerable identity of the claim — the scope an
         /// `invariant_override` decision discharges, item by item.
-        /// Claims only, parsed under the closed member grammar and
-        /// never resolving authority by themselves. Facts recorded
+        /// Claims only, parsed under the closed member grammar; a
+        /// violation substantiates only when its cited evidence refs
+        /// resolve (#871), so an unresolved claim also enumerates
+        /// under `inconclusive_ids` and invalid `conforms` refs
+        /// invalidate the report with both sets empty. Facts recorded
         /// before the member existed carry `[]` — an unenumerable
         /// violation is fail-closed: it can never be discharged.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         violated_ids: Vec<String>,
         /// The approved-set invariant ids this report settles as
         /// unproven evidence (#772, #793): every `inconclusive` claim,
-        /// plus every `violates` claim citing no `refs` — an
+        /// plus every `violates` claim citing no `refs` or whose
+        /// cited evidence refs do not resolve (#871) — an
         /// unsubstantiated violation is adjudicated inconclusive, so
         /// it enumerates under both sets and the substantiated
-        /// violation set is `violated_ids − inconclusive_ids`. A
-        /// discharged violation must consult them before releasing
-        /// the pending publish — an inconclusive item is settled
-        /// unproven evidence, never a pass.
+        /// violation set is `violated_ids − inconclusive_ids`. An
+        /// invalid `conforms` reference invalidates the whole report
+        /// instead. A discharged violation must consult them before
+        /// releasing the pending publish — an inconclusive item is
+        /// settled unproven evidence, never a pass.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inconclusive_ids: Vec<String>,
     },
@@ -457,6 +469,7 @@ impl ObservationFact {
     /// re-serializing the fact.
     pub fn kind_tag(&self) -> &'static str {
         match self {
+            Self::InvocationLifecycle { .. } => "invocation_lifecycle",
             Self::ProcessState { .. } => "process_state",
             Self::Artifact { .. } => "artifact",
             Self::LaunchRefused { .. } => "launch_refused",
@@ -511,6 +524,53 @@ impl ObservationFact {
             | Self::Assessment { target, .. } => Some(&target.change),
             Self::HostRead { subject, .. } => subject.change(),
             _ => None,
+        }
+    }
+
+    /// Every change-request identity the fact durably carries: the
+    /// direct change slot (see [`Self::change`]) plus each normalized
+    /// effect's change on an applied `HostActionResult` receipt (an
+    /// opened-change receipt names the PR inside `ChangeOpened`, not a
+    /// top-level slot). A failed, unsupported, unknown, or retired
+    /// receipt is evidence of an attempt, never a recorded change
+    /// identity. `display_number` is presentation metadata and takes
+    /// no part in equality.
+    pub fn changes(&self) -> Vec<&ChangeRequestRef> {
+        let mut changes = Vec::new();
+        if let Some(change) = self.change() {
+            changes.push(change);
+        }
+        if let Self::HostActionResult {
+            status: HostActionStatus::Applied,
+            effects,
+            ..
+        } = self
+        {
+            changes.extend(effects.iter().filter_map(NormalizedEffectFact::change));
+        }
+        changes
+    }
+
+    /// Whether the fact carries `change` in any change slot or applied
+    /// host-action effect.
+    pub fn carries_change(&self, change: &ChangeRequestRef) -> bool {
+        self.changes().contains(&change)
+    }
+}
+
+impl NormalizedEffectFact {
+    /// The change-request identity the normalized effect names, when
+    /// it carries one (`RefPublished` names a branch, not a change).
+    pub fn change(&self) -> Option<&ChangeRequestRef> {
+        match self {
+            Self::ChangeOpened { change, .. }
+            | Self::MetadataUpdated { change, .. }
+            | Self::CommentPosted { change, .. }
+            | Self::ReviewPublished { change, .. }
+            | Self::ReplyPosted { change, .. }
+            | Self::ThreadResolved { change, .. }
+            | Self::ReadyObserved { change, .. } => Some(change),
+            Self::RefPublished { .. } => None,
         }
     }
 }
@@ -993,6 +1053,15 @@ pub enum NormalizedEffectFact {
         review_id: String,
         head: CommitRevision,
         body_digest: String,
+        /// Digest of the inline comments attached to the review (#904).
+        /// Absent on receipts recorded before inline comments existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comments_digest: Option<String>,
+        /// True when the host refused the inline anchors and the review
+        /// was posted once body-only with the inline findings folded
+        /// into `degraded_review_body` (#904).
+        #[serde(default, skip_serializing_if = "is_false")]
+        comments_degraded: bool,
     },
     ReplyPosted {
         change: ChangeRequestRef,
@@ -1021,6 +1090,10 @@ pub enum NormalizedEffectFact {
         observed: CommitRevision,
         relation: RefRelation,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// An evidence-backed assessment. `succeeded` requires verified
