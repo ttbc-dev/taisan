@@ -427,6 +427,17 @@ pub enum CommandEffect {
         invariant_id: String,
         uncovered_remaining: Vec<String>,
     },
+    /// A recorded round judgment is self-describing (#770): the answer
+    /// carries the convergence context it was recorded against — the
+    /// judged round and where it sits in the Work's review/fix loop —
+    /// the same self-describing class the budget-extension effects
+    /// follow. Read-only context; no disposition semantics change.
+    JudgmentRecorded {
+        /// The sealed round the judgment dispositions.
+        round_id: String,
+        /// The loop context the judgment was recorded against.
+        convergence: Box<crate::domain::ReviewConvergence>,
+    },
     /// A bulk acknowledge retired a bounded set of Attention versions
     /// in one command record (#806): `acknowledged` names how many
     /// `attention_acks` rows it wrote (including any

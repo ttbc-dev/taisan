@@ -87,10 +87,22 @@ type CommandEffect =
 	    new_seconds: number }
 	| { kind: "fix_invocation_limit_extended"; previous_invocations: number;
 	    new_invocations: number }
+	| { kind: "invariant_overridden"; invariant_id: string;
+	    uncovered_remaining: string[] }
+	| { kind: "judgment_recorded"; round_id: string;
+	    convergence: ReviewConvergence }
 	| { kind: "transport_retry_limit_extended"; previous_retries: number;
 	    new_retries: number }
 	| { kind: "bulk_attention_acknowledged"; acknowledged: number;
 	    remaining: number };
+
+type ReviewConvergence = {
+	round_ordinal: number; sealed_rounds: number;
+	findings_per_round: number[]; cumulative_findings: number;
+	new_finding_keys: string[]; recurring_finding_keys: string[];
+	review_rounds_used?: number; max_review_rounds?: number;
+	fix_invocations_used: number; max_fix_invocations: number;
+	heads_reviewed: CommitRevision[] };
 
 type CommandRequest = CommandMeta & (
 	| { kind: "submit"; intent: string; issue_refs: IssueRef[];
@@ -178,7 +190,8 @@ type ExecutionStateKind = ExecutionState["kind"];
 type WorkDetail = { work_id: WorkId; version: WorkVersion; host_binding: HostBinding;
 	current_execution_id: ExecutionId; executions: ExecutionView[];
 	current_change_request?: { ref: ChangeRequestRef; head?: CommitRevision };
-	findings: FindingRef[]; outcome?: OutcomeView;
+	findings: FindingRef[]; review_convergence?: ReviewConvergence;
+	outcome?: OutcomeView;
 	attention: AttentionView[]; evidence: EvidenceRef[] };
 type CapacityView = {
 	used: number; limit: number;
