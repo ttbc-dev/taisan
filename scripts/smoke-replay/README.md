@@ -15,8 +15,9 @@ exchange is substituted:
 - `sanitize` strips credentials, auth material, URLs, and
   non-allowlisted fields, and rewrites volatile values as `{token}`
   placeholders: the produced commit SHA (`{produced_head}`), the
-  recorded base head (`{base_head}`), and the work branch
-  (`{work_branch}` / `{work_branch_url}`).
+  recorded base head (`{base_head}`), the work branch
+  (`{work_branch}` / `{work_branch_url}`), and the rendered
+  change-request body's trailing `work: w-N` line (`{work_id}`).
 - `replay` answers `gh`'s requests from the sanitized recording and
   redirects the git push to a local HTTPS `git-http-backend` stand-in
   (`gitserve`).
@@ -99,18 +100,19 @@ repository data.
   --out out-replay
 ```
 
-Three bind families rebind the recording to this run:
+Four bind families rebind the recording to this run:
 `produced_head=gitref:<bare>:refs/heads/<work branch>` ties
 `{produced_head}` tokens to the commit the current run pushes into the
 local stand-in remote, `base_head=gitref:<bare>:refs/heads/<base>`
 ties `{base_head}` tokens to the seeded base ref the stand-in actually
 serves — so the fixture can never assert a captured base the replay
-did not stand up — and `work_branch`/`work_branch_url` literals
+did not stand up — `work_branch`/`work_branch_url` literals
 bind `{work_branch}` tokens to the namespaced publish ref the fresh
 coordinator actually submits — which is why no decoy works are needed
 to replay a recording under a different work id or installation
-identity. A `gitref:` bind
-resolves lazily on first use and is cached for the rest of the run:
+identity — and the `work_id` literal binds `{work_id}` tokens in the
+rendered change-request body's trailing `work: w-N` line to that same
+submitted work id. A `gitref:` bindresolves lazily on first use and is cached for the rest of the run:
 the recorded contract is one push per bound ref, so a scenario that
 force-updates the work branch mid-run is outside what the replay can
 express.
@@ -139,6 +141,15 @@ the earlier recorded answer for the same target, which is the "not
 yet" answer the live host gave. An unmatched request is refused with a
 diagnostic and dead proxy values (`HTTP(S)_PROXY=127.0.0.1:0`) fail
 closed anything that escapes the replay socket.
+
+Two affordances cover write payloads a fixture cannot pre-render —
+e.g. a comment body carrying a run-computed marker hash: a recorded
+request `"body": {"*": true}` matches any request body for that
+(method, target), and `{request_body}` inside a recorded response
+string echoes the request body's `body` member back, so the adapter's
+payload digest reconciles the write as its own. An entry whose echo
+cannot resolve — a request without a `body` member — is skipped like
+an unresolvable `{token}`.
 
 Request *headers* are deliberately neither recorded nor matched.
 `Accept` and `X-GitHub-Api-Version` are client-version decoration gh

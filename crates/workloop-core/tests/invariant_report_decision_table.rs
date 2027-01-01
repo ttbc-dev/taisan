@@ -133,6 +133,37 @@ fn a_valid_complete_claim_with_a_violation_is_negative() {
     }
 }
 
+/// #793: `refs` never change the *classification* — the envelope's
+/// class is the member-claim shape, so a `violates` member citing no
+/// `refs` still classifies `negative` whatever the status claims.
+/// What refs change is the settle: the claim is unfalsifiable, so the
+/// durable id sets and the bound assessment adjudicate it
+/// `inconclusive` (re-drivable) rather than a violation the lane
+/// pauses on — see the dispatch-level #793 tests.
+#[test]
+fn a_refs_empty_violates_member_still_classifies_negative() {
+    let set: Vec<String> = SET.iter().map(|s| s.to_string()).collect();
+    for (status, reason) in [
+        ("negative", "invariant_violated"),
+        ("inconclusive", "completed"),
+        ("success", "completed"),
+    ] {
+        let bytes = report_bytes(
+            status,
+            reason,
+            json!([
+                {"id": "no-todo", "verdict": "violates", "refs": []},
+                {"id": "tests-pass", "verdict": "conforms"}
+            ]),
+        );
+        assert_eq!(
+            classify(&bytes, Some(&set)),
+            ReportClassification::Negative,
+            "{status}: the claim shape classifies — refs adjudicate the settle"
+        );
+    }
+}
+
 /// The worker's `status` alone never certifies a judgment: `success`
 /// with unproven or violating members, missing/unknown ids, malformed
 /// members, or an unresolved set is never the positive class.

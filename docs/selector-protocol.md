@@ -39,6 +39,7 @@ All byte limits count UTF-8 bytes. String limits apply after JSON unescaping. Wi
 | Task intent | 1–16,384 bytes, with at least one non-whitespace character |
 | Task constraints | 0–64 distinct strings, 1–4,096 bytes each |
 | Verification argv | 0–64 nonempty strings, 1–4,096 bytes each, 16,384 bytes total |
+| Additional verification argv (#855) | 0–8 additional command vectors; each 1–64 nonempty strings, 1–4,096 bytes each, 16,384 bytes total per command; order preserved; requires a nonempty primary `verification_argv` |
 | Verification writable paths | 0–8 normalized relative in-tree paths, 1–512 bytes each, no duplicates or ancestor/descendant nesting |
 | Required permissions | 0–32 distinct strings, 1–128 bytes each |
 | Provenance cursor | `null` or 1–1,024 bytes |
@@ -66,7 +67,8 @@ The request object is `#/$defs/request` in the schema. [The complete request exa
 | `max_candidates` | Upper bound on complete candidates returned, not the number of source issues |
 | `deadline_unix_ms` | Absolute deadline for this invocation |
 | `task_constraints` | Constraints required on every returned task |
-| `verification_argv` | Exact verification command required on every returned task, or an empty array for none |
+| `verification_argv` | Exact primary verification command required on every returned task, or an empty array for none |
+| `additional_verification_argv` | Optional member (#855): additional verification command vectors appended after the primary command in the admitted spec's ordered verification list. Each entry is one complete argv vector; order is semantic. Absent (or empty) declares none; the requester emits the member only when non-empty, so a pre-#855 request is byte-identical. A nonempty list requires a nonempty primary `verification_argv` |
 | `verification_writable_paths` | Optional member (#672): the writable output areas every returned task's spec must declare — normalized relative in-tree paths under the verified tree's grammar. Absent (or empty) declares nothing; the requester emits the member only when the declaration is non-empty, so a pre-#672 request is byte-identical |
 | `required_permissions` | Exact permission declaration required on every returned candidate |
 
@@ -87,7 +89,8 @@ Each candidate is the existing Proposal shape, `#/$defs/proposal`:
 | `sources` | Complete nonempty group of `SourceBinding` objects. Each has an `issue`, its exact source `revision`, and `content_digest`. For a GitHub Issue the digest is the canonical issue-content digest — `s1-issue-v1` over `title\nbody` (`workloop_selector::issue_content_digest`) — the same convention the authoritative re-read at execution uses, or every admitted Work reads `Changed` at the source gate |
 | `task.intent` | One explicit intent for the whole Work, supplied by the adapter |
 | `task.constraints` | Sorted distinct constraints, including every request `task_constraints` entry. The adapter may add constraints |
-| `task.verification_argv` | Must equal the request's ordered argv exactly |
+| `task.verification_argv` | Must equal the primary request argv exactly |
+| `task.additional_verification_argv` | Optional member (#855), absent meaning no additional commands. When the request declares additional commands, the echo is mandatory: the task's list must equal the request's list exactly (same commands, same order). An adapter that drops, rewrites, adds, or reorders entries fails the whole response |
 | `task.verification_writable_paths` | Optional member (#672), absent meaning no declaration. When the request declares paths, the echo is mandatory: the task's member must equal the request's list exactly. An adapter that drops, rewrites, or adds entries fails the whole response |
 | `required_permissions` | Sorted distinct declaration, equal to the request's permission set. This is provenance, not a grant |
 | `provenance.snapshot_cursor` | Optional bounded audit metadata, explicitly `null` when absent. Never acknowledged to the source |
@@ -104,7 +107,7 @@ The Proposal-to-submit translation stays unchanged:
 - `task.intent` becomes submit `intent` verbatim.
 - Every source becomes a `SourceSnapshot`, retaining `issue`, `revision` as `source_revision`, and `content_digest` verbatim.
 - `task.constraints` becomes submit `constraints` verbatim.
-- An empty `task.verification_argv` becomes no verification commands. A nonempty argv becomes exactly one command in the submit command's list.
+- An empty `task.verification_argv` becomes no verification commands. A nonempty primary argv becomes the first command in the submit command's list; each `task.additional_verification_argv` entry (#855) follows in order, so a spec's `verification_argv[N]` proof binding names the intended slot.
 - `task.verification_writable_paths` becomes the submit command's `verification_writable_paths` declaration verbatim — absent or empty declares no writable output area (#672).
 - Origin is `selector`. The installation supplies the actor. Replay key is `proposal/<selector>:<key>`.
 - `required_permissions` participates in proposal identity and audit provenance. It is not an added submit field or a permission granted to Work. Core checks capability coverage.
@@ -139,7 +142,7 @@ The key preserves the existing `proposal-v1` digest algorithm. Construct this se
 }
 ```
 
-`task.verification_writable_paths` (#672) joins this semantic object only when the task declares writable paths — a task that declares nothing keeps the exact key recipe proposals minted before the member existed, so an upgrade replays them instead of re-admitting.
+`task.verification_writable_paths` (#672) and `task.additional_verification_argv` (#855) join this semantic object only when the task declares them — a task that declares nothing keeps the exact key recipe proposals minted before the member existed, so an upgrade replays them instead of re-admitting.
 
 This snippet illustrates the semantic payload for a singleton; the complete grouped example has a digest over both members. Canonical JSON uses recursively sorted object keys, compact separators, UTF-8 strings serialized as in `workloop_core::domain::canonical_json`, and no insignificant whitespace. Arrays retain order. Sources, constraints, and permissions use the sorted orders specified above. Constraints and permissions sort by UTF-8 bytes. The launcher recomputes the key, rather than trusting the adapter's claim.
 
@@ -157,7 +160,7 @@ Before the first submit, the launcher completes all of these checks:
 
 Any violation in steps 1–4 rejects the whole invocation with zero Work created, even when earlier candidates are individually valid. Failure responses also submit nothing. No best-effort adoption, truncation to `max_candidates`, unsupported-field removal, or candidate repair is allowed.
 
-Admission in step 5 is per candidate, not an atomic batch. Core rechecks source freshness, scoped ownership overlap, capability coverage, and replay through the same path as manual submit. An ordinary rejection such as a newly acquired source overlap produces a recorded per-candidate decision and permits later candidates to proceed. A source already present in the request's exclusions is instead a response contract violation. A source claimed after request construction is an admission race, not malformed output.
+Admission in step 5 is per candidate, not an atomic batch. Core rechecks source freshness, scoped ownership overlap, capability coverage, and replay through the same path as manual submit. An ordinary rejection about the proposal's own facts produces a recorded per-candidate decision and permits later candidates to proceed. A refusal derived from a condition rather than the proposal — capacity exhaustion, or a live issue-claim conflict over a newly acquired source — is transient instead: the decision is never persisted, the candidate is marked `capacity_deferred`, and a later run re-decides it once the condition clears. A source already present in the request's exclusions is instead a response contract violation. A source claimed after request construction is an admission race, not malformed output.
 
 Store faults and uncertain command outcomes are not ordinary admission rejections. Processing stops and retains the decided and interrupted replay keys using the existing batch-recovery semantics. Earlier accepted Work remains recorded. Retrying exact proposals recovers their saved decisions without duplicate Work. No response can authorize dispatch, settle an Outcome, or change retry or review policy.
 

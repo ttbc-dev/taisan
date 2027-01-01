@@ -9,27 +9,36 @@ The open forks this design identified were decided by the owner on
 
 Date: 2026-11-29
 
-## 1. What the current implementation provides — and what it does not
+## 1. What the baseline implementation provided — and what it did not
 
-Everything in this section is verified against the working tree at
-`main@origin` (`d9d2ac2`, post-#380 merge).
+The baseline rows in this section were verified against the working tree at
+`main@origin` (`d9d2ac2`, post-#380 merge). Cells explicitly marked `#893`
+record the target-move reassessment behavior added later on PR #897. The
+arming layer this document designs (§2–§6) has since been implemented on
+current main (`arm_review`, `scan_repository_coverage`,
+`list_open_pull_requests`, and the per-change arm bound), so baseline gaps
+below describe `d9d2ac2`, not the current working tree.
 
-| Surface | Today | Relevance |
+| Surface | d9d2ac2 baseline | Relevance |
 | --- | --- | --- |
 | Review *evidence* ingest | `GitHubAdapter::deliver_webhook` records `pull_request` head facts and `pull_request_review` partial facts plus a fresh findings read; the same adapter's `refresh_change`/`ingest_review_state` produces the `github.poll` equivalents | The transport-level webhook entry exists **only as an adapter method** — no production receiver or route feeds it (exercised by tests and the u36e live scripts only) |
 | Periodic coverage | Phase 1 `source_refresh` of the pre-#322 eight-phase pass (`crates/workloop-cli/src/run_loop.rs`) re-reads declared issue sources and change heads **for attributed changes only** (`declared_sources`, `recorded_change_pairs`, merge scans) | There is no enumeration of open PRs in managed repositories; unowned heads are invisible by construction |
 | PR → Work attribution | `attribute_change` (`crates/workloop-github/src/adapter.rs`) resolves a change to a Work through recorded outbox intents, their receipt effects, or prior `ChangeHead` subjects; an unattributable change is refused | The gate's binding lookup starts here, but attribution today requires lane-produced history — an adopted or external PR resolves `None` |
 | Review evidence → round | `handle_observation` → `seal_round`: a complete `ObservationFact::Review` seals an immutable round **only when its source equals the Work's bound review actor** | Arming must produce evidence through this same path — an armed review that reports under the wrong actor seals nothing |
-| Review lane (success gate) | `assess_completion` waits for a sealed complete round on the current target when `lanes.code_review`; occurrences pause for human judgment | The lane is evidence-driven; it never asks for a review — it waits for one |
-| Review Invocation plumbing | `admit_queued_role(…, Review, …)` mints a CodeReview request and charges `review_rounds_used` (`max_review_rounds`); `request_v2` builds `TaskBody::CodeReview`; dispatch is local (supervisor) or remote (`ProtocolDriver`, #380); `bind_v2_assessments` → `bind_review` emits the gate fact only while the wire target still equals `current_target` and its base is the acknowledged handoff's | All machinery *after* arming exists — the missing piece is exactly the decision to arm |
-| Arming authority | **None.** `Execution.next_role` is only ever `Fix` (or re-armed by `refund_refused_attempt`); `waiting` admits only `InvariantCheck`; the `Reviewer::Shadow` matrix axis exists only inside `validate_review_matrix` | #309–#322 build this missing layer |
+| Review lane (success gate) | `assess_completion` waits for a sealed complete round on the current target when `lanes.code_review`; occurrences pause for human judgment. `#893` current working tree: when no current-target round exists but a stale same-head target-move review obligation remains, it requests one fresh Review for the current target through the credited reassessment admission: a prior charged review round is replaced instead of adding a round, while a zero-round Execution charges its first ordinary round; automatic reassessments are bounded per change by `recovery.max_review_arms_per_change` | The lane is evidence-driven for ordinary review demand; `#893` target-movement reassessment repairs a superseded review and never arms an uncovered head or change |
+| Review Invocation plumbing | `admit_queued_role(…, Review, …)` and `admit_queued_reassessment` mint a CodeReview request. An ordinary Review charges `review_rounds_used` (`max_review_rounds`); `#893` current working tree: a queued admission against a moved target with no pending, in-flight, or current-bound Review owning the obligation and a prior charged round replaces that charge (credited), including operator-authorized resume and automatic reassessment, while a zero-round Execution charges its first round normally. `request_v2` builds `TaskBody::CodeReview`; dispatch is local (supervisor) or remote (`ProtocolDriver`, #380); `bind_v2_assessments` → `bind_review` emits the gate fact only while the wire target still equals `current_target` and its base is the acknowledged handoff's | At the baseline, all machinery *after* arming exists — the missing piece is exactly the decision to arm (#309–#322, now implemented on current main). `#893` target-move reassessment is a separate stale-evidence admission path, not an arming producer |
+| Arming authority | **None** at the `d9d2ac2` baseline: `Execution.next_role` is only ever `Fix` (or re-armed by `refund_refused_attempt`); `waiting` admits only `InvariantCheck`; the `Reviewer::Shadow` matrix axis exists only inside `validate_review_matrix` | #309–#322 added the missing arming layer, implemented on current main (`arm_review`, `review_coverage`); `#893` target-move reassessment is separate and never arms an uncovered head |
 | Open-PR enumeration | `GitHubApi::list_open_pulls` / `list_open_pulls_on_base` exist (merge-scan use, per-base only) | The merge-scan primitive is per-base; §6 ships its own `list_open_pull_requests` covering all base branches |
 | Periodic-invocation pattern | `workloop-intake` + `IntakeDriver`: scheduler tick, durable run + single-flight lease, orphan recovery | The template for how a bounded periodic scan owns a run |
 
-The consequence worth stating plainly: in this codebase today a review
-happens only because a review *arrived* (host-side reviewer evidence via
-poll or a delivered webhook). Nothing — no event, no settle transition,
-no scan — ever decides a review *should* exist. The source workflow's
+The consequence worth stating plainly: an uncovered head is reviewable only
+when review demand arrives (host-side reviewer evidence via poll or a
+delivered webhook) or a §2–§6 arming producer emits an arm request for that
+head. The arming model defines those producers to arm uncovered heads only;
+it defines no target-move reassessment. Target-move reassessment (#893,
+above) is a separate stale-evidence obligation: it requests one fresh Review
+for the current target when a prior same-head review of a stale target
+revision remains, and never arms an uncovered head. The source workflow's
 shadow-review emit lived in automation this repository deliberately did
 not import (`docs/source-workflow-audit.md`: webhook routes, debounce
 timers, and bot-author filters were classified **omit**), so the
@@ -213,7 +222,7 @@ detail; the contract is the record's semantics:
 | Field | Rule |
 | --- | --- |
 | `arm_id` | install-scoped opaque id |
-| `(repository, change_request)` | the arm's identity; at most one **open** row per pair |
+| `(repository, change_request)` | the arm's identity, compared under the canonical `RepositoryRef` identity; at most one **open** row per pair — an open write supersedes any canonically-equal open row stored under a pre-unification raw-host spelling before converging its own row to canonical text |
 | `event_head` | the head the producer's observation asserted — recorded as claim-stamped `ChangeHead` evidence (§4); never itself the dispatch target |
 | `resolved_head` | the verified live head at arm time (`None` until arming resolves it) |
 | `source` | `webhook` \| `lane_emit` \| `reconciler` — the producer identity, never rewritten by later transitions; propagated to the minted request so per-source latency is measurable (event `emitted_at` vs request `created_seq`) |
@@ -227,6 +236,19 @@ detail; the contract is the record's semantics:
 Coverage evidence the reconciler needs beyond this ledger already
 exists: sealed rounds per target (`rounds_for_work`), the minted
 request's arm provenance, and the `change_binding` mapping (§4).
+
+The ledger also feeds the execution-less wait accounting (#831): an
+open (`pending`/`deferred`) arm is a durable machinery continuation,
+so it keeps a linked Work's human-wait marker closed — the Work is
+waiting on the machinery, not the operator. The linkage runs three
+ways: `bound_work_id`, the `change_bindings` row for the pair, and the
+Work's own `works.change_binding` adoption record. Every arm open or
+death transition re-evaluates the wait across all three directions —
+a recorded `pending` arm closes the marker on linked dead Works, and
+`skipped`/`dropped` (or a skipped-before-binding arm, whose
+`bound_work_id` never resolved) re-checks and re-opens it. An `armed`
+arm stays machinery-owned until its mint lands, where the mint seam
+itself folds and closes the span.
 
 ## 4. Arming authority and composition
 
@@ -269,11 +291,12 @@ coverage scan ──(reconciler)───────────────┤
   the arm's claimed head at the arm's own anchor time and a delayed
   write for an older head cannot slide between the two.
 - **The arm becomes a dispatch through the single admission seam** —
-  `admit_queued_role(…, Review, …)` — so capacity, placement binding,
-  review-round budget, and adapter binding behave identically for
-  every arm source. This is what makes a reconciler-armed review
-  indistinguishable downstream (#322 AC): the difference is one field
-  on the arm record.
+  `admit_queued_role(…, Review, …)`, sharing the private admission helper
+  with the separate `admit_queued_reassessment` #893 path (the latter is
+  not an arming producer) — so capacity, placement binding, review-round
+  accounting rules, and adapter binding are enforced once for every arm
+  source. This is what makes a reconciler-armed review indistinguishable
+  downstream (#322 AC): the difference is one field on the arm record.
 - **Gate evaluation is event-driven plus revisited**: producer
   state-changing observations (writer resolved, Execution terminal,
   intent receipts, `change_binding` writes) re-evaluate deferrals in
@@ -292,8 +315,9 @@ coverage scan ──(reconciler)───────────────┤
 - **Lane-owned PR, bound Execution `waiting`** — the Execution's own
   review lane already waits for a sealed round; the arm admits the
   Review Invocation *on that Execution* by extending the `waiting`
-  admission rule to Review (today `waiting` admits only
-  `InvariantCheck`) — the contract change decided in D3.
+  admission rule to Review (the `d9d2ac2` baseline admitted only
+  `InvariantCheck`; current working tree admits `Review`, including the
+  `#893` reassessment path) — the contract change decided in D3.
 - **Lane-owned PR, bound Execution `paused`** — the arm records
   `next_role = Review` on the bound Execution durably, so the next
   accepted `resume` dispatches the review before any other role — with
@@ -321,7 +345,37 @@ coverage scan ──(reconciler)───────────────┤
   recovery-ledger anchor on the bound Work, the same terminal rule
   admission, the sweep, and resume apply (#694); the coverage
   reconciler then classifies the head `declined` while the ceiling
-  holds, so the drop is terminal across scans too (§6).
+  holds, so the drop is terminal across scans too (§6). The successor
+  carries the review obligation for the arm's current observed target
+  head, not the Work-wide predecessor handoff's older produced commit:
+  when an external head push supersedes that handoff,
+  `unpublished_produced_head` abstains for the `kind: review_arm`
+  successor instead of parking it on a head observation the old commit
+  can never satisfy, a pending requeue intent whose bound pin left the
+  Work's produced lineage retires `bound_pin_moved` ahead of any
+  explicit operator or conflict hold (#894), and the successor's
+  Review request binds the arm's accepted target head against the
+  recorded handoff fork point rather than refusing `request.head_stale`
+  on the predecessor handoff's older produced commit; its review
+  binding still seals only while the accepted target matches the exact
+  `(change, base, head, target_revision)` wire triple (#912). A
+  `cancelled` terminal Execution never mints a successor: `cancelled`
+  is deliberately not a contract-eligible terminal state for this
+  vehicle (#910).
+- **Operator-cancelled Work** — `cancel` records a durable Work-level
+  terminal intent (not inferred from an Execution row), closes every open
+  arm bound to that Work as `skipped{work_cancelled}`, and blocks all
+  automatic arming: the gate skips any open arm, a fresh automatic event
+  writes no arm row, `armed` arms bound to the cancelled Work no longer
+  hold coverage `covered` or charge the D7 armed bound, and the coverage
+  reconciler classifies each head `declined` (a sealed complete round
+  remains honest evidence) without emitting. Cancellation preserves
+  cleanup and history: pending intents retire, unknown effects stay
+  reconcilable, reservations release, and the published PR/evidence stay.
+  Recovery is explicit and distinct from reconciliation: a new Work —
+  for an existing open PR, `adopt` against the same change re-binds
+  `change_bindings` to the new Work — is the authorized path back to
+  review arming (#910).
 - **Unowned/adopted PR** — no bound Work exists. Per D2, an adopted
   review-only Work keyed by `(repository, change)` carries the arm:
   created once per PR, provenance-marked, re-used by later arms —
@@ -375,11 +429,20 @@ retry/defer policy.
   re-arm), `incomplete` (round exists but partial/unavailable —
   bounded re-arm), `declined` (the newest arm for the head dropped
   `automatic_time_exhausted` and the bound Work's automatic-time
-  ceiling is still spent — the re-arm outcome is already decided, so
-  the scan records the decline instead of emitting; the ceiling is
-  re-evaluated each scan, so a raised budget un-declines the head —
-  #694). The class + decision is recorded as per-head
-  coverage evidence each scan.
+  ceiling is still spent — or dropped `arm_bound` and the change's
+  armed count still meets the D7 bound, or dropped
+  `binding_unresolvable` while no binding resolves to a live Work and
+  bound Execution (unresolved binding on a lane-plausible change, a
+  bound Work that no longer exists, or a bound Work with no Execution);
+  or the bound Work carries durable operator terminal intent
+  (`cancelled`, #910) — a cancellation is decided, so automatic re-arm
+  is suppressed regardless of a leftover Execution; the re-arm outcome
+  is already decided, so the scan records the decline instead of
+  emitting — #694, #815, #872, #910). The exhausted condition is
+  re-evaluated each scan, so a raised budget or bound, a later
+  binding/Work/Execution write, or explicit operator recovery into a new
+  Work un-declines the head. The class + decision is recorded as
+  per-head coverage evidence each scan.
 - **Dedup across scans**: exactly one arm per uncovered `(change,
   head)` — the ledger's per-head rule makes the second scan a no-op.
 - **Read-only toward the host**: writes nothing to the PR or the
@@ -494,10 +557,13 @@ Where a PR later takes the #382 path, the same binding upgrades
 rather than duplicates.
 
 **D3 — Live-Execution review admission → `waiting` extension.**
-`waiting` admits Review (today InvariantCheck-only); `paused` gets a
+`waiting` admits Review (baseline `d9d2ac2` InvariantCheck-only; waiting
+Review admission is implemented on current main, and the `#893` reassessment
+path is on the PR #897 working tree); `paused` gets a
 durable `next_role = Review` dispatched by the next accepted `resume`;
-a terminal bound Execution gets a successor Execution — unless the
-Work-wide automatic-time ceiling is already spent, which settles the
+a terminal bound Execution that is `succeeded` or `failed` gets a
+successor Execution — a `cancelled` Execution never mints one (#910) —
+unless the Work-wide automatic-time ceiling is already spent, which settles the
 arm `dropped{automatic_time_exhausted}` instead of minting a vehicle
 that could only fail at admission (#694). Always-successor
 was rejected: a waiting Execution already holds its slot across
@@ -511,7 +577,13 @@ drop); `producer_live` still unknown past the bound means the
 liveness evidence itself is missing — surfacing it as Attention is
 the honest outcome. Arm-anyway was rejected (violates invariant 1 on
 unknown-but-unproven-dead producers); hold-forever was rejected (the
-observed wedge, #311).
+observed wedge, #311). The drop records are append-only, so the
+Attention surface aggregates them per (bound Execution, drop reason)
+and retires them under the attention lifecycle (#806 —
+docs/lifecycle.md): arm drops recorded before a decided Work's
+terminal transition, a re-armed change, a landed binding, or a dead
+bound subject supersedes the standing record; a fresh drop recorded
+after a terminal outcome surfaces as a new obligation.
 
 **D5 — Reconciler placement and scope → ninth bounded phase
 `review_coverage` of `run_pass` (after `source_refresh`), repository

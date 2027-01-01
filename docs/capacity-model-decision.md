@@ -12,6 +12,17 @@ Decision: **the flat capacity model is retained.** There is one global count
 of execution slots and no per-executor pools. Admission is FIFO; no repository
 priority ordering is added. This is a standing decision, not an interim step.
 
+The remote executor's single execution slot
+([remote-executor.md §2](remote-executor.md#2-boundary-one-coordinator-one-static-remote-endpoint))
+is outside this model, not a counterexample to it: admission serializes remote
+start mints against that declared endpoint slot and a busy endpoint defers its
+own queued work (`remote_slot_busy`) without claiming a global slot. The gate
+allocates no capacity — the global count still decides whether an Execution
+runs at all — so it is start serialization, not a pool. Verification runs
+sharing that slot follow a coordinator-side FIFO admission queue and recovery
+rules ([remote-executor.md §2.3](remote-executor.md#23-what-core-retains--unchanged-authority));
+the queue claims no capacity and adds no second pool.
+
 ## What the decision keeps
 
 | Concern | Retained rule |

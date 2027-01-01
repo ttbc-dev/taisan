@@ -149,6 +149,7 @@ fn proposal() -> Proposal {
         intent: "cli intake work".to_string(),
         constraints: vec![],
         verification_argv: vec![],
+        additional_verification_argv: vec![],
         verification_writable_paths: vec![],
     };
     let permissions = vec![];
@@ -215,6 +216,46 @@ fn slow_selector_fixture(root: &Path, delay_secs: u64) -> Vec<String> {
     ]
 }
 
+/// The bundled fixture adapter's argv, reading a scripted sources
+/// file scoped to the profile's host/repository — it echoes the
+/// request's verification members verbatim, so a declared binding
+/// completes instead of failing the echo contract.
+fn fixture_selector_argv(root: &Path) -> Vec<String> {
+    let sources = root.join("sources.json");
+    std::fs::write(
+        &sources,
+        serde_json::json!({
+            "repositories": {
+                "github.com/acme/tool": { "pages": [{ "issues": [{
+                    "issue": {
+                        "repository": { "host": "github.com", "repository": "acme/tool" },
+                        "issue": "issue-1",
+                        "display_number": 1
+                    },
+                    "state": "open",
+                    "labels": ["intake"],
+                    "created_unix_seconds": 100,
+                    "title": "cli intake work",
+                    "revision": "rev-issue-1",
+                    "content_digest": "digest-issue-1"
+                }] }] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug/workloop-fixture-selector");
+    vec![
+        exe.to_string_lossy().into_owned(),
+        "select".into(),
+        "--sources".into(),
+        sources.to_string_lossy().into_owned(),
+        "--label".into(),
+        "intake".into(),
+    ]
+}
+
 fn write_profile(root: &Path, argv: &[String]) -> PathBuf {
     write_profile_enabled(root, argv, true)
 }
@@ -222,6 +263,53 @@ fn write_profile(root: &Path, argv: &[String]) -> PathBuf {
 fn write_profile_enabled(root: &Path, argv: &[String], enabled: bool) -> PathBuf {
     let path = root.join("profile.toml");
     std::fs::write(&path, profile_toml_enabled(argv, enabled)).unwrap();
+    path
+}
+
+/// #855: an enabled profile whose `[intake.selector]` declares the
+/// documented maximum — a primary `verification_argv` command plus 8
+/// additional commands, 9 spec commands total.
+fn write_profile_over_budget(root: &Path, argv: &[String]) -> PathBuf {
+    let commands = ["[\"npm\", \"test\"]"; 8].join(",\n  ");
+    let text = format!(
+        "{}\nverification_argv = [\"npm\", \"run\", \"lint\"]\n\
+         additional_verification_argv = [\n  {commands}\n]\n",
+        profile_toml_enabled(argv, true)
+    );
+    let path = root.join("profile.toml");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// Give the installation record a `worker_dispatch` section with the
+/// given verification-command budget. The record is first created by
+/// the CLI's own default bootstrap, then rewritten with the dispatch
+/// budget — `run` additionally needs a worker argv to construct the
+/// supervisor under the dispatch profile.
+fn record_with_dispatch_budget(root: &Path, profile: &Path, budget: u64, worker: bool) -> PathBuf {
+    let _ = run_ok(root, Some(profile), &["intake-runs"]);
+    let path = root.join("workloop.config.json");
+    let mut record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    if worker {
+        record["worker_argv"] = serde_json::json!(["true"]);
+    }
+    record["worker_dispatch"] = serde_json::json!({
+        "source_path": "/tmp/taisan-intake-cli-source",
+        "budget": {
+            "max_turns": 200,
+            "max_report_bytes": 1048576,
+            "max_log_bytes": 33554432,
+            "max_verification_commands": budget,
+            "max_continuation_refs": 4
+        },
+        "capabilities": [
+            "invocation_transport.argv-v2",
+            "report_json",
+            "process_control"
+        ]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
     path
 }
 
@@ -262,6 +350,81 @@ fn intake_with_an_invalid_profile_is_a_bounded_refusal() {
     let env = envelope(&out);
     assert_eq!(env["status"], "error");
     assert_eq!(env["reason"]["code"], "config");
+}
+
+/// #855: the manual `intake` boundary cross-checks the profile
+/// binding's verification commands against the installation record's
+/// dispatch budget — a binding the budget can never fit is a bounded
+/// config error, never admitted Work that fails every dispatch with
+/// `request.invalid`.
+#[test]
+fn manual_intake_over_the_dispatch_budget_is_a_config_error() {
+    let dir = root("budget-manual");
+    let argv = selector_fixture(&dir);
+    let profile = write_profile_over_budget(&dir, &argv);
+
+    // Budget 8 < the 9 declared commands: the manual intake refuses
+    // with a bounded Config envelope naming the budget knob.
+    record_with_dispatch_budget(&dir, &profile, 8, false);
+    let out = intake_cli(&dir, Some(&profile), &["intake"]);
+    assert!(
+        !out.status.success(),
+        "an over-budget binding must refuse the manual intake"
+    );
+    let env = envelope(&out);
+    assert_eq!(env["status"], "error", "{env}");
+    assert_eq!(env["reason"]["code"], "config", "{env}");
+    let message = env["reason"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("worker_dispatch.budget.max_verification_commands"),
+        "{env}"
+    );
+
+    // A budget that fits keeps the manual path working end to end:
+    // the bundled adapter echoes the declared commands verbatim and
+    // the intake completes with one accepted candidate.
+    record_with_dispatch_budget(&dir, &profile, 9, false);
+    let fits_argv = fixture_selector_argv(&dir);
+    let fits_profile = write_profile_over_budget(&dir, &fits_argv);
+    let env = run_ok(&dir, Some(&fits_profile), &["intake"]);
+    assert_eq!(env["status"], "accepted", "{env}");
+    assert_eq!(env["result"]["state"], "completed", "{env}");
+    assert_eq!(env["result"]["launched"], true, "{env}");
+    assert_eq!(
+        env["result"]["candidates"][0]["status"], "accepted",
+        "{env}"
+    );
+}
+
+/// #855: the `run` composition root wires the record's dispatch
+/// budget into the intake driver — the scheduled tick suppresses an
+/// over-budget profile binding with a bounded diagnostic instead of
+/// admitting undispatchable Work.
+#[test]
+fn run_once_suppresses_an_intake_binding_over_the_dispatch_budget() {
+    let dir = root("budget-run");
+    let argv = selector_fixture(&dir);
+    let profile = write_profile_over_budget(&dir, &argv);
+    record_with_dispatch_budget(&dir, &profile, 8, true);
+
+    let out = intake_cli(&dir, Some(&profile), &["run", "--once"]);
+    assert!(
+        out.status.success(),
+        "run --once failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("worker_dispatch.budget.max_verification_commands"),
+        "expected the budget suppression diagnostic on stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("intake invocation finished"),
+        "no intake invocation may spawn under an over-budget binding: {stderr}"
+    );
+    // No durable run was minted for the suppressed binding.
+    let env = run_ok(&dir, Some(&profile), &["intake-runs"]);
+    assert_eq!(env["result"]["items"].as_array().unwrap().len(), 0, "{env}");
 }
 
 #[test]
@@ -787,4 +950,163 @@ fn an_in_flight_intake_leaves_submit_run_and_queries_free() {
     assert_eq!(items.len(), 1, "{env}");
     assert_eq!(items[0]["state"], "completed");
     assert_eq!(items[0]["candidates"]["accepted"], 1);
+}
+
+/// #326 — `taisan intake-release --run` is the operator release path
+/// for a wedged single-flight marker: an `open` run whose owner is
+/// proven gone closes `interrupted` under `operator_release`, and
+/// every refusal class is a bounded code — `unknown_run`,
+/// `run_not_active`, `owner_alive`, `owner_unknown`.
+#[test]
+fn intake_release_closes_a_dead_owned_run_and_refuses_the_rest() {
+    let dir = root("release");
+    let argv = selector_fixture(&dir);
+    let profile = write_profile(&dir, &argv);
+    let store = SqliteStore::open(&dir.join("workloop.db"), 10).unwrap();
+    let now = unix_now();
+
+    // A dead owner — a spawned-then-reaped child whose pid is
+    // provably absent from the process table.
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    let dead = PosixProcessControl::identity_of(child.id() as i32).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let insert_run = |run_id: &str, pid: i32, started_at: &str, nonce: &str| {
+        store
+            .transact(|tx| {
+                let recorded_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertIntakeRun {
+                    run: IntakeRun {
+                        run_id: run_id.into(),
+                        trigger: IntakeTrigger::Manual,
+                        selector_id: AdapterId::trusted("test-sel"),
+                        selector_version: 1,
+                        policy_revision: 7,
+                        settings_revision: None,
+                        state: IntakeRunState::Open,
+                        detail_code: None,
+                        request_payload: b"{}".to_vec(),
+                        request_digest: "0".repeat(64),
+                        owner_pid: pid,
+                        owner_started_at: started_at.into(),
+                        owner_nonce: nonce.into(),
+                        created_unix_seconds: now,
+                        finished_unix_seconds: None,
+                        recorded_seq,
+                    },
+                })
+            })
+            .unwrap();
+    };
+    insert_run("intake-wedged", dead.pid, &dead.started_at, "cli-dead");
+
+    // The wedged marker releases: interrupted under the operator's
+    // recorded authority.
+    let env = run_ok(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-wedged"],
+    );
+    assert_eq!(env["status"], "accepted", "{env}");
+    assert_eq!(env["command"]["kind"], "intake_release", "{env}");
+    assert_eq!(env["result"]["run_id"], "intake-wedged", "{env}");
+    assert_eq!(env["result"]["outcome"], "released", "{env}");
+    assert_eq!(env["result"]["final_state"], "interrupted", "{env}");
+    // The durable record carries the bounded reason.
+    let env = run_ok(
+        &dir,
+        Some(&profile),
+        &["intake-detail", "--run", "intake-wedged"],
+    );
+    assert_eq!(env["result"]["run"]["state"], "interrupted", "{env}");
+    assert_eq!(
+        env["result"]["run"]["detail_code"], "operator_release",
+        "{env}"
+    );
+
+    // The freed marker no longer suppresses intake — the next manual
+    // invocation launches instead of refusing `intake_active`.
+    let env = run_ok(&dir, Some(&profile), &["intake"]);
+    assert_eq!(env["status"], "accepted", "{env}");
+    assert_eq!(env["result"]["state"], "completed", "{env}");
+
+    // Unknown ids are a bounded refusal, never a silent no-op.
+    let out = intake_cli(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-nope"],
+    );
+    assert!(!out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "unknown_run", "{env}");
+
+    // Already-terminal markers refuse `run_not_active`.
+    let out = intake_cli(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-wedged"],
+    );
+    assert!(!out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "run_not_active", "{env}");
+
+    // A run whose owner is this live test process refuses
+    // `owner_alive` — a live invocation is never torn down from
+    // outside.
+    let me = PosixProcessControl::identity_of(std::process::id() as i32).unwrap();
+    insert_run("intake-live", me.pid, &me.started_at, "cli-live");
+    let out = intake_cli(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-live"],
+    );
+    assert!(!out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "owner_alive", "{env}");
+    // The live-owned marker is untouched.
+    let env = run_ok(
+        &dir,
+        Some(&profile),
+        &["intake-detail", "--run", "intake-live"],
+    );
+    assert_eq!(env["result"]["run"]["state"], "open", "{env}");
+
+    // Retire the live-owned marker so the single-active backstop
+    // admits the next fixture run — a release under a live owner is
+    // exactly what `owner_alive` refused, so the close is written
+    // directly like a recovery sweep would.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateIntakeRun {
+                run_id: "intake-live".into(),
+                state: IntakeRunState::Interrupted,
+                detail_code: Some("owner_lost".into()),
+                finished_unix_seconds: Some(now),
+                expected_state: IntakeRunState::Open,
+            })
+        })
+        .unwrap();
+
+    // A run whose owner inspection fails — pid `-1` makes `ps` itself
+    // error — refuses `owner_unknown`: an unproven owner is never
+    // released, and the marker stays `open`.
+    insert_run("intake-uninspectable", -1, "bogus-start", "cli-unk");
+    let out = intake_cli(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-uninspectable"],
+    );
+    assert!(!out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "owner_unknown", "{env}");
+    let env = run_ok(
+        &dir,
+        Some(&profile),
+        &["intake-detail", "--run", "intake-uninspectable"],
+    );
+    assert_eq!(env["result"]["run"]["state"], "open", "{env}");
 }

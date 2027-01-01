@@ -55,6 +55,9 @@ pub const MAX_GROUP_MEMBERS: usize = 32;
 pub const MAX_TOTAL_SOURCES: usize = 1_024;
 pub const MAX_CONSTRAINTS: usize = 64;
 pub const MAX_ARGV_ITEMS: usize = 64;
+/// #855: additional verification commands carried after the primary
+/// `verification_argv` command in the same request/proposal.
+pub const MAX_ADDITIONAL_VERIFICATION_COMMANDS: usize = 8;
 pub const MAX_PERMISSIONS: usize = 32;
 /// The request deadline must be at most this far ahead of the clock
 /// reading taken when the request was prepared.
@@ -82,6 +85,10 @@ pub struct RequestSpec<'a> {
     pub deadline_unix_ms: i64,
     pub task_constraints: &'a [String],
     pub verification_argv: &'a [String],
+    /// #855: additional verification commands appended after the
+    /// primary `verification_argv` command; empty keeps pre-#855
+    /// request bytes identical.
+    pub additional_verification_argv: &'a [Vec<String>],
     /// The writable-path declaration every candidate's spec carries
     /// (#672) — policy content, echoed verbatim like the argv.
     pub verification_writable_paths: &'a [String],
@@ -101,6 +108,8 @@ pub struct ValidatedRequest {
     pub max_candidates: u32,
     pub task_constraints: Vec<String>,
     pub verification_argv: Vec<String>,
+    /// #855 — validated additional verification commands.
+    pub additional_verification_argv: Vec<Vec<String>>,
     pub verification_writable_paths: Vec<String>,
     pub required_permissions: Vec<String>,
 }
@@ -188,6 +197,31 @@ pub(crate) fn is_wire_string(value: &str, max_bytes: usize) -> bool {
 
 fn sorted_distinct(items: &[String]) -> bool {
     items.windows(2).all(|w| w[0] < w[1])
+}
+
+/// Validate #855 additional verification commands: at most
+/// [`MAX_ADDITIONAL_VERIFICATION_COMMANDS`] complete argv vectors, each
+/// bounded exactly like the primary `verification_argv` (1–64
+/// nonempty control-free strings, 4,096 bytes per item, 16,384 bytes
+/// total). Order is semantic and kept verbatim.
+pub fn validate_additional_verification_argv(
+    commands: &[Vec<String>],
+) -> Result<Vec<Vec<String>>, Violation> {
+    if commands.len() > MAX_ADDITIONAL_VERIFICATION_COMMANDS {
+        return Err(Violation::Contract("additional_verification_argv"));
+    }
+    for command in commands {
+        if command.is_empty()
+            || command.len() > MAX_ARGV_ITEMS
+            || !command
+                .iter()
+                .all(|a| is_wire_string(a, MAX_ARGV_ITEM_BYTES))
+            || command.iter().map(|a| a.len()).sum::<usize>() > MAX_ARGV_TOTAL_BYTES
+        {
+            return Err(Violation::Contract("additional_verification_argv"));
+        }
+    }
+    Ok(commands.to_vec())
 }
 
 /// Validate `spec` against every request-side rule and return the
@@ -285,6 +319,11 @@ pub fn prepare_request(
     {
         return Err(Violation::Contract("verification_argv"));
     }
+    let additional_verification_argv =
+        validate_additional_verification_argv(spec.additional_verification_argv)?;
+    if !additional_verification_argv.is_empty() && spec.verification_argv.is_empty() {
+        return Err(Violation::Contract("additional_verification_argv"));
+    }
     // #672: the declaration is policy content — it takes the shared
     // grammar (count bound, per-path normalization, no nesting)
     // before it ever reaches the wire.
@@ -327,6 +366,13 @@ pub fn prepare_request(
         "verification_argv": spec.verification_argv,
         "required_permissions": spec.required_permissions,
     });
+    // #855: emitted only when declared — a request that declares
+    // nothing keeps the exact bytes pre-#855 adapters were built
+    // against, and an adapter that echoes a task member it never saw
+    // fails the echo rule below.
+    if !additional_verification_argv.is_empty() {
+        value["additional_verification_argv"] = serde_json::json!(additional_verification_argv);
+    }
     // #672: emitted only when declared — a request that declares
     // nothing keeps the exact bytes pre-#672 adapters were built
     // against, and an adapter that echoes a task member it never saw
@@ -349,6 +395,7 @@ pub fn prepare_request(
         max_candidates: spec.max_candidates,
         task_constraints: spec.task_constraints.to_vec(),
         verification_argv: spec.verification_argv.to_vec(),
+        additional_verification_argv,
         verification_writable_paths,
         required_permissions: spec.required_permissions.to_vec(),
     })
@@ -429,6 +476,11 @@ struct WireTask {
     intent: String,
     constraints: Vec<String>,
     verification_argv: Vec<String>,
+    /// #855: optional — absent means no additional commands; a
+    /// request that declares them makes the echo mandatory through
+    /// the equality check in `validate_success`.
+    #[serde(default)]
+    additional_verification_argv: Vec<Vec<String>>,
     /// #672: optional — absent means no declaration; a request that
     /// declares paths makes the member's echo mandatory through the
     /// equality check in `validate_success`.
@@ -615,10 +667,14 @@ fn validate_success(
         {
             return Err(Violation::Contract("intent"));
         }
+        let additional_verification_argv = validate_additional_verification_argv(
+            &wire_candidate.task.additional_verification_argv,
+        )?;
         let task = TaskInput {
             intent: wire_candidate.task.intent.clone(),
             constraints: wire_candidate.task.constraints.clone(),
             verification_argv: wire_candidate.task.verification_argv.clone(),
+            additional_verification_argv: additional_verification_argv.clone(),
             verification_writable_paths: wire_candidate.task.verification_writable_paths.clone(),
         };
         if task.constraints.len() > MAX_CONSTRAINTS
@@ -648,6 +704,15 @@ fn validate_success(
             || task.verification_argv != req.verification_argv
         {
             return Err(Violation::Contract("verification_argv"));
+        }
+        // #855: additional commands echo the request verbatim — an
+        // adapter that drops, adds, or rewrites one refuses the whole
+        // response.
+        if additional_verification_argv != req.additional_verification_argv {
+            return Err(Violation::Contract("additional_verification_argv"));
+        }
+        if !additional_verification_argv.is_empty() && task.verification_argv.is_empty() {
+            return Err(Violation::Contract("additional_verification_argv"));
         }
         // #672: the declaration echoes the request verbatim — an
         // adapter that drops or rewrites it refuses the whole
@@ -773,6 +838,8 @@ pub struct ParsedRequest {
     pub deadline_unix_ms: i64,
     pub task_constraints: Vec<String>,
     pub verification_argv: Vec<String>,
+    /// #855 — absent on the wire means no additional commands.
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// #672 — absent on the wire means no declaration.
     pub verification_writable_paths: Vec<String>,
     pub required_permissions: Vec<String>,
@@ -793,6 +860,9 @@ struct WireRequest {
     deadline_unix_ms: i64,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    /// #855: optional — pre-#855 requesters never emit it.
+    #[serde(default)]
+    additional_verification_argv: Vec<Vec<String>>,
     /// #672: optional — pre-#672 requesters never emit it.
     #[serde(default)]
     verification_writable_paths: Vec<String>,
@@ -932,6 +1002,11 @@ pub fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, Violation> {
     {
         return Err(Violation::Contract("verification_argv"));
     }
+    let additional_verification_argv =
+        validate_additional_verification_argv(&wire.additional_verification_argv)?;
+    if !additional_verification_argv.is_empty() && wire.verification_argv.is_empty() {
+        return Err(Violation::Contract("additional_verification_argv"));
+    }
     if wire.required_permissions.len() > MAX_PERMISSIONS
         || !wire
             .required_permissions
@@ -957,6 +1032,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, Violation> {
         deadline_unix_ms: wire.deadline_unix_ms,
         task_constraints: wire.task_constraints,
         verification_argv: wire.verification_argv,
+        additional_verification_argv,
         verification_writable_paths: wire.verification_writable_paths,
         required_permissions: wire.required_permissions,
     })

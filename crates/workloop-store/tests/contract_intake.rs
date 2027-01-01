@@ -760,6 +760,7 @@ fn candidate_refuses_a_key_that_only_shares_the_replay_prefix() {
                     current_version: None,
                     evidence: vec![],
                     committed_at,
+                    transient: false,
                 },
             )
         })

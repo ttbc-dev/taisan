@@ -18,6 +18,7 @@ secrets/
 .mcp.json
 opencode.json
 .worktrees/
+.agent-brief-*.md
 
 # Runtime state resolved in the working directory — CLI/TUI default
 # `--db workloop.db` (with SQLite -wal/-shm/-journal sidecars) and the

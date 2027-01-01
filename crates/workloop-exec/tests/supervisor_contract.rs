@@ -235,6 +235,26 @@ fn wait_for(mut pred: impl FnMut() -> bool, what: &str) {
     panic!("timed out waiting for {what}");
 }
 
+/// Drive supervisor passes until `pred` holds or a bounded wall-clock
+/// deadline expires. Real fixture-worker processes need wall-clock
+/// settle; a fixed pass count turns host load into a contract failure.
+fn drive_until<P: ProcessControlPort>(
+    sup: &Supervisor<P>,
+    store: &SqliteStore,
+    what: &str,
+    mut pred: impl FnMut() -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        sup.run_once(store, NOW).unwrap();
+        if pred() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {what}");
+}
+
 fn cancel(store: &SqliteStore, work_id: &WorkId, key: &str) {
     let version = store
         .transact(|tx| tx.work(work_id))
@@ -1688,15 +1708,15 @@ fn invariant_check_runs_as_its_own_invocation_before_publication() {
     let root = tmp_root("invcheck");
     let (_w, eid) = submit_and_admit(&store, "k-ic1");
     let sup = supervisor("clean-exit", root);
-    for _ in 0..60 {
-        sup.run_once(&store, NOW).unwrap();
-        let e = execution(&store, &eid);
-        if e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    drive_until(
+        &sup,
+        &store,
+        "publication waits for the invariant check HostWrite gate",
+        || {
+            let e = execution(&store, &eid);
+            e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
+        },
+    );
     let e = execution(&store, &eid);
     assert_eq!(
         e.waiting_reason,
@@ -1770,15 +1790,15 @@ fn invariant_check_runs_against_a_snapshot_never_the_producing_workspace() {
         vec![script.to_string_lossy().into_owned()],
         config(),
     );
-    for _ in 0..60 {
-        sup.run_once(&store, NOW).unwrap();
-        let e = execution(&store, &eid);
-        if e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    drive_until(
+        &sup,
+        &store,
+        "publication waits for the invariant check HostWrite gate",
+        || {
+            let e = execution(&store, &eid);
+            e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
+        },
+    );
     let e = execution(&store, &eid);
     assert_eq!(
         e.waiting_reason,
@@ -3150,6 +3170,180 @@ fn a_tombstoned_request_with_no_invocation_settles_the_stop() {
     assert_eq!(held_claims(&store), (0, 0));
 }
 
+/// #864: a `stopping` Execution that never had a request row or an
+/// Invocation row has no writer to stop — the empty writer set is the
+/// proof. One `drive_stops` pass settles it under the recorded `fail`
+/// desire, releases its slot, reservations and issue claim, and a
+/// second pass leaves it terminal.
+#[test]
+fn writerless_stopping_execution_settles_on_drive_stops_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("writerless-stop-drive");
+    let d = handle_command(&store, &config(), &submit("k-wl1"), NOW).unwrap();
+    let (work_id, eid) = match d {
+        CommandDecision::Accepted {
+            work_id, effect, ..
+        } => {
+            let eid = match effect {
+                CommandEffect::WorkCreated { execution_id } => execution_id,
+                other => panic!("unexpected effect {other:?}"),
+            };
+            (work_id.unwrap(), eid)
+        }
+        other => panic!("submit rejected: {other:?}"),
+    };
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    let issue = IssueRef {
+        repository: repo(),
+        issue: IssueId::trusted("issue-864"),
+        display_number: Some(864),
+    };
+    let mut effects = vec![Effect::ClaimSlot {
+        execution_id: eid.clone(),
+    }];
+    let resources = store
+        .transact(|tx| workloop_core::work::work_resources(tx, &work))
+        .unwrap();
+    for resource in resources {
+        effects.push(Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: resource.key(),
+                resource,
+                holder: ReservationHolder::Execution {
+                    execution_id: eid.clone(),
+                },
+                expires_at_unix_seconds: None,
+            },
+        });
+    }
+    effects.push(Effect::InsertIssueClaims {
+        work_id: work_id.clone(),
+        issues: vec![issue.clone()],
+    });
+    let mut parked = execution(&store, &eid);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    effects.push(Effect::UpdateExecution {
+        execution: parked,
+        expected_state: from,
+    });
+    store
+        .transact(|tx| {
+            for effect in &effects {
+                tx.apply(effect)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        store
+            .transact(|tx| tx.requests_for_execution(&eid))
+            .unwrap()
+            .is_empty(),
+        "fixture carries no request row"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .is_empty(),
+        "fixture carries no invocation row"
+    );
+    assert_eq!(held_claims(&store), (1, 2));
+    assert!(
+        store
+            .transact(|tx| tx.issue_claim(&issue))
+            .unwrap()
+            .is_some(),
+        "fixture holds the issue claim"
+    );
+
+    let sup = supervisor("clean-exit", root);
+    sup.drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    let e = execution(&store, &eid);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    let outcome = e.outcome.as_ref().expect("terminal outcome recorded");
+    assert_eq!(outcome.code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        outcome.detail.as_deref(),
+        Some("writer stop proven; recorded failure")
+    );
+    assert_eq!(held_claims(&store), (0, 0));
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue)).unwrap(),
+        None,
+        "terminal settle releases the issue claim"
+    );
+
+    sup.drive_stops_scoped(&store, NOW + 1, None, &mut || NOW + 1, None)
+        .unwrap();
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Failed);
+    assert_eq!(held_claims(&store), (0, 0));
+    assert!(
+        store
+            .transact(|tx| tx.nonterminal_executions())
+            .unwrap()
+            .is_empty(),
+        "no stopping row survives the settle"
+    );
+}
+
+/// #864 guard: a `stopping` Execution whose request row is still
+/// pending (no Invocation ever minted) is not the writerless shape —
+/// the dispatch gate can still bind and launch a writer, so both the
+/// supervisor stop drive and the sweep leave it stopping with its
+/// slot and reservations held.
+#[test]
+fn writerless_stopping_with_pending_request_is_not_settled_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("writerless-pending-req");
+    let (w, eid) = submit_and_admit(&store, "k-wl-pending");
+    let sup = supervisor("clean-exit", root);
+    cancel(&store, &w, "k-wl-pending-2");
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Stopping);
+    assert!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .is_empty(),
+        "no Invocation exists yet"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.requests_for_execution(&eid))
+            .unwrap()
+            .len(),
+        1,
+        "the pending request row survives the cancel"
+    );
+    assert_eq!(held_claims(&store), (1, 2));
+
+    sup.drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+    assert_eq!(
+        execution(&store, &eid).state,
+        ExecutionState::Stopping,
+        "the pending request blocks the writerless settle"
+    );
+    assert_eq!(held_claims(&store), (1, 2));
+
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        execution(&store, &eid).state,
+        ExecutionState::Stopping,
+        "the sweep's writerless arm skips a request-bearing Execution"
+    );
+    assert_eq!(held_claims(&store), (1, 2));
+}
+
 /// A missing PID alone releases nothing: an unresolved writer with no
 /// recorded identity cannot be signaled or proven, so the stop drives the
 /// Execution to `uncertain` and the slot and reservation stay held.
@@ -3607,5 +3801,721 @@ fn the_supervision_deadline_excludes_recorded_pause_time() {
         record.deadline_unix_seconds,
         Some(NOW + 2400),
         "the open pause span shifts the reported deadline too"
+    );
+}
+
+/// #888: the local supervisor persists bounded lifecycle evidence at
+/// meaningful transitions (prepared, spawned, exited) so an abnormal
+/// exit leaves durable facts even when the final report is absent or a
+/// later pass crashes before report collection.
+#[test]
+fn local_supervisor_persists_bounded_lifecycle_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-local");
+    let sup = supervisor("clean-exit", tmp_root("lifecycle-local"));
+    sup.consume_requests(&store, NOW).unwrap();
+    // Wait for the fixture worker to exit and the supervisor's poll to
+    // settle the Invocation.
+    let mut settled = false;
+    for _ in 0..200 {
+        sup.poll_invocations(&store, NOW).unwrap();
+        let invocations = store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap();
+        if invocations.iter().all(|i| !i.state.is_unresolved_writer()) {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(settled, "the clean-exit fixture worker settled");
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap();
+    let lifecycles: Vec<_> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(evidence.as_ref().clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !lifecycles.is_empty(),
+        "lifecycle evidence is durable in the observation log"
+    );
+    let latest = lifecycles.last().unwrap();
+    assert_eq!(latest.format_version, "taisan.invocation.lifecycle/1");
+    assert_eq!(latest.role, Some(InvocationRole::Coding));
+    assert!(latest.process.as_ref().and_then(|p| p.leader_pid).is_some());
+    assert!(latest.started_at_unix_seconds.is_some());
+    assert_eq!(
+        latest.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+    assert!(matches!(
+        latest.termination.exit_status,
+        workloop_core::lifecycle_evidence::ExitStatusEvidence::Exited { code: 0 }
+    ));
+    let kinds: Vec<_> = latest.milestones.iter().map(|m| m.kind).collect();
+    assert!(kinds.contains(&workloop_core::lifecycle_evidence::LifecycleMilestoneKind::Prepared));
+    assert!(
+        kinds.contains(&workloop_core::lifecycle_evidence::LifecycleMilestoneKind::ProcessSpawned)
+    );
+    assert!(
+        kinds.contains(&workloop_core::lifecycle_evidence::LifecycleMilestoneKind::ProcessExited)
+    );
+    // A later poll of the settled Invocation reports no duplicate
+    // lifecycle snapshots.
+    let before = lifecycles.len();
+    sup.poll_invocations(&store, NOW + 1).unwrap();
+    let after = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap()
+        .iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+    assert_eq!(before, after);
+}
+
+/// #888 shadow: terminal lifecycle evidence emits before the terminal
+/// ProcessState commit, is idempotent across a finish retry after that
+/// commit fails, and the child is still reaped once the process fact
+/// lands. Without that ordering, a Done Invocation could never re-enter
+/// finish_invocation and would keep both a zombie and nonterminal
+/// lifecycle evidence forever.
+#[test]
+fn finish_retry_after_terminal_process_failure_keeps_single_terminal_lifecycle_and_reaps() {
+    use workloop_core::lifecycle_evidence::{
+        InvocationLifecycle, LifecycleMilestoneKind, LifecyclePhase,
+    };
+    let root = tmp_root("finish-retry-lifecycle");
+    let db_path = root.join("store.db");
+    let store = SqliteStore::open(&db_path, 1).unwrap();
+    let (_w, eid) = submit_and_admit(&store, "k-finish-retry-lifecycle");
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_terminal_process BEFORE INSERT ON observations \
+             WHEN json_extract(NEW.fact,'$.kind')='process_state' \
+              AND json_extract(NEW.fact,'$.state')='exited' \
+             BEGIN SELECT RAISE(ABORT, 'injected terminal process failure'); END",
+        )
+        .unwrap();
+    let sup = supervisor("clean-exit", root);
+    sup.consume_requests(&store, NOW).unwrap();
+    wait_for(
+        || execution(&store, &eid).state == ExecutionState::Running,
+        "running",
+    );
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .remove(0);
+    let leader = invocation.process_identity.clone().unwrap();
+    let terminal_lifecycles = |store: &SqliteStore| -> Vec<InvocationLifecycle> {
+        store
+            .transact(|tx| tx.observations_for_execution(&eid))
+            .unwrap()
+            .into_iter()
+            .filter_map(|o| match o.fact {
+                ObservationFact::InvocationLifecycle { evidence }
+                    if evidence.phase == LifecyclePhase::Stopped =>
+                {
+                    Some(*evidence)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut failed = false;
+    for _ in 0..200 {
+        match sup.poll_invocations(&store, NOW) {
+            Ok(()) => {}
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        failed,
+        "the injected terminal ProcessState failure aborts the first finish"
+    );
+    let inv = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .remove(0);
+    assert_ne!(
+        inv.state,
+        InvocationState::Done,
+        "the failed terminal process commit leaves the Invocation retryable"
+    );
+    let before_retry = terminal_lifecycles(&store);
+    assert_eq!(
+        before_retry.len(),
+        1,
+        "terminal lifecycle evidence persisted before the terminal process commit"
+    );
+    assert_eq!(before_retry[0].phase, LifecyclePhase::Stopped);
+    assert_eq!(
+        before_retry[0]
+            .milestones
+            .iter()
+            .filter(|m| m.kind == LifecycleMilestoneKind::ProcessExited)
+            .count(),
+        1
+    );
+    assert_eq!(
+        before_retry[0]
+            .milestones
+            .iter()
+            .filter(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted)
+            .count(),
+        1
+    );
+
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_terminal_process;")
+        .unwrap();
+    let mut done = false;
+    for _ in 0..200 {
+        sup.poll_invocations(&store, NOW + 1).unwrap();
+        let state = store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .remove(0)
+            .state;
+        if state == InvocationState::Done {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(done, "the retried finish commits the terminal process fact");
+    let after_retry = terminal_lifecycles(&store);
+    assert_eq!(
+        after_retry.len(),
+        1,
+        "retrying finish never appends a duplicate terminal lifecycle snapshot"
+    );
+    assert_eq!(
+        after_retry[0]
+            .milestones
+            .iter()
+            .filter(|m| m.kind == LifecycleMilestoneKind::ProcessExited)
+            .count(),
+        1
+    );
+    assert_eq!(
+        after_retry[0]
+            .milestones
+            .iter()
+            .filter(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted)
+            .count(),
+        1
+    );
+    wait_for(
+        || {
+            let rc = unsafe { libc::kill(leader.pid, 0) };
+            rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        },
+        "reaped child after retried finish",
+    );
+}
+
+/// #888 shadow: a partially present required-artifact set is Missing (or
+/// Invalid when corrupt), never Produced because one member happened to be
+/// present.
+#[test]
+fn local_lifecycle_artifact_custody_requires_the_full_required_set() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-partial-artifact");
+    let (w, eid) = submit_and_admit(&store, "k-lifecycle-partial");
+    let sup = supervisor("clean-exit", root);
+    let request = store
+        .transact(|tx| {
+            let reqs = tx.pending_requests()?;
+            Ok(reqs.into_iter().next().expect("one request"))
+        })
+        .unwrap();
+    let workspace = sup.workspace_of(&w);
+    std::fs::create_dir_all(&workspace).unwrap();
+    let port = PosixProcessControl;
+    let identity = port
+        .spawn(
+            &[fixture_bin(), "clean-exit".into()],
+            &workspace,
+            &WorkerEnv::default(),
+        )
+        .expect("spawn");
+    wait_for(
+        || matches!(port.inspect(&identity), ProcessEvidence::Stopped { .. }),
+        "worker exit",
+    );
+    // Guarantee one required artifact is actually Present and another
+    // required artifact is absent, independent of fixture behavior.
+    std::fs::write(
+        workspace.join("artifact.json"),
+        b"{\"status\":\"done\",\"worker\":\"fixture\"}\n",
+    )
+    .unwrap();
+    store
+        .transact(|tx| {
+            let inv_id = tx.alloc_id("inv")?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(inv_id),
+                    request_id: request.request_id.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Running,
+                    process_identity: Some(identity.clone()),
+                    required_artifacts: vec![artifact("artifact.json"), artifact("second.json")],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request.request_id.clone(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    sup.poll_invocations(&store, NOW).unwrap();
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap();
+    let lifecycle = observations
+        .iter()
+        .rev()
+        .find_map(|o| match &o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(evidence.as_ref().clone()),
+            _ => None,
+        })
+        .expect("lifecycle observation recorded");
+    assert!(
+        matches!(
+            lifecycle.artifact.state,
+            workloop_core::lifecycle_evidence::ArtifactCustodyState::Missing { .. }
+        ),
+        "one present and one missing required artifact must not record Produced: {:?}",
+        lifecycle.artifact.state
+    );
+    let _ = port.reap(identity.pid);
+}
+
+/// #888 shadow: a local supervisor stop proof upgrades the recorded
+/// interruption from StopRequested (or None) to StopProven, matching
+/// the remote endpoint's note_stopped transition.
+#[test]
+fn local_stop_proof_transitions_stop_requested_to_stop_proven() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-stop-proven");
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-stop-proven");
+    let sup = supervisor("hang", root);
+    sup.run_once(&store, NOW).unwrap();
+    wait_for(
+        || execution(&store, &eid).state == ExecutionState::Running,
+        "running",
+    );
+    let e = execution(&store, &eid);
+    cancel(&store, &e.work_id, "k-lifecycle-stop-proven-cancel");
+    for _ in 0..80 {
+        sup.run_once(&store, NOW).unwrap();
+        if execution(&store, &eid).state == ExecutionState::Cancelled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Cancelled);
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap();
+    let latest = observations
+        .into_iter()
+        .rev()
+        .find_map(|o| match o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+            _ => None,
+        })
+        .expect("lifecycle observation recorded");
+    assert_eq!(
+        latest.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+    assert!(
+        matches!(
+            latest.interruption,
+            workloop_core::lifecycle_evidence::InterruptionEvidence::StopProven { .. }
+        ),
+        "settled stop proof is StopProven, never still StopRequested: {:?}",
+        latest.interruption
+    );
+    assert!(latest.milestones.iter().any(|m| {
+        m.kind == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted
+    }));
+}
+
+/// #888 shadow: the local supervisor's lifecycle member inspection
+/// must reject a worker-planted symlink at the out directory rather
+/// than reporting host file metadata through the ancestor-following
+/// leaf stat.
+#[test]
+fn local_lifecycle_ignores_symlinked_out_directory() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-out-symlink");
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-out-symlink");
+    let sup = supervisor("clean-exit", root);
+    sup.consume_requests(&store, NOW).unwrap();
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("invocation spawned");
+    let out_dir = workloop_exec::request_v2::invocation_io_root(&sup.workspace_root)
+        .join(workloop_exec::isolation::sanitize_key(&invocation.id.0))
+        .join("out");
+    let host = sup.workspace_root.join("host-out");
+    std::fs::create_dir_all(&host).unwrap();
+    for name in [
+        "report.json",
+        "runtime.log",
+        "handoff.json",
+        "artifact.json",
+    ] {
+        std::fs::write(host.join(name), b"host-bytes").unwrap();
+    }
+    std::fs::create_dir_all(out_dir.parent().unwrap()).unwrap();
+    match std::fs::symlink_metadata(&out_dir) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&out_dir).unwrap(),
+        Ok(_) => std::fs::remove_file(&out_dir).unwrap(),
+        Err(_) => {}
+    }
+    std::os::unix::fs::symlink(&host, &out_dir).unwrap();
+
+    let mut settled = false;
+    for _ in 0..200 {
+        sup.poll_invocations(&store, NOW).unwrap();
+        if store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .iter()
+            .all(|i| !i.state.is_unresolved_writer())
+        {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(settled, "the fixture worker settled");
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap();
+    let latest = observations
+        .into_iter()
+        .rev()
+        .find_map(|o| match o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+            _ => None,
+        })
+        .expect("lifecycle observation recorded");
+    assert!(
+        matches!(
+            latest.report,
+            workloop_core::lifecycle_evidence::OutputEvidence::Unsafe { .. }
+        ),
+        "symlinked out must never report host report.json metadata: {:?}",
+        latest.report
+    );
+    assert!(matches!(
+        latest.log,
+        workloop_core::lifecycle_evidence::OutputEvidence::Unsafe { .. }
+    ));
+    assert!(matches!(
+        latest.artifact.handoff,
+        workloop_core::lifecycle_evidence::OutputEvidence::Unsafe { .. }
+    ));
+}
+
+/// #888 shadow: a local invocation later observed alive after an
+/// unproven spawn (StartOutcomeUnknown termination) must transition to
+/// Running with pending termination evidence, never a Running record
+/// retaining the earlier unknown exit/timeout fields.
+#[test]
+fn local_running_transition_clears_stale_start_unknown_termination() {
+    use workloop_core::lifecycle_evidence::{
+        ExitStatusEvidence, InvocationLifecycle, LifecycleMilestoneKind, LifecyclePhase,
+        TerminationEvidence, TimeoutStatusEvidence,
+    };
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-running-termination");
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-running-termination");
+    let sup = supervisor("hang", root);
+    sup.run_once(&store, NOW).unwrap();
+    wait_for(
+        || execution(&store, &eid).state == ExecutionState::Running,
+        "running",
+    );
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("invocation spawned");
+    let request = store
+        .transact(|tx| tx.request(&invocation.request_id))
+        .unwrap()
+        .expect("request");
+    let latest_lifecycle = |store: &SqliteStore| -> Option<InvocationLifecycle> {
+        store
+            .transact(|tx| tx.observations_for_execution(&eid))
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find_map(|o| match o.fact {
+                ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+                _ => None,
+            })
+    };
+    let mut stale = latest_lifecycle(&store).expect("launch lifecycle");
+    stale.set_phase(LifecyclePhase::Unknown);
+    stale.termination = TerminationEvidence {
+        exit_status: ExitStatusEvidence::Unknown {
+            reason: "spawn outcome unproven".into(),
+        },
+        timeout: TimeoutStatusEvidence::Unknown {
+            reason: "start outcome unproven".into(),
+        },
+        observed_at_unix_seconds: Some(NOW),
+        detail: Some("start outcome unproven".into()),
+    };
+    stale.record_milestone(LifecycleMilestoneKind::StartOutcomeUnknown, NOW, None);
+    stale.revision += 1;
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: Some(DeliveryId {
+                        scope: DeliveryScope::Local,
+                        source: "test".into(),
+                        event_id: "stale-start-unknown".into(),
+                    }),
+                    subject_work_id: Some(request.work_id.clone()),
+                    subject_execution_id: Some(eid.clone()),
+                    fact: ObservationFact::InvocationLifecycle {
+                        evidence: Box::new(stale),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    sup.poll_invocations(&store, NOW + 1).unwrap();
+
+    let latest = latest_lifecycle(&store).expect("lifecycle after poll");
+    assert_eq!(latest.phase, LifecyclePhase::Running);
+    assert_eq!(
+        latest.termination,
+        TerminationEvidence::pending(),
+        "a Running record must not retain earlier StartOutcomeUnknown exit/timeout evidence"
+    );
+    assert!(
+        latest
+            .milestones
+            .iter()
+            .any(|m| m.kind == LifecycleMilestoneKind::StartOutcomeUnknown),
+        "the earlier unproven-start milestone remains in bounded history"
+    );
+
+    let e = execution(&store, &eid);
+    cancel(&store, &e.work_id, "k-lifecycle-running-termination-cancel");
+    for _ in 0..80 {
+        sup.run_once(&store, NOW).unwrap();
+        if execution(&store, &eid).state == ExecutionState::Cancelled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Cancelled);
+}
+
+/// #888 shadow: a running worker owns its out files, so repeatedly
+/// appending to runtime.log across polls must not append a new durable
+/// lifecycle observation per poll. The first observed presence is
+/// recorded once; final exit settles the inventory.
+#[test]
+fn local_lifecycle_observations_do_not_grow_with_worker_log_churn() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-log-churn");
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-log-churn");
+    let sup = supervisor("hang", root);
+    sup.run_once(&store, NOW).unwrap();
+    wait_for(
+        || execution(&store, &eid).state == ExecutionState::Running,
+        "running",
+    );
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("invocation spawned");
+    let out_dir = workloop_exec::request_v2::invocation_io_root(&sup.workspace_root)
+        .join(workloop_exec::isolation::sanitize_key(&invocation.id.0))
+        .join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let lifecycle_count = |store: &SqliteStore| -> usize {
+        store
+            .transact(|tx| tx.observations_for_execution(&eid))
+            .unwrap()
+            .into_iter()
+            .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+            .count()
+    };
+    std::fs::write(out_dir.join("runtime.log"), b"a").unwrap();
+    sup.poll_invocations(&store, NOW + 1).unwrap();
+    let baseline = lifecycle_count(&store);
+    for i in 2..8usize {
+        std::fs::write(out_dir.join("runtime.log"), vec![b'x'; i * 1024]).unwrap();
+        sup.poll_invocations(&store, NOW + 1 + i as i64).unwrap();
+        assert_eq!(
+            lifecycle_count(&store),
+            baseline,
+            "worker log growth must not append lifecycle observations per poll"
+        );
+    }
+
+    // Clean up the resident fixture worker.
+    let e = execution(&store, &eid);
+    cancel(&store, &e.work_id, "k-lifecycle-log-churn-cancel");
+    for _ in 0..80 {
+        sup.run_once(&store, NOW).unwrap();
+        if execution(&store, &eid).state == ExecutionState::Cancelled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Cancelled);
+}
+
+/// Inject a SQLite trigger that fails every durable lifecycle
+/// observation write, reproducing a lifecycle storage failure without
+/// corrupting the authoritative process/Invocation rows.
+fn fail_lifecycle_observation_writes(db_path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute(
+        "CREATE TRIGGER fail_lifecycle_insert BEFORE INSERT ON observations \
+         WHEN NEW.fact LIKE '%invocation_lifecycle%' \
+         BEGIN SELECT RAISE(ABORT, 'injected lifecycle observation failure'); END",
+        [],
+    )
+    .unwrap();
+}
+
+/// #888 shadow: local lifecycle emission is diagnostic-only. A
+/// lifecycle observation write failure after the consume commit must
+/// not abort the launch or later finish processing.
+#[test]
+fn lifecycle_observation_failure_never_aborts_launch_or_finish() {
+    let root = tmp_root("lifecycle-write-failure-launch");
+    let db_path = root.join("store.db");
+    let store = SqliteStore::open(&db_path, 1).unwrap();
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-write-failure");
+    fail_lifecycle_observation_writes(&db_path);
+    let sup = supervisor("clean-exit", root);
+    sup.consume_requests(&store, NOW)
+        .expect("lifecycle evidence failure must not abort consume/launch");
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("invocation committed");
+    wait_for(
+        || {
+            store
+                .transact(|tx| tx.invocations_for_execution(&eid))
+                .unwrap()
+                .into_iter()
+                .any(|i| i.process_identity.is_some())
+        },
+        "invocation spawned despite lifecycle write failure",
+    );
+    assert!(
+        invocation.request_id == format!("{}:inv:0", eid.0) || !invocation.request_id.is_empty(),
+        "invocation identity recorded"
+    );
+    let mut settled = false;
+    for _ in 0..200 {
+        sup.poll_invocations(&store, NOW).unwrap();
+        if store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .iter()
+            .all(|i| !i.state.is_unresolved_writer())
+        {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        settled,
+        "finish settles despite the lifecycle observation write failure"
+    );
+    let lifecycles = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+    assert_eq!(
+        lifecycles, 0,
+        "failed lifecycle writes degrade to missing diagnostic evidence"
+    );
+}
+
+/// #888 shadow: the same lifecycle write failure during stop intent/
+/// stop-proof emission must not abort stop processing.
+#[test]
+fn lifecycle_observation_failure_never_aborts_stop_processing() {
+    let root = tmp_root("lifecycle-write-failure-stop");
+    let db_path = root.join("store.db");
+    let store = SqliteStore::open(&db_path, 1).unwrap();
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-write-failure-stop");
+    fail_lifecycle_observation_writes(&db_path);
+    let sup = supervisor("hang", root);
+    sup.run_once(&store, NOW)
+        .expect("launch proceeds despite lifecycle write failure");
+    wait_for(
+        || {
+            execution(&store, &eid).state == ExecutionState::Running
+                && store
+                    .transact(|tx| tx.invocations_for_execution(&eid))
+                    .unwrap()
+                    .iter()
+                    .any(|i| i.process_identity.is_some())
+        },
+        "running",
+    );
+    let e = execution(&store, &eid);
+    cancel(&store, &e.work_id, "k-lifecycle-write-failure-stop-cancel");
+    let mut cancelled = false;
+    for _ in 0..80 {
+        sup.run_once(&store, NOW).unwrap();
+        if execution(&store, &eid).state == ExecutionState::Cancelled {
+            cancelled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        cancelled,
+        "stop processing settles despite lifecycle observation write failure"
     );
 }

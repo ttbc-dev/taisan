@@ -28,10 +28,141 @@ partial receipts before it may advertise the operation.
 | `open_change_request { source_branch, target_branch, title, body }` | `POST /repos/{owner}/{repo}/pulls` | `ChangeOpened { change, head, source_branch, target_branch }` — `change` binds the repository-scoped stable PR identity (node/database ID), not the display number; `head` is the exact source revision opened | Validation refusal → `failed`; timeout after the request may have landed → `unknown`, reconciled by listing PRs for the recorded head revision under the original binding and matching the intent's target/title/body payload — a pull's head follows its source branch, so a foreign change can reach the recorded revision, and with no recorded push the intent stays `unknown`, never adopted from the branch alone |
 | `update_change_request { change, expected_head, … }` | `PATCH /repos/{owner}/{repo}/pulls/{n}` after an immediate head re-read (`GET …/pulls/{n}`) | `MetadataUpdated { change, head, fields_digest }` | Head moved since `expected_head` → abort before writing, `failed` receipt, and a fresh `ChangeHead` observation; the write never lands at a stale target |
 | `post_comment { change, expected_head, marker, body }` | `POST /repos/{owner}/{repo}/issues/{n}/comments` after an immediate head re-read | `CommentPosted { change, comment_id, actor, marker, body_digest, target }` — the host's stable comment ID and the authenticated actor | Same head guard as `update_change_request`; a comment is never adopted onto a different head |
+| `publish_review_feedback { change, head, body, inline_comments }` | `POST /repos/{owner}/{repo}/pulls/{n}/reviews` with `commit_id` bound to the recorded `head` and `event: COMMENT` (plus the optional `comments` array of inline review comments at `path`/`line`/`side: RIGHT`), after an immediate head re-read | `ReviewPublished { change, review_id, head, body_digest, comments_digest, comments_degraded }` — the host's stable review ID, a digest of the stored body, and a digest of the inline comments actually observed on the remote review (via the findings surface `review_id` + `path`/`line`/`body`) | Head moved → abort before writing, `failed` receipt, fresh `ChangeHead`; a returned review bound to a different `commit_id`, a response body differing from the recorded payload, an observed inline-comment set differing from the payload (missing/extra/mutated), or a missing/unattributable host-reported author → `unknown` (a foreign author records `reviewer_actor_mismatch`); a definite refusal of the inline-anchor POST degrades once to a body-only review carrying the deterministic folded body (`comments_degraded: true`, no inline comments); lost response → `unknown`, never retried blindly — reconciled by the reviews listing matching the normal or degraded body on the bound head, observing the review's actual inline comments, and rejecting comment mismatches; a body-identical review on another head, or two matching reviews, never settles the intent |
+| `reply_to_thread { change, thread_id, marker, body }` | GraphQL `addPullRequestReviewThreadReply` — the posted body carries the marker as an HTML-comment envelope, exactly like `post_comment` | `ReplyPosted { change, thread_id, marker, reply_id, body_digest }` — the host's stable comment node ID | An absent thread or one belonging to another change → definite `failed` refusal (the pre-write ownership read fetches no comment page, so a long thread still accepts a reply); a write response whose stored body lacks the marker envelope or differs from the recorded payload, or whose host-reported author is missing/unattributable → `unknown` (a foreign author records `reviewer_actor_mismatch`); lost response → `unknown`, reconciled by the `node(id:)` thread read scanning for the marked reply — a marker with a different stored body or multiple marked replies stays `unknown`; a comment listing that would exceed the first page is indeterminate for a possibly-attempted effect, never a partial prefix |
+| `resolve_thread { change, thread_id, head }` | GraphQL `resolveReviewThread`, after the same comment-free thread-ownership check and an immediate head re-read | `ThreadResolved { change, thread_id, target, observed, relation }` — the resolved bit and observed head read back after the write | Head moved → abort before writing, `failed` receipt, fresh `ChangeHead`; a read-back that cannot confirm `resolved` or whose host-reported `resolvedBy` is missing/unattributable → `unknown` (a foreign resolver records `reviewer_actor_mismatch`; the state read does not depend on a complete comment page); lost response → `unknown`, reconciled by the thread read plus observed-head relation |
+| `mark_ready { change, expected_head }` | GraphQL `markPullRequestReadyForReview` on the pull's node id, after an immediate head re-read | `ReadyObserved { change, head, observed, relation }` — the post-write draft bit and head a fresh read observes | Head moved → abort before writing, `failed` receipt, fresh `ChangeHead`; an unreported draft bit or missing/unattributable host-reported ready actor is indeterminate, never a guessed state (a foreign ready actor records `reviewer_actor_mismatch`); already non-draft (including a newly opened pull — `POST /pulls` omits `draft`) settles `applied` from the reconcile read with no second write; lost response → `unknown`, reconciled by the pull's draft bit |
 
 A head read is not atomic with the subsequent write: every head-bound
 operation re-reads immediately before writing and re-observes afterward.
 The fixtures model exactly this guard point.
+
+The `post_comment` body and its marker are separate layers: the body is
+opaque to the transport, which appends the intent's marker as a trailing
+`<!-- <marker> -->` envelope for reconciliation (`logical_comment_body`
+strips exactly that tail before comparing the stored body). A
+review-verdict publication is delivered through
+`publish_review_feedback` (`pulls/{n}/reviews`, `commit_id` bound to the
+verdict head, `event: COMMENT`, optional inline `comments` array on the
+same POST) under the configured review role actor, not through
+`post_comment`: its body is the hermes shadow-review summary format
+(state/verdict/reconciled/snapshot lines) plus the folded
+`Findings without a resolvable inline anchor:` section with advisory
+`<!-- shadow-review {...} -->` markers, while anchored findings ride
+the review's `comments` array as one inline review comment each at
+their safe `path:line` on the RIGHT side (#904). Its durable obligation
+marker `wl-review-verdict-<publication_id>` stays on the ledger row and
+is never appended to the review body or comment. The review reconcile
+path matches the exact recorded body on the bound head and verifies the
+host-reported author equals the bound review actor (a foreign author
+records `reviewer_actor_mismatch`; multiple matches stay indeterminate),
+and the applied receipt's body digest and inline comments digest must
+match the recorded payload and the inline comments actually observed on
+the remote review. A definite refusal of the inline-anchor POST retries
+once body-only with the inline findings folded into the deterministic
+degraded body (`comments_degraded: true`); reconcile matches either the
+normal or degraded body and requires the observed comments to match
+(normal: exact payload; degraded: empty). The review-state poll skips a
+remote review that matches a recorded publication obligation's exact
+body or deterministic degraded body, bound head, and review actor
+(taisan's own verdict artifact, not independent review evidence) and
+filters that review id's inline comments out of the polled findings
+set. When only own prior-head publication reviews
+remain, the poll still records the complete-empty stream fact for the
+current head; an own review on the poll head itself records nothing.
+See [review-publication](review-publication.md) §3.
+
+The upserted review status comment (`HostAction::UpsertComment`,
+#334/#902, minted under the review role actor for #926) uses the
+transport marker `shadow-status` and its body starts
+with the locating `<!-- shadow-status -->` line plus the hidden
+`<!-- shadow-status {...} -->` heads marker. The transport appends its
+own trailing `<!-- shadow-status -->` envelope; `logical_comment_body`
+strips that tail, so the body's leading locating marker keeps
+`find_comment`/`update_comment` patching the one status comment per PR in
+place. `find_comment` matches only that exact trailing envelope, so a
+marker string embedded inside another comment's body (such as a
+resolution reason quoting `<!-- shadow-status -->`) is never adopted;
+see [review-signals](review-signals.md) §3.1.
+
+The upserted hermes per-head signal (`HostAction::UpsertComment`, #928)
+uses the transport marker `shadow-review-head`, mints under the Review
+role actor when one is bound (#926 owns the status comment's identity),
+and carries `<!-- shadow-review-head {...} -->` as an advisory marker
+inside the body; the appended trailing `<!-- shadow-review-head -->`
+envelope is the upsert key, so the JSON marker never collides with it
+and the one comment per PR is patched in place. Its body shape and
+state mapping are in [review-signals](review-signals.md) §3.2.
+
+## Change-request payload derivation (#702)
+
+The stage-2 `open_change_request` mint derives `title` and `body`
+deterministically from the approved spec payload; no worker-report field
+is consumed.
+
+**Body** is a Markdown template built from allowlisted spec fields only:
+
+```markdown
+## Intent
+
+<spec.payload.intent>
+
+## Sources
+
+- <repository> issue <#display_number (issue_id) | issue_id> @ <source_revision> (digest <content_digest>)
+
+## Verification
+
+- `<verification_argv joined with spaces>`
+
+## Required checks
+
+- <required_checks entry>
+
+work: <work_id>
+```
+
+- Each `sources` entry renders the repository, display number (or issue
+  id when no display number exists), recorded `source_revision`, and
+  `content_digest`; each field is bounded to 128 characters with `…`,
+  and each rendered list item (source, verification command, required
+  check) is bounded to 300 bytes with `…` when longer; a verification
+  command is truncated inside its code span so the closing backtick
+  fence is always preserved.
+- Each `verification_argv` command renders on its own line as a
+  CommonMark code span (the fence grows when the command contains
+  backticks).
+- Empty optional lists (`sources`, `verification_argv`, `required_checks`)
+  omit their section entirely; the intent and trailing `work:` line are
+  always present.
+- The whole body is bounded to 4000 bytes. Truncation is deterministic
+  and explicit: a long intent ends with `…` plus `_(intent truncated)_`,
+  and a list that cannot fit ends with a `- … (N more <noun> omitted;
+  list truncated)` line.
+- Fields rendered on a single line (body sections and the derived
+  title) flatten embedded control characters to spaces. Only the fields
+  above are rendered — no secrets, store paths, or other internal state
+  appear.
+
+**Title** is derived from the intent's first line that is non-empty
+after normalization:
+
+1. Flatten control characters to spaces, collapse whitespace runs to
+   single spaces, and trim trailing sentence punctuation. A line that
+   collapses to empty (control-only or punctuation-only) is skipped; if
+   no line remains, the title is empty.
+2. If the result is at most 70 characters, use it as-is.
+3. Otherwise cut at the last whitespace within the first 70 characters
+   whose prefix trims to non-empty, else hard-cut at 70, trim trailing
+   punctuation, and append `…`. When the first 70 characters are only
+   punctuation/whitespace, leading punctuation is skipped and the same
+   rule is applied to the remaining text (cut at the last whitespace
+   within 70 characters or hard-cut at 70, and append `…` when that
+   remaining text still exceeds 70 characters).
+
+The derivation is deterministic for an identical spec, so the action
+payload and its `payload_digest` stay stable across re-mints; dedup,
+idempotency, and reconciliation behavior are unchanged.
 
 ## Read paths
 
@@ -41,7 +172,9 @@ The fixtures model exactly this guard point.
 | Change request head/state | `GET /repos/{owner}/{repo}/pulls/{n}` | `head.sha` binds the exact revision; `merged`/`state` is a host fact, never a Core verdict |
 | Checks | `GET …/commits/{sha}/check-runs`, commit statuses | Named check identities and conclusions bound to the exact revision examined; missing/unavailable required checks never become passing |
 | Reviews / findings | `GET …/pulls/{n}/reviews`, `…/pulls/{n}/comments`, GraphQL review threads | Findings keep their review target and source availability; empty findings are meaningful only with an available source |
+| Review thread | GraphQL `node(id:)` on `PullRequestReviewThread` | The thread read binds its owning pull's node id — a foreign thread is a definite absence; a comment listing past the first page is indeterminate, never a truncated prefix reported as whole |
 | Issue content | `GET /repos/{owner}/{repo}/issues/{n}` | Admission input: allowlisted issue identity, content revision token (`updated_at` plus content digest), and provenance |
+| Issue comments | `GET /repos/{owner}/{repo}/issues/{n}/comments` | Scoped to the repository and stable change-request identity; returns typed comment identities, stored bodies, and host-reported authors (`GitHubApi::issue_comments`, `RemoteIssueComment`) |
 
 ## Capability mapping
 
@@ -65,7 +198,11 @@ leaves intents `pending`, never a fabricated failure.
 | `review_read` | `GET …/pulls/{n}/reviews` | Review state for the examined head only |
 | `review_findings_read` | reviews + review comments + threads | Preserves old-head evidence and source availability: a complete round is claimed only after the findings surface answered (a review that requests changes counts as a finding); an unread surface records the review `unavailable`, never a clean empty round; an empty review stream with that surface answered is the complete-empty round for the head it examined |
 | `comment_create` | `POST …/issues/{n}/comments` | Head-bound write; contract baseline names this `comment_write` — same operation, one mapping |
-| `thread_resolve` | GraphQL `resolveReviewThread` | Executable as `resolve_thread` (`HostAction::ResolveThread`); covered by HC-OPT-07 on fixtures declaring it |
+| `comment_read` | `GET …/issues/{n}/comments` | Mandatory baseline read; typed read-model row `GitHubApi::issue_comments` returning `RemoteIssueComment` rows, declared by `GitHubAdapter::declared_capabilities()`; covered by HC-READ-02 on fixtures declaring `comment_read` and on `adapter-real` |
+| `review_feedback` | `POST …/pulls/{n}/reviews` event `COMMENT` with `commit_id` | Executable as `publish_review_feedback` (`HostAction::PublishReviewFeedback`); head-bound; covered by HC-OPT-05 on fixtures declaring it and on `adapter-real` |
+| `thread_reply` | GraphQL `addPullRequestReviewThreadReply` | Executable as `reply_to_thread` (`HostAction::ReplyToThread`); the marker envelope reconciles a lost response; covered by HC-OPT-06 on fixtures declaring it and on `adapter-real` |
+| `thread_resolve` | GraphQL `resolveReviewThread` | Executable as `resolve_thread` (`HostAction::ResolveThread`); head-bound; covered by HC-OPT-07 on fixtures declaring it and on `adapter-real` |
+| `mark_ready` (`ready`) | GraphQL `markPullRequestReadyForReview` | Executable as `mark_ready` (`HostAction::MarkReady`); head-bound, reconciled by the pull's draft bit; covered by HC-OPT-02 on fixtures declaring it and on `adapter-real` |
 | `issue_read` | `GET …/issues/{n}` | Admission source reads with revision/digest provenance |
 | `issue_list` | `GET …/issues` / search | Selector-facing enumeration; scoped to allowlisted repositories |
 | `checks_read` | check-runs / statuses endpoints | Exact-revision evidence for readiness lanes |
@@ -83,17 +220,23 @@ declarable but unusable at the effect boundary. `review_feedback`,
 `thread_reply`, `thread_resolve`, and `ready`/`mark_ready` left this
 table: `HostAction::{PublishReviewFeedback, ReplyToThread,
 ResolveThread, MarkReady}` and the matching `HostCapability` names are
-in the vocabulary, and the `HC-OPT-*` matrix rows cover them on
-fixtures that declare them — see the conformance matrix. The rows that
+in the vocabulary, `GhCliApi` implements them (#835 — the review-lane
+writes `reviewer_preflight` requires), and the `HC-OPT-*` matrix rows
+cover them on fixtures that declare them and on `adapter-real` — see
+the conformance matrix. `comment_read` also left this table: the
+`HostCapability` name exists, the typed read-model row
+`GitHubApi::issue_comments` returns `RemoteIssueComment` rows,
+`GitHubAdapter::declared_capabilities()` declares it, and the
+`HC-READ-02` matrix row covers it on fixtures that declare it and on
+`adapter-real`; reads have no `HostAction` by design. The rows that
 remain stay explicit-unsupported: an accepted Work requiring them
 cannot weaken them into a comment or a review submission (HC-CAP-03).
 
 | Contract capability | Contract set | GitHub surface | Missing executable element | Status |
 | --- | --- | --- | --- | --- |
-| `inline_comment` | optional extension | `POST …/pulls/{n}/comments` at a validated diff position | `HostAction` variant and `HostCapability` name | Not in vocabulary — position validation against an immutable diff snapshot belongs to the adapter that implements it |
+| `inline_comment` | optional extension | `POST …/pulls/{n}/comments` at a validated diff position | `HostAction` variant and `HostCapability` name | Not in vocabulary — position validation against an immutable diff snapshot belongs to the adapter that implements it; review-verdict findings ride `publish_review_feedback`'s inline `comments` array instead (#904) |
 | `approve` | optional extension | `POST …/pulls/{n}/reviews` event `APPROVE` | `HostAction` variant and `HostCapability` name | Not in vocabulary — requires independently observable evidence and actor-eligibility proof |
 | `request_changes` | optional extension | `POST …/pulls/{n}/reviews` event `REQUEST_CHANGES` | `HostAction` variant and `HostCapability` name | Not in vocabulary — host-native decision, not ordinary criticism |
-| `comment_read` | mandatory baseline, not optional | `GET …/issues/{n}/comments` | `HostCapability` name and typed read-model rows — reads have no `HostAction` by design | Baseline capability outside the executable set; the typed read-model rows are an uncovered matrix gap (HC-READ-01), tracked separately |
 
 ## Identity scoping
 

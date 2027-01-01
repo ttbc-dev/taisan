@@ -1224,6 +1224,130 @@ fn an_adopt_rebinds_the_binding_row_to_the_live_work() {
         .unwrap();
 }
 
+/// An adopt that re-binds the change's row away from a superseded Work
+/// re-checks that Work's execution-less wait in the same commit: the
+/// binding row and the embedded adoption record that held it closed are
+/// stale linkage once the row names the new Work, so the marker anchors
+/// at the re-bind rather than leaking automatic time until an unrelated
+/// transition (#831).
+#[test]
+fn an_adopt_rebind_settles_the_superseded_works_wait() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-1", &head);
+    // An open arm on the bound head — the machinery continuation that,
+    // with the binding row and w-1's embedded adoption record, keeps
+    // its execution-less wait held closed.
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &head),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    // w-1's Execution goes terminal: with those linkages live the wait
+    // stays machinery-owned — no marker anchors.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the change's linkage keeps the soon-superseded Work's wait closed"
+    );
+    // adopt-2 re-binds the row to w-2; the same commit re-checks w-1's
+    // wait and the marker anchors at the re-bind.
+    let (w2, _e2, _seq2) = adopt(&store, "adopt-2", &head);
+    assert_eq!(bound_row(&store).work_id, w2);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the re-bind opens the superseded Work's wait marker"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w2))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the admitted Work's own Execution keeps its wait closed"
+    );
+}
+
+/// #831: an arm opening on a re-bound change must not close a
+/// stale-linked Work's wait. w-1's embedded adoption record still
+/// names the change after the re-bind to w-2 — it is superseded
+/// linkage, so the arm-open `close_wait` may only fold the wait of the
+/// Work the machinery actually continues.
+#[test]
+fn an_arm_open_does_not_close_a_stale_linked_works_wait() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-1", &head);
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let (w2, e2, _seq2) = adopt(&store, "adopt-2", &head);
+    assert_eq!(bound_row(&store).work_id, w2);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the re-bind opens the superseded Work's wait marker"
+    );
+    // A terminal non-cancelled Work (its `failed` Execution) opens its
+    // execution-less wait; the fresh arm is its machinery continuation.
+    set_execution_state(&store, &e2, ExecutionState::Queued, ExecutionState::Failed);
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&w2)?.expect("usage row");
+            usage.human_wait_open_since_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &head),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the stale-linked superseded Work's marker stays open"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w2))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the arm is w-2's continuation — its marker closes"
+    );
+}
+
 /// The row check carries the same `ineligible` shape when the bound
 /// Work is a live lane Work the `change_binding` column never carried
 /// (#599): adoption stays refused, naming the owner.
@@ -1244,6 +1368,63 @@ fn an_adopt_against_a_live_bound_lane_work_is_ineligible() {
         ),
         "a live bound lane Work refuses the adoption: {d:?}"
     );
+}
+
+/// Regression (#326): a live-binding adopt refusal is a bounded
+/// re-checkable condition — never persisted for replay — so the
+/// identical resubmission after the bound Work settles is decided
+/// fresh, not replayed as a stale rejection.
+#[test]
+fn an_adopt_binding_refusal_is_rechecked_never_replayed() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _) = adopt(&store, "adopt-holder", &head);
+    let refused = adopt_decision(&store, "adopt-recheck", &head);
+    assert!(
+        matches!(
+            &refused,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                current_work_id: Some(id),
+                ..
+            } if *id == w1
+        ),
+        "a live bound Work refuses the adoption: {refused:?}"
+    );
+    // No persisted decision under the refusal's key — a saved
+    // rejection would freeze the marker's verdict past the marker's
+    // own death.
+    assert!(
+        store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("cli".into()),
+                &Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                "adopt-recheck"
+            ))
+            .unwrap()
+            .is_none(),
+        "a live-binding adopt refusal must never persist for replay"
+    );
+    // The bound Work settles and the identical resubmission re-decides
+    // — admitted, re-binding the row inside its commit.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let retried = adopt_decision(&store, "adopt-recheck", &head);
+    let CommandDecision::Accepted {
+        work_id: Some(w2), ..
+    } = &retried
+    else {
+        panic!("the freed binding admits the resubmission fresh: {retried:?}")
+    };
+    assert_ne!(*w2, w1);
+    assert_eq!(bound_row(&store).work_id, *w2);
 }
 
 /// A CLI-`adopt`ed Work is write-capable (#382): the `cli_adopted`
@@ -1355,14 +1536,10 @@ fn an_adopted_works_queued_producer_defers_the_arm() {
         "no review mints into a queued producer vehicle"
     );
 
-    // The producer settles terminal — the arm mints its review
-    // successor under the live adopted Work.
-    set_execution_state(
-        &store,
-        &e1,
-        ExecutionState::Queued,
-        ExecutionState::Cancelled,
-    );
+    // The producer settles terminal (contract-eligible `failed` — a
+    // `cancelled` vehicle never mints a successor, #910) — the arm
+    // mints its review successor under the live adopted Work.
+    set_execution_state(&store, &e1, ExecutionState::Queued, ExecutionState::Failed);
     let report = service(&store, NOW + DEBOUNCE as i64 + 10);
     assert_eq!(report.armed, 1);
     let requests = store.transact(|tx| tx.pending_requests()).unwrap();
@@ -1592,6 +1769,45 @@ fn a_mid_scan_deadline_stops_the_arm_sweep() {
         arm_for(&store, "cr-2").unwrap().state,
         ArmState::Pending,
         "the unvisited tail must wait for the next pass"
+    );
+}
+
+/// #329 review: a window that expires while only arms the pass would
+/// skip remain has stopped no serviceable work — an arm still inside
+/// its quiet window must not arm the sweep deadline, so the report
+/// carries no cut (the same filter-before-arm rule the refresh and
+/// retention loops apply).
+#[test]
+fn a_non_due_arm_never_arms_the_sweep_window() {
+    let store = store();
+    // One open arm still inside its quiet window — nothing is due.
+    arm_review(&store, &config(), &request(Some("work/w-a"), "aaa"), NOW).unwrap();
+    // The deadline already passed before the pass ran: the non-due arm
+    // must not stamp a cut.
+    let report = service_review_arms(
+        &store,
+        &config(),
+        NOW,
+        &mut || NOW + 100,
+        Some(NOW + 50),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.scanned, 0, "{report:?}");
+    assert!(
+        !report.deferred_scan,
+        "an unserviceable arm arms no window cut: {report:?}"
+    );
+    // And a due arm still arms it — the ordering swap did not mute the
+    // real cut.
+    let base = NOW + DEBOUNCE as i64;
+    let mut ticks = [base + 100].into_iter();
+    let mut clock = move || ticks.next().unwrap_or(base + 100);
+    let report =
+        service_review_arms(&store, &config(), base, &mut clock, Some(base + 50), None).unwrap();
+    assert!(
+        report.deferred_scan,
+        "a due arm still arms the expired window: {report:?}"
     );
 }
 
@@ -2367,7 +2583,473 @@ fn an_evaluation_failure_rolls_back_only_that_arms_attempt() {
     );
 }
 
+/// #910: after cancellation, the only way back is explicit operator
+/// recovery — a new Work via `adopt`, which re-binds the change. The
+/// old armed arm stays ledger history but neither covers nor charges
+/// the D7 bound, and the new Work receives its own review vehicle.
+#[test]
+fn an_explicit_adopt_recovers_a_cancelled_work_and_reopens_review_arming() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-recover-1", &head);
+    let mut cfg = config();
+    cfg.policy.max_review_arms_per_change = 1;
+
+    arm_review(&store, &cfg, &request(Some("contrib/feature"), &head), NOW).unwrap();
+    service_with(&store, &cfg, NOW + DEBOUNCE as i64);
+    let arm1 = arm_latest(&store, "cr-1").expect("the first arm exists");
+    assert_eq!(arm1.state, ArmState::Armed, "{arm1:?}");
+    assert_eq!(arm1.bound_work_id.as_ref(), Some(&w1));
+
+    // Park the reviewed Execution paused (the observed production shape)
+    // so the operator cancel lands it terminal and frees its slot.
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e1)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Paused;
+            execution.pause_reason = Some("operator hold".into());
+            execution.paused_since_unix_seconds = Some(NOW + 350);
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "cancel-recover-1".into(),
+            body: CommandBody::Cancel {
+                work_id: w1.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW + 400,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    let cancelled = store.transact(|tx| tx.work(&w1)).unwrap().unwrap();
+    assert_eq!(cancelled.version, 2);
+    assert_eq!(
+        cancelled.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled)
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.execution(&e1))
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Cancelled
+    );
+
+    // An automatic event after cancel writes no new arm row or decision,
+    // but still records the moved head observation so recovery can name it.
+    let moved_head = hex40('b');
+    let arms_before = arms_for_change(&store).len();
+    let decisions_before = decisions(&store, &arm1.arm_id).len();
+    let outcome = arm_review(
+        &store,
+        &cfg,
+        &request(Some("contrib/feature"), &moved_head),
+        NOW + 500,
+    )
+    .unwrap();
+    assert!(
+        matches!(&outcome, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+        "cancelled Work suppresses the event: {outcome:?}"
+    );
+    assert_eq!(arms_for_change(&store).len(), arms_before);
+    assert_eq!(decisions(&store, &arm1.arm_id).len(), decisions_before);
+
+    // Explicit recovery: adopt the same open change at its currently
+    // observed head into a new Work. The old cancelled Work stays
+    // terminal and keeps its single Execution.
+    let (w2, e2, _seq2) = adopt(&store, "adopt-recover-2", &moved_head);
+    assert_ne!(w2, w1);
+    assert_eq!(bound_row(&store).work_id, w2);
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&w1))
+            .unwrap()
+            .len(),
+        1,
+        "the cancelled Work mints no successor"
+    );
+
+    let outcome = arm_review(
+        &store,
+        &cfg,
+        &request(Some("contrib/feature"), &moved_head),
+        NOW + 600,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            ArmOutcome::Recorded { .. } | ArmOutcome::Armed { .. }
+        ),
+        "the recovered Work's arm records/arms: {outcome:?}"
+    );
+    service_with(&store, &cfg, NOW + 600 + DEBOUNCE as i64);
+    let arm2 = arm_latest(&store, "cr-1").expect("the recovered arm exists");
+    assert_ne!(arm2.arm_id, arm1.arm_id);
+    assert_eq!(
+        arm2.state,
+        ArmState::Armed,
+        "the old cancelled Work's armed row does not saturate the D7 bound: {arm2:?}"
+    );
+    assert_eq!(arm2.bound_work_id.as_ref(), Some(&w2));
+    assert_eq!(arm2.bound_execution_id.as_ref(), Some(&e2));
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&w2))
+            .unwrap()
+            .len(),
+        1,
+        "the recovered Work reviews on its own admitted vehicle"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == w2 && r.execution_id == e2),
+        "the recovered Work mints its own Review request"
+    );
+}
+
+/// Finding (coverage.rs:292/314): a dropped
+/// `automatic_time_exhausted` arm bound to the operator-cancelled Work
+/// must not keep the unchanged head declined after explicit recovery
+/// re-binds the change to a new Work via `adopt`; the scan un-declines
+/// and re-arms it.
+#[test]
+fn explicit_adopt_un_declines_a_ceiling_drop_bound_to_the_cancelled_work() {
+    let store = store();
+    let head = hex40('d');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-decline-1", &head);
+    let limit = config().policy.automatic_time_limit_seconds;
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&w1)?.unwrap_or_else(|| WorkUsage::new(&w1));
+            usage.first_dispatch_unix_seconds = Some(NOW - limit as i64 - 3600);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    set_execution_state(&store, &e1, ExecutionState::Queued, ExecutionState::Failed);
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &head),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64 + 1);
+    let dropped = arm_latest(&store, "cr-1").expect("the dropped arm exists");
+    assert_eq!(dropped.state, ArmState::Dropped, "{dropped:?}");
+    assert_eq!(
+        dropped.closed_reason.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+    assert_eq!(dropped.bound_work_id.as_ref(), Some(&w1));
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "cancel-decline-1".into(),
+            body: CommandBody::Cancel {
+                work_id: w1.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW + DEBOUNCE as i64 + 2,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work(&w1))
+            .unwrap()
+            .unwrap()
+            .terminal_intent,
+        Some(WorkTerminalIntent::Cancelled)
+    );
+
+    let scan_at = |at: i64| {
+        store
+            .transact(|tx| {
+                scan_repository_coverage(
+                    tx,
+                    &config(),
+                    &repo(),
+                    &[ObservedPull {
+                        change: change(),
+                        head: rev(&head),
+                    }],
+                    &ScanBounds {
+                        max_repositories_per_tick: 4,
+                        max_pulls_per_repository: 16,
+                    },
+                    at,
+                    None,
+                    &mut || at,
+                )
+            })
+            .unwrap()
+    };
+    let report = scan_at(NOW + DEBOUNCE as i64 + 10);
+    assert_eq!(
+        report.armed, 0,
+        "the cancelled Work keeps the unchanged head declined: {report:?}"
+    );
+
+    let (w2, _e2, _seq2) = adopt(&store, "adopt-decline-2", &head);
+    assert_ne!(w2, w1);
+    let report = scan_at(NOW + DEBOUNCE as i64 + 20);
+    assert_eq!(
+        report.armed, 1,
+        "explicit recovery un-declines the head: {report:?}"
+    );
+    let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r.change == change())
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Failed, "{row:?}");
+    assert!(row.decision.starts_with("rearm:"), "{row:?}");
+    let recovered = arm_latest(&store, "cr-1").expect("the re-armed row exists");
+    assert_ne!(recovered.arm_id, dropped.arm_id);
+}
+
+/// #910 migration: a v44 store has no `works.terminal_intent` column.
+/// Opening it adds the column and backfills `cancelled` for a Work that
+/// already carries durable cancellation evidence, so a later-created
+/// Execution can never infer that Work back to live.
+#[test]
+fn a_v44_store_backfills_terminal_intent_for_a_cancelled_work() {
+    let dir = std::env::temp_dir().join(format!("workloop-terminal-intent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    let work;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (w, _e) = submit(&store, "mig-910");
+        work = w;
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "mig-cancel".into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+        assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE works DROP COLUMN terminal_intent; \
+             ALTER TABLE works DROP COLUMN terminal_intent_seq; \
+             PRAGMA user_version=44;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let migrated = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("the cancelled Work survives migration");
+    assert_eq!(migrated.version, 2);
+    assert_eq!(
+        migrated.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled),
+        "the v45 backfill recovers durable cancellation evidence"
+    );
+    assert!(
+        migrated.terminal_intent_seq.is_some(),
+        "the v46 backfill pins the migrated cancellation boundary"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // --- Schema v21 migration -------------------------------------------------
+
+/// Finding (sqlite.rs:1740): a v44 store whose Work was mid-cancel
+/// (`stopping` with desired `cancel`) backfills the durable Work
+/// terminal intent on upgrade, not only an already-settled cancelled
+/// Execution.
+#[test]
+fn a_v44_store_backfills_terminal_intent_for_an_in_flight_cancel() {
+    let dir = std::env::temp_dir().join(format!(
+        "workloop-terminal-intent-stop-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    let work;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (w, e) = submit(&store, "mig-stop");
+        work = w;
+        store
+            .transact(|tx| {
+                assert!(workloop_core::work::admit_queued(tx, &config(), &e, NOW)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "mig1".into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+        assert!(matches!(decision, CommandDecision::Accepted { .. }));
+        let execution = store.transact(|tx| tx.execution(&e)).unwrap().unwrap();
+        assert_eq!(execution.state, ExecutionState::Stopping);
+        assert_eq!(execution.desired_action, Some(DesiredAction::Cancel));
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE works DROP COLUMN terminal_intent; \
+             ALTER TABLE works DROP COLUMN terminal_intent_seq; \
+             PRAGMA user_version=44;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let migrated = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("the in-flight cancel Work survives migration");
+    assert_eq!(migrated.version, 2);
+    assert_eq!(
+        migrated.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled),
+        "the v45 backfill recognizes an in-flight cancel stop"
+    );
+    assert!(
+        migrated.terminal_intent_seq.is_some(),
+        "the v46 backfill pins the in-flight cancel boundary"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #910 migration: a v45 store has `terminal_intent` but no
+/// `terminal_intent_seq`; opening it adds the column and backfills a
+/// durable boundary so historical arm drops retire without pinning the
+/// Work's earlier accepted commands.
+#[test]
+fn a_v45_store_backfills_terminal_intent_seq() {
+    let dir = std::env::temp_dir().join(format!(
+        "workloop-terminal-intent-seq-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    let work;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (w, _e) = submit(&store, "mig-seq");
+        work = w;
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "mig-seq-cancel".into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+        assert!(matches!(decision, CommandDecision::Accepted { .. }));
+        let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+        assert!(stored.terminal_intent_seq.is_some());
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE works DROP COLUMN terminal_intent_seq; \
+             PRAGMA user_version=45;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let migrated = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("the cancelled Work survives migration");
+    assert_eq!(migrated.version, 2);
+    assert_eq!(
+        migrated.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled),
+        "the v45 terminal intent survives the v46 upgrade"
+    );
+    assert!(
+        migrated.terminal_intent_seq.is_some_and(|seq| seq > 0),
+        "the v46 backfill pins a durable cancellation boundary"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 /// A v20 store — `works` without `provenance`, no arm ledger — migrates
 /// forward: the existing row decodes to `lane` provenance and the new
@@ -2487,7 +3169,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 33, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 47, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()
@@ -2576,7 +3258,7 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
                 .unwrap()
         };
         assert_eq!(
-            version, 33,
+            version, 47,
             "the v{stamp} upgrade lands on the current format"
         );
         let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
@@ -2654,7 +3336,7 @@ fn a_v32_store_widens_the_binding_provenance_check() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 33, "the v32 upgrade lands on the current format");
+    assert_eq!(version, 47, "the v32 upgrade lands on the current format");
     let migrated = store
         .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
         .unwrap()
@@ -3121,6 +3803,7 @@ fn all_dismiss_judgment_release_settles_a_review_arm_work() {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 }],
             },
             observed_unix_seconds: NOW + 500,
@@ -3549,6 +4232,39 @@ fn seed_prior_ship(store: &SqliteStore, w: &WorkId, eid: &ExecutionId, head: &st
         .unwrap();
 }
 
+/// Record the acknowledged handoff the Work-wide produced-head gate
+/// reads for the coding Invocation `seed_prior_ship` leaves behind.
+fn acknowledged_produced_handoff(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    produced: &str,
+) {
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "coding-1/artifact.json".into(),
+                    invocation_id: InvocationId("coding-1".into()),
+                    request_id: format!("{}:inv:0", eid.0),
+                    work_id: w.clone(),
+                    execution_id: eid.clone(),
+                    base: "base-pin".into(),
+                    produced: Some(produced.into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
 /// A work-scoped fact delivery through the real ingest path — the
 /// observation tail resolves the current Execution and runs
 /// `maybe_publish` / `assess_completion` against it.
@@ -3897,6 +4613,216 @@ fn a_sealed_round_discharges_the_review_arm_successor() {
     assert_eq!(rearmed.state, ArmState::Armed);
     let e3 = rearmed.armed_execution_id.clone().unwrap();
     assert_ne!(e3, e2, "the moved head re-arms under a fresh vehicle");
+}
+
+/// #894 (e-2272 sequence): the predecessor ship left a Work-wide
+/// acknowledged handoff at `sha-1`; an external push advances the
+/// observed change head to `sha-2`. The arm gate mints the terminal
+/// ship's `kind: review_arm` successor, which owes the review for the
+/// NEW observed target head — never the predecessor handoff's older
+/// produced commit. It admits (mints one Review request) instead of
+/// parking on `unpublished_produced_head` with a dead requeue intent,
+/// and neither restart nor replay mints a duplicate successor/request.
+#[test]
+fn an_external_head_push_admits_the_review_arm_successor_across_restart() {
+    let unique = format!(
+        "workloop-arming-e2272-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = std::env::temp_dir().join(unique);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+
+    let (work, successor_id, request_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work, e1) = submit(&store, "e2272");
+        bind_change(&store, &work);
+        seed_prior_ship(&store, &work, &e1, "sha-1");
+        acknowledged_produced_handoff(&store, &work, &e1, "sha-1");
+
+        // The prior ship fails `invariant_unproven` (the terminal
+        // class the review-arm successor inherits).
+        emit_fact(
+            &store,
+            &work,
+            ObservationFact::Assessment {
+                invocation_id: None,
+                target: lane_target("sha-1"),
+                set_digest: "invariants".into(),
+                complete: true,
+                items: vec![AssessmentItem {
+                    id: "tests-pass".into(),
+                    verdict: AssessmentVerdict::Inconclusive,
+                    refs: vec![],
+                }],
+            },
+            NOW + 1,
+        );
+        workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+        assert_eq!(
+            store
+                .transact(|tx| tx.execution(&e1))
+                .unwrap()
+                .unwrap()
+                .state,
+            ExecutionState::Failed
+        );
+
+        // The external head push lands after the handoff: the accepted
+        // target is now `sha-2`, outside the predecessor's produced
+        // lineage, and the arm claims review coverage for it.
+        emit_fact(
+            &store,
+            &work,
+            ObservationFact::ChangeHead {
+                change: change(),
+                head: rev("sha-2"),
+            },
+            NOW + 8,
+        );
+        arm_review(
+            &store,
+            &config(),
+            &request(Some(&format!("work/{}", work.0)), "sha-2"),
+            NOW + 10,
+        )
+        .unwrap();
+        service(&store, NOW + 10 + DEBOUNCE as i64);
+
+        let arm = arms_for_change(&store).into_iter().last().unwrap();
+        assert_eq!(
+            arm.state,
+            ArmState::Armed,
+            "the review_arm successor admits past the stale handoff: {arm:?}"
+        );
+        assert_eq!(
+            arm.resolved_head.as_ref(),
+            Some(&rev("sha-2")),
+            "the arm resolves the new observed head"
+        );
+        let successor_id = arm
+            .armed_execution_id
+            .clone()
+            .expect("the arm bound a successor vehicle");
+        assert_ne!(successor_id, e1, "the vehicle is a successor Execution");
+        let request_id = arm
+            .armed_request_id
+            .clone()
+            .expect("the admitted successor minted a Review request");
+
+        let successor = store
+            .transact(|tx| tx.execution(&successor_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            successor.input.input.get("kind").and_then(|k| k.as_str()),
+            Some("review_arm")
+        );
+        assert_eq!(
+            successor.state,
+            ExecutionState::Ready,
+            "the review_arm successor is not paused on the predecessor handoff: {successor:?}"
+        );
+        assert!(
+            successor.pause_reason.is_none(),
+            "no unpublished_produced_head pause: {successor:?}"
+        );
+        assert!(
+            !successor
+                .repair_prerequisites
+                .contains(&RepairPrerequisite::OperatorDecision),
+            "no operator hold on the review successor: {successor:?}"
+        );
+
+        let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "one Review request is minted: {pending:?}"
+        );
+        assert_eq!(pending[0].request_id, request_id);
+        assert_eq!(pending[0].role, InvocationRole::Review);
+        assert!(
+            store
+                .transact(|tx| tx.invocations_for_execution(&successor_id))
+                .unwrap()
+                .is_empty(),
+            "the review vehicle owns no writer invocation"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+        assert!(
+            decisions
+                .iter()
+                .all(|d| d.classification != "unpublished_produced_head"),
+            "the old work-wide handoff never recorded a stale pause: {decisions:?}"
+        );
+        assert!(
+            store
+                .transact(|tx| {
+                    Ok(tx
+                        .recovery_intents()?
+                        .iter()
+                        .all(|i| i.state != RecoveryIntentState::Pending))
+                })
+                .unwrap(),
+            "no dead requeue intent stays pending for the successor"
+        );
+        (work, successor_id, request_id)
+    };
+
+    // The coordinator restarts on the same durable store. The admitted
+    // review successor and its one request persist verbatim; replay
+    // passes mint no duplicate successor, request, or recovery intent.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed, "{arm:?}");
+    assert_eq!(arm.armed_execution_id.as_ref(), Some(&successor_id));
+    assert_eq!(arm.armed_request_id.as_deref(), Some(request_id.as_str()));
+    let successor = store
+        .transact(|tx| tx.execution(&successor_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(successor.state, ExecutionState::Ready, "{successor:?}");
+
+    let counts = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok((
+                    tx.executions_for_work(&work)?.len(),
+                    tx.pending_requests()?.len(),
+                    tx.invocations_for_execution(&successor_id)?.len(),
+                    tx.arms_for_change(&repo(), change().change_request.as_str())?
+                        .len(),
+                ))
+            })
+            .unwrap()
+    };
+    let before = counts(&store);
+    assert_eq!(before, (2, 1, 0, 1), "one successor, one Review request");
+    service(&store, NOW + 1000);
+    workloop_core::work::sweep(&store, &config(), NOW + 1001).unwrap();
+    workloop_core::work::consume_due_recovery_intents(
+        &store,
+        &config(),
+        &mut || NOW + 1002,
+        None,
+        None,
+        16,
+    )
+    .unwrap();
+    assert_eq!(
+        counts(&store),
+        before,
+        "restart replay mints no duplicate successor, request, invocation, or arm"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Requirement 3: a sealed review on the stale head never satisfies
@@ -4519,6 +5445,7 @@ fn a_judged_findings_round_discharges_the_review_arm_successor() {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         ),
         NOW + 20,
@@ -4701,6 +5628,7 @@ fn a_resume_after_findings_seal_never_re_reviews_the_same_head() {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         ),
         NOW + 20,
@@ -4828,6 +5756,7 @@ fn a_recorded_review_on_a_now_covered_head_discharges_without_a_mint() {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         ),
         NOW + 20,
@@ -5040,10 +5969,11 @@ fn a_discharge_over_a_succeeded_ship_preserves_the_completion() {
     assert_eq!(chained.terminal_code.as_deref(), Some("review_discharged"));
 }
 
-/// The negative half on the stopped side: a successor minted over a
-/// `Cancelled` ship discharges `Cancelled` — the Work's stopped phase
-/// is preserved without upgrading the lane's verdict to a failure and
-/// its `confirmed_failure` Attention (#618).
+/// The c10 contract (#910): a `Cancelled` ship is not a contract-
+/// eligible terminal state for a review successor (`docs/review-arming.md`
+/// D3 lists succeeded/failed only). The arm gate closes the arm with
+/// `work_cancelled`, mints no successor and no Review request, and the
+/// Work's stopped phase carries no `confirmed_failure` Attention.
 #[test]
 fn a_discharge_over_a_cancelled_ship_keeps_the_stopped_phase() {
     let store = store();
@@ -5078,25 +6008,23 @@ fn a_discharge_over_a_cancelled_ship_keeps_the_stopped_phase() {
     .unwrap();
     service(&store, NOW + 10 + DEBOUNCE as i64);
     let arm = arms_for_change(&store).into_iter().last().unwrap();
-    let e2 = arm.armed_execution_id.clone().unwrap();
-    resolve_armed_review(
-        &store,
-        &e2,
-        &arm.armed_request_id.clone().unwrap(),
-        "review-1",
-    );
-    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
-
-    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
-    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(arm.state, ArmState::Skipped, "{arm:?}");
+    assert_eq!(arm.closed_reason.as_deref(), Some("work_cancelled"));
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
     assert_eq!(
-        settled.state,
-        ExecutionState::Cancelled,
-        "the discharge preserves the cancelled ship's outcome: {settled:?} {report:?}"
+        executions.len(),
+        1,
+        "a cancelled ship never mints a review successor: {executions:?}"
     );
-    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no review request mints for the cancelled ship"
+    );
     assert_eq!(
-        workloop_core::projection::phase_of(&settled, &[]),
+        workloop_core::projection::phase_of(&executions[0], &[]),
         workloop_core::projection::WorkPhase::Stopped,
         "the Work's stopped phase is preserved"
     );

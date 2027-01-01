@@ -261,7 +261,7 @@
         "target": "/repos/shimpeiws/coding-worker-smoke/pulls",
         "body": {
           "base": "main",
-          "body": "",
+          "body": "## Intent\n\nsmoke replay: end-to-end remote candidate\n\n## Verification\n\n- `git rev-parse --verify HEAD`\n\nwork: {work_id}",
           "head": "{work_branch}",
           "title": "smoke replay: end-to-end remote candidate"
         }
@@ -4858,6 +4858,35 @@
           "number": 131,
           "state": "open",
           "title": "smoke replay: end-to-end remote candidate"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "target": "/repos/shimpeiws/coding-worker-smoke/issues/131/comments?per_page=100"
+      },
+      "response": {
+        "status": 200,
+        "body": []
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "target": "/repos/shimpeiws/coding-worker-smoke/issues/131/comments",
+        "body": {
+          "*": true
+        }
+      },
+      "response": {
+        "status": 201,
+        "body": {
+          "body": "{request_body}",
+          "id": 9999999001,
+          "user": {
+            "login": "shimpeiws"
+          }
         }
       }
     }

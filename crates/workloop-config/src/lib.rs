@@ -103,6 +103,78 @@ impl Default for RetentionConfig {
     }
 }
 
+/// Per-tick maintenance sub-budgets (#329): the seconds of wall clock
+/// one maintenance class inside a pass may consume before it
+/// checkpoints and continues on the next pass. A class whose window
+/// exhausts stops between items — the durable remainder resumes under
+/// the next pass's fresh window — so maintenance can never starve the
+/// ready-dispatch phases, which are never sub-budgeted. `None` in the
+/// file means the approved defaults. Unknown keys are refused: a
+/// misspelled budget must surface as a load error, never silently
+/// revert to a default; `0` is refused at settings resolution — a
+/// zero window is not "unlimited".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    /// Source refresh (pass phase `source_refresh`).
+    #[serde(default = "default_maintenance_source_refresh")]
+    pub source_refresh_seconds: u64,
+    /// Review coverage reconciler (`review_coverage`).
+    #[serde(default = "default_maintenance_review_coverage")]
+    pub review_coverage_seconds: u64,
+    /// Host outbox reconcile+apply (`host_outbox`).
+    #[serde(default = "default_maintenance_host_outbox")]
+    pub host_outbox_seconds: u64,
+    /// Deferred-arm revisit inside the timed sweep (`arm_revisit`).
+    #[serde(default = "default_maintenance_arm_revisit")]
+    pub arm_revisit_seconds: u64,
+    /// Recovery-intent consumption (`recovery_scheduling`).
+    #[serde(default = "default_maintenance_recovery_scheduling")]
+    pub recovery_scheduling_seconds: u64,
+    /// Retention body reclaim (`retention_sweep`).
+    #[serde(default = "default_maintenance_retention_sweep")]
+    pub retention_sweep_seconds: u64,
+    /// Attention derivation (`attention_derivation`).
+    #[serde(default = "default_maintenance_attention_derivation")]
+    pub attention_derivation_seconds: u64,
+}
+
+fn default_maintenance_source_refresh() -> u64 {
+    30
+}
+fn default_maintenance_review_coverage() -> u64 {
+    15
+}
+fn default_maintenance_host_outbox() -> u64 {
+    15
+}
+fn default_maintenance_arm_revisit() -> u64 {
+    10
+}
+fn default_maintenance_recovery_scheduling() -> u64 {
+    10
+}
+fn default_maintenance_retention_sweep() -> u64 {
+    15
+}
+fn default_maintenance_attention_derivation() -> u64 {
+    10
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            source_refresh_seconds: default_maintenance_source_refresh(),
+            review_coverage_seconds: default_maintenance_review_coverage(),
+            host_outbox_seconds: default_maintenance_host_outbox(),
+            arm_revisit_seconds: default_maintenance_arm_revisit(),
+            recovery_scheduling_seconds: default_maintenance_recovery_scheduling(),
+            retention_sweep_seconds: default_maintenance_retention_sweep(),
+            attention_derivation_seconds: default_maintenance_attention_derivation(),
+        }
+    }
+}
+
 /// Review coverage reconciler bounds (`docs/review-arming.md` §6).
 /// `None` in the file means the approved defaults over the managed
 /// repository set. Unknown keys are refused: a misspelled bound must
@@ -179,6 +251,14 @@ pub struct Installation {
     /// authorized for its bound actors.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The per-role capability floor — the runtime counterpart of the
+    /// profile's `[capabilities.required]` table (#321): launch-side
+    /// gates compose each role's list with the lane's structural
+    /// minimum, so a deployment can extend what a bound identity must
+    /// prove and never weaken what the lane's effects mechanically
+    /// need. Absent entries mean no configured floor.
+    #[serde(default)]
+    pub capabilities_required: std::collections::BTreeMap<String, Vec<String>>,
     /// Host actors bound per role; `publication` is required for any
     /// publishable Work.
     #[serde(default)]
@@ -279,6 +359,10 @@ pub struct Installation {
     /// set (bound repository + selector allowlist).
     #[serde(default)]
     pub reconcile: Option<ReconcileConfig>,
+    /// Per-class maintenance sub-budgets inside a pass (#329); absent
+    /// means the approved defaults.
+    #[serde(default)]
+    pub maintenance: Option<MaintenanceConfig>,
     /// Alternate admission: the selector policy the `propose` path is
     /// bound to, held as the raw JSON it was written as. The shape is
     /// parsed at the selector boundary (`selection_policy`), never
@@ -458,6 +542,10 @@ pub struct SelectorSection {
     /// The verification argv every proposal's task input carries.
     #[serde(default)]
     pub verification_argv: Vec<String>,
+    /// #855 additional verification commands after the primary
+    /// `verification_argv` command in every admitted spec.
+    #[serde(default)]
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// The writable output areas every proposal's spec declares
     /// (#672) — relative in-tree paths under the verified tree's
     /// grammar. Absent keeps the recorded read-only behavior.
@@ -561,6 +649,14 @@ pub struct PlacementEndpointSection {
     /// values refuse the section.
     #[serde(default)]
     pub limits: PlacementEndpointLimitsSection,
+    /// The execution-slot bound this endpoint admits at once (#696,
+    /// contract §4): how many Invocations — Worker and `verify-task/1`
+    /// share the one pool — may run concurrently. Absent means 1, the
+    /// historical single-slot semantics; a present 0 refuses the
+    /// section in `placement_endpoint` — a bound that admits no
+    /// Invocation can never be honored.
+    #[serde(default)]
+    pub max_concurrent_invocations: Option<u32>,
 }
 
 /// The `limits` sub-table inside [`PlacementEndpointSection`]: every
@@ -999,6 +1095,7 @@ fn load_or_create_with(
             .into_iter()
             .collect(),
         host_credentials: std::collections::BTreeMap::new(),
+        capabilities_required: std::collections::BTreeMap::new(),
         required_checks: vec![],
         capacity: default_capacity(),
         worker_argv: vec![],
@@ -1019,6 +1116,7 @@ fn load_or_create_with(
         loop_config: None,
         retention: None,
         reconcile: None,
+        maintenance: None,
         selector: None,
         placement: None,
         reviewer: default_reviewer(),
@@ -1058,6 +1156,42 @@ impl Installation {
     /// defaults when the file carries no `retention` section.
     pub fn retention_settings(&self) -> RetentionConfig {
         self.retention.clone().unwrap_or_default()
+    }
+
+    /// The per-class maintenance sub-budgets (#329), falling back to
+    /// the approved defaults when the file carries no `maintenance`
+    /// section. Every value is seconds of wall clock inside one pass;
+    /// `0` is refused — a zero window is not "unlimited" — and a value
+    /// past `i64::MAX` is refused, since the pass adds the budget to a
+    /// signed clock read.
+    pub fn maintenance_settings(&self) -> Result<MaintenanceConfig, String> {
+        let m = self.maintenance.clone().unwrap_or_default();
+        let budgets = [
+            m.source_refresh_seconds,
+            m.review_coverage_seconds,
+            m.host_outbox_seconds,
+            m.arm_revisit_seconds,
+            m.recovery_scheduling_seconds,
+            m.retention_sweep_seconds,
+            m.attention_derivation_seconds,
+        ];
+        if budgets.contains(&0) {
+            return Err("maintenance sub-budgets (source_refresh_seconds, \
+                 review_coverage_seconds, host_outbox_seconds, \
+                 arm_revisit_seconds, recovery_scheduling_seconds, \
+                 retention_sweep_seconds, attention_derivation_seconds) \
+                 must all be > 0"
+                .into());
+        }
+        // The pass adds a budget to a signed clock read — a value past
+        // `i64::MAX` would wrap the class deadline into the past and
+        // cut its phase on every item, so it is refused like `0`.
+        if budgets.iter().any(|b| *b > i64::MAX as u64) {
+            return Err("maintenance sub-budgets must each fit a signed \
+                 wall-clock addition"
+                .into());
+        }
+        Ok(m)
     }
 
     /// The validated coverage-reconciler settings
@@ -1124,6 +1258,44 @@ impl Installation {
             },
             external_id: self.actor_id.clone(),
         }
+    }
+
+    /// The configured capability floor for `role` — every name
+    /// validated against the closed host vocabulary at read, like
+    /// `capabilities`: a misspelled requirement fails closed here,
+    /// never silently drops out of the launch gate's question set.
+    /// A capability whose contract operation has no `HostAction`
+    /// variant fails the same way (#837): the requirement is
+    /// unsatisfiable on every transport, so it is a configuration
+    /// error at this boundary, not a per-launch refusal.
+    pub fn capability_floor(
+        &self,
+        role: ActorRole,
+    ) -> Result<std::collections::BTreeSet<HostCapability>, String> {
+        let mut floor = std::collections::BTreeSet::new();
+        for name in self
+            .capabilities_required
+            .get(role.name())
+            .into_iter()
+            .flatten()
+        {
+            let capability = HostCapability::from_name(name).ok_or_else(|| {
+                format!(
+                    "installation capabilities_required.{}: unknown '{name}'",
+                    role.name()
+                )
+            })?;
+            if let Some(operation) = capability.unimplemented_operation() {
+                return Err(format!(
+                    "installation capabilities_required.{}: '{name}' names contract operation \
+                     '{operation}', which has no HostAction variant — no transport can satisfy \
+                     the requirement",
+                    role.name()
+                ));
+            }
+            floor.insert(capability);
+        }
+        Ok(floor)
     }
 
     /// The approved isolation profile the installation names, or the
@@ -1554,6 +1726,21 @@ impl Installation {
                 )?,
             }
         };
+        // The execution-slot bound this endpoint admits (#696): the
+        // same present-but-zero refusal the `limits` fields follow —
+        // a bound that admits no Invocation can never be honored, and
+        // an absent member binds the documented single-slot default.
+        let max_concurrent_invocations = match section.max_concurrent_invocations {
+            Some(0) => {
+                return Err(
+                    "installation placement.endpoint.max_concurrent_invocations: \
+                     0 is not a usable bound"
+                        .into(),
+                );
+            }
+            Some(v) => v,
+            None => 1,
+        };
         Ok(BoundEndpoint {
             installation_id,
             endpoint_id,
@@ -1565,6 +1752,7 @@ impl Installation {
             coordinator_credential_ref: section.coordinator_credential_ref.clone(),
             allowed_protocols,
             limits,
+            max_concurrent_invocations,
         })
     }
 
@@ -1638,6 +1826,31 @@ impl Installation {
                 HostCapability::from_name(c)
                     .ok_or_else(|| format!("installation capabilities: unknown '{c}'"))?,
             );
+        }
+        // The per-role capability floor validates the whole map at
+        // this boundary — the launch gate composes a bound role's
+        // list with the lane's structural minimum, so a key outside
+        // the closed role vocabulary or a capability name it does not
+        // know fails the record's read under ANY role, bound or not.
+        // A misspelled floor is a configuration error here, never a
+        // silently dropped requirement a later launch would have
+        // needed.
+        for (role_name, names) in &self.capabilities_required {
+            ActorRole::from_name(role_name).ok_or_else(|| {
+                format!("installation capabilities_required: unknown role '{role_name}'")
+            })?;
+            for name in names {
+                let capability = HostCapability::from_name(name).ok_or_else(|| {
+                    format!("installation capabilities_required.{role_name}: unknown '{name}'")
+                })?;
+                if let Some(operation) = capability.unimplemented_operation() {
+                    return Err(format!(
+                        "installation capabilities_required.{role_name}: '{name}' names contract \
+                         operation '{operation}', which has no HostAction variant — no transport \
+                         can satisfy the requirement"
+                    ));
+                }
+            }
         }
         // An installation file that pre-dates capability/actor
         // declarations deserializes to empty sets via serde defaults;
@@ -1770,6 +1983,25 @@ impl Installation {
                     .map_err(|e| format!("installation selector.allowlist[{repo_id}]: {e}"))?,
             ));
         }
+        let additional_verification_argv = profile::check_additional_verification_argv(
+            "installation selector.additional_verification_argv",
+            &section.verification_argv,
+            &section.additional_verification_argv,
+        )?;
+        // #855: the record's own dispatch budget is the final authority
+        // on how many verification commands a spec may carry; a
+        // declaration it can never fit would admit Work that fails
+        // every dispatch with `request.invalid`, so the selector-run
+        // boundary refuses it up front. An absent `worker_dispatch`
+        // has no v2 budget to fit.
+        if let Some(dispatch) = &self.worker_dispatch {
+            profile::check_verification_command_budget(
+                "installation selector",
+                &section.verification_argv,
+                &additional_verification_argv,
+                dispatch.budget.max_verification_commands,
+            )?;
+        }
         let mut excluded = BTreeSet::new();
         for entry in &section.excluded {
             let (repo, number) = entry.rsplit_once(':').ok_or_else(|| {
@@ -1801,6 +2033,7 @@ impl Installation {
                 max_proposals: section.max_proposals,
                 task_constraints: section.task_constraints.iter().cloned().collect(),
                 verification_argv: section.verification_argv.clone(),
+                additional_verification_argv,
                 verification_writable_paths:
                     workloop_core::domain::validate_verification_writable_paths(
                         &section.verification_writable_paths,
@@ -2638,5 +2871,210 @@ mod tests {
         assert_eq!(cfg.invariant_sets[0].id, "set-2");
         assert!(cfg.invariant_set_error.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An absent `maintenance` section resolves to the approved
+    /// defaults (#329); every declared bound must be positive — `0`
+    /// is a configuration error, never "unlimited".
+    #[test]
+    fn maintenance_settings_defaults_and_rejects_zero() {
+        let (dir, mut installation) = installation("maintenance-defaults");
+        let defaults = installation.maintenance_settings().unwrap();
+        assert_eq!(defaults, MaintenanceConfig::default());
+        assert!(defaults.source_refresh_seconds > 0);
+
+        for field in [
+            "source_refresh_seconds",
+            "review_coverage_seconds",
+            "host_outbox_seconds",
+            "arm_revisit_seconds",
+            "recovery_scheduling_seconds",
+            "retention_sweep_seconds",
+            "attention_derivation_seconds",
+        ] {
+            let mut m = MaintenanceConfig::default();
+            match field {
+                "source_refresh_seconds" => m.source_refresh_seconds = 0,
+                "review_coverage_seconds" => m.review_coverage_seconds = 0,
+                "host_outbox_seconds" => m.host_outbox_seconds = 0,
+                "arm_revisit_seconds" => m.arm_revisit_seconds = 0,
+                "recovery_scheduling_seconds" => m.recovery_scheduling_seconds = 0,
+                "retention_sweep_seconds" => m.retention_sweep_seconds = 0,
+                _ => m.attention_derivation_seconds = 0,
+            }
+            installation.maintenance = Some(m);
+            assert!(
+                installation.maintenance_settings().is_err(),
+                "{field} = 0 must be a configuration error"
+            );
+        }
+
+        // A budget that cannot be added to a signed clock read would
+        // wrap the class deadline into the past and cut its phase on
+        // every item — refused like `0`, never silently bounded.
+        installation.maintenance = Some(MaintenanceConfig {
+            retention_sweep_seconds: u64::MAX,
+            ..MaintenanceConfig::default()
+        });
+        assert!(
+            installation.maintenance_settings().is_err(),
+            "a sub-budget past i64::MAX must be a configuration error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A partial section defaults the entries it does not declare
+    /// (#329); an unknown key refuses the whole load — a misspelled
+    /// budget can never silently revert to a default.
+    #[test]
+    fn maintenance_section_defaults_partial_and_refuses_unknown_keys() {
+        let dir = temp_root("maintenance-partial");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            "{\"actor_id\":\"a\",\"actor_kind\":\"human\",\"maintenance\":{\"source_refresh_seconds\":5}}",
+        )
+        .unwrap();
+        let installation = read(&path).unwrap().unwrap();
+        let m = installation.maintenance_settings().unwrap();
+        assert_eq!(m.source_refresh_seconds, 5);
+        assert_eq!(
+            m.host_outbox_seconds,
+            MaintenanceConfig::default().host_outbox_seconds
+        );
+
+        std::fs::write(
+            &path,
+            "{\"actor_id\":\"a\",\"actor_kind\":\"human\",\"maintenance\":{\"bogus_seconds\":1}}",
+        )
+        .unwrap();
+        let err = read(&path).unwrap_err();
+        assert!(err.contains("bogus_seconds"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The JSON record is the launch gate's floor carrier under the
+    /// two-file split (#321): `run` never loads the TOML profile, so
+    /// `capabilities_required` on the record is the runtime
+    /// counterpart of the profile's `[capabilities.required]` and
+    /// keeping them consistent is operator duty
+    /// (`docs/installation-config.md`, `docs/security/reviews/
+    /// issue-321-reviewer-identity-preflight-2026-12-16.md`). Pin the
+    /// composition the gate reads: a `capabilities_required.review`
+    /// list written in the file deserializes into the
+    /// `capability_floor(Review)` set `run` wires into the
+    /// supervisor — the floor engages when the record carries it,
+    /// and a floorless record composes nothing.
+    #[test]
+    fn a_record_carried_review_floor_reaches_capability_floor() {
+        let dir = temp_root("cap-floor");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "actor_id": "actor-floor",
+                "actor_kind": "automation",
+                "capabilities_required": {"review": ["mark_ready", "push_ref"]}
+            }"#,
+        )
+        .unwrap();
+        let installation = load_or_create(&path).unwrap();
+        let floor = installation.capability_floor(ActorRole::Review).unwrap();
+        assert_eq!(
+            floor,
+            [HostCapability::MarkReady, HostCapability::PushRef]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "the record's review floor composes at the gate's read"
+        );
+        // A role the record does not name has no configured floor —
+        // absent means nothing extra is demanded, never a leaked
+        // cross-role requirement.
+        assert!(
+            installation
+                .capability_floor(ActorRole::Publication)
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A floor name outside the closed host-capability vocabulary is
+    /// refused at the record's read — a misspelled requirement fails
+    /// closed here rather than silently dropping out of the launch
+    /// gate's question set.
+    #[test]
+    fn a_record_floor_with_an_unknown_capability_refuses_at_read() {
+        let (dir, mut installation) = installation("cap-floor-unknown");
+        installation.capabilities_required = [("review".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation
+            .capability_floor(ActorRole::Review)
+            .unwrap_err();
+        assert!(err.contains("capabilities_required.review"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole `capabilities_required` map validates at the
+    /// record's read (#321): a key outside the closed role vocabulary
+    /// refuses `workloop_config()` — a misspelled role could never
+    /// compose at the launch gate, so it fails the load rather than
+    /// sitting silently in the record.
+    #[test]
+    fn a_record_floor_keyed_by_an_unknown_role_refuses_config_resolution() {
+        let (dir, mut installation) = installation("cap-floor-role");
+        installation.capabilities_required = [("reveiw".into(), vec!["push_ref".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required"), "{err}");
+        assert!(err.contains("reveiw"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole-map validation covers roles the installation never
+    /// binds (#321): an unknown capability name under an unused role
+    /// is the same load failure — a floor that would never reach a
+    /// launch gate's question set still fails closed at the boundary.
+    #[test]
+    fn a_record_floor_under_an_unbound_role_still_validates() {
+        let (dir, mut installation) = installation("cap-floor-unused");
+        installation.capabilities_required = [("discussion".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required.discussion"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A floor naming a contract operation with no `HostAction`
+    /// variant is unsatisfiable on every transport (#837): the record's
+    /// read refuses it by the operation name — a `run` startup
+    /// failure, not a per-launch refusal forever.
+    #[test]
+    fn a_record_floor_naming_an_unimplementable_operation_refuses_at_read() {
+        for (capability, operation) in [
+            ("inline_comment", "post_inline_comment"),
+            ("approve", "approve_change"),
+            ("request_changes", "request_changes"),
+        ] {
+            let (dir, mut installation) = installation("cap-floor-unsatisfiable");
+            installation.capabilities_required = [("review".into(), vec![capability.into()])]
+                .into_iter()
+                .collect();
+            let err = installation
+                .capability_floor(ActorRole::Review)
+                .unwrap_err();
+            assert!(err.contains("capabilities_required.review"), "{err}");
+            assert!(err.contains(capability), "{err}");
+            assert!(err.contains(operation), "{err}");
+            // The whole-map read refuses the same defect.
+            let err = installation.workloop_config().unwrap_err();
+            assert!(err.contains(operation), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

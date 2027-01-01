@@ -19,6 +19,9 @@ use workloop_core::executor::{
     OperationKind,
 };
 use workloop_core::identity::*;
+use workloop_core::lifecycle_evidence::{
+    InvocationLifecycle, LifecycleMilestoneKind, LifecycleObserver, LifecyclePhase,
+};
 use workloop_core::observation::{
     DeliveryId, DeliveryScope, Observation, ObservationFact, RemoteFenceClass,
 };
@@ -28,7 +31,9 @@ use workloop_exec::remote_reconcile::{
     CredentialDeliveryOutcome, RemoteTransport, StartOutcome, TransportError, ensure_started,
     reconcile_once,
 };
-use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
+use workloop_exec::supervisor::{
+    PosixProcessControl, Supervisor, UNIDENTIFIED_LAUNCH_ABSENT_SECONDS,
+};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -446,6 +451,47 @@ fn running() -> Value {
     })
 }
 
+fn running_lifecycle(seeded: &Seeded) -> InvocationLifecycle {
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: INCARNATION.into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Running);
+    lifecycle.record_milestone(LifecycleMilestoneKind::RunningObserved, NOW, None);
+    lifecycle.process = Some(workloop_core::lifecycle_evidence::LifecycleProcess {
+        evidence_ref: Some("ev-1".into()),
+        leader_pid: Some(41),
+        leader_started_at: Some("start-41".into()),
+        leader_pgid: Some(41),
+        identity_digest: Some("f".repeat(64)),
+        descendant_count: 0,
+    });
+    lifecycle
+}
+
+fn lifecycle_observations(store: &SqliteStore, seeded: &Seeded) -> Vec<InvocationLifecycle> {
+    store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|o| match o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+            _ => None,
+        })
+        .collect()
+}
+
 fn stopped(incarnation: &str) -> Value {
     json!({
         "status": "stopped",
@@ -563,6 +609,604 @@ fn land_observation(store: &SqliteStore, seeded: &Seeded, event_id: &str, fact: 
 /// verbatim — the endpoint answers under the original identity and the
 /// writer is adopted. Never a second start, never a replacement
 /// dispatch.
+#[test]
+fn receipt_lifecycle_evidence_is_persisted_and_duplicate_reconcile_dedupes() {
+    let store = rig("lifecycle-evidence");
+    let seeded = seed(&store, "lifecycle-evidence", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: INCARNATION.into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Running);
+    lifecycle.record_milestone(LifecycleMilestoneKind::ProcessSpawned, NOW, None);
+    lifecycle.process = Some(workloop_core::lifecycle_evidence::LifecycleProcess {
+        evidence_ref: Some("ev-1".into()),
+        leader_pid: Some(41),
+        leader_started_at: Some("start-41".into()),
+        leader_pgid: Some(41),
+        identity_digest: Some("f".repeat(64)),
+        descendant_count: 0,
+    });
+    let lifecycle_value = serde_json::to_value(&lifecycle).unwrap();
+    let running_with_lifecycle = json!({
+        "status": "running",
+        "sequence": 1,
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": lifecycle_value,
+    });
+
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![
+            Step::Answer(running_with_lifecycle.clone()),
+            // Duplicate reconciliation: a later observe carries the
+            // same lifecycle snapshot under the same invocation digest.
+            Step::Answer(running_with_lifecycle),
+        ],
+    );
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap();
+    let lifecycles: Vec<_> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(evidence.as_ref().clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "identical lifecycle snapshots reconcile as one durable observation"
+    );
+    assert_eq!(lifecycles[0].role, Some(InvocationRole::Coding));
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
+    assert_eq!(
+        lifecycles[0].process.as_ref().and_then(|p| p.leader_pid),
+        Some(41)
+    );
+}
+
+/// #888 shadow: the reconcile replay stage must not discard the
+/// lifecycle snapshot on a receipt it attaches while replaying an
+/// unreceipted operation. The replayed observe receipt's durable
+/// lifecycle evidence persists as a coordinator observation before
+/// the pass mints any follow-up observe.
+#[test]
+fn replayed_receipt_lifecycle_snapshot_is_persisted() {
+    let store = rig("lifecycle-replay");
+    let seeded = seed(&store, "lifecycle-replay", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+    let replayed = record_command(&store, &seeded, OperationKind::Observe, 1, json!({}));
+    let lifecycle = running_lifecycle(&seeded);
+    let receipt = json!({
+        "status": "running",
+        "sequence": 2,
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![Step::Answer(receipt), Step::Answer(running())],
+    );
+
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        transport.sent.len(),
+        2,
+        "replayed observe then fresh observe"
+    );
+    assert_eq!(
+        transport.sent[0].command_digest, replayed.command_digest,
+        "the replay stage issued the recorded command verbatim"
+    );
+    let lifecycles = lifecycle_observations(&store, &seeded);
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the replayed receipt's lifecycle snapshot is persisted"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
+    assert!(
+        lifecycles[0]
+            .milestones
+            .iter()
+            .any(|m| m.kind == LifecycleMilestoneKind::RunningObserved)
+    );
+}
+
+#[test]
+fn receipt_lifecycle_failure_never_aborts_reconcile_adoption() {
+    let root = tmp_root("lifecycle-failure-reconcile");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let seeded = seed(&store, "lifecycle-failure-reconcile", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+    let lifecycle = running_lifecycle(&seeded);
+    let mut result = stopped(INCARNATION);
+    result["lifecycle"] = serde_json::to_value(&lifecycle).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_lifecycle_insert BEFORE INSERT ON observations \
+             WHEN NEW.fact LIKE '%invocation_lifecycle%' \
+             BEGIN SELECT RAISE(ABORT, 'injected lifecycle observation failure'); END",
+        )
+        .unwrap();
+    let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(result)]);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "a lifecycle observation failure must not abort stop-proof adoption"
+    );
+    assert!(report.faults.is_empty());
+    assert_eq!(
+        lifecycle_observations(&store, &seeded).len(),
+        0,
+        "the failed diagnostic lifecycle insert degrades to missing evidence"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+            .unwrap()
+            .iter()
+            .filter(|o| matches!(o.fact, ObservationFact::ProcessState { .. }))
+            .count(),
+        1,
+        "the authoritative process evidence still lands"
+    );
+}
+
+/// #888 shadow: a pending request (no Invocation row yet — crash
+/// between the recorded start command and the consume commit) still
+/// has a request and executor binding identity. A receipt the replay
+/// stage attaches for it must persist its lifecycle snapshot instead
+/// of being discarded for the missing Invocation row.
+#[test]
+fn pending_request_replayed_receipt_lifecycle_snapshot_is_persisted() {
+    let store = rig("lifecycle-pending-replay");
+    let seeded = seed_pending(&store, "lifecycle-pending-replay", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let start = seeded_start(&store, &seeded, None);
+    let lifecycle = running_lifecycle(&seeded);
+    let receipt = json!({
+        "status": "started",
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![Step::Answer(receipt), Step::Answer(running())],
+    );
+
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 2, "replayed start then observe");
+    assert_eq!(
+        transport.sent[0].command_digest, start.command_digest,
+        "the replay stage issued the recorded start verbatim"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.invocation_for_request(&seeded.request_id))
+            .unwrap()
+            .is_none(),
+        "the request remains pending with no Invocation row"
+    );
+    let lifecycles = lifecycle_observations(&store, &seeded);
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the pending request's replayed receipt lifecycle snapshot is persisted"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
+}
+
+/// #888 shadow: ensure_started returns a receipt from both the
+/// recorded-ledger replay path and the fresh-mint path; both must
+/// persist the receipt's lifecycle snapshot under the unified
+/// dedupe identity rather than dropping it on return.
+#[test]
+fn ensure_started_records_receipt_lifecycle_snapshot() {
+    for fresh_mint in [false, true] {
+        let tag = if fresh_mint {
+            "lifecycle-ensure-fresh"
+        } else {
+            "lifecycle-ensure-replay"
+        };
+        let store = rig(tag);
+        let seeded = seed(&store, tag, INCARNATION);
+        set_exec_state(&store, &seeded, ExecutionState::Ready);
+        prepared(&store, &seeded);
+        let lifecycle = running_lifecycle(&seeded);
+        let started = json!({
+            "status": "started",
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+            "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+        });
+        let mut transport = if fresh_mint {
+            FakeTransport::new(INCARNATION, vec![Step::Answer(started)])
+        } else {
+            seeded_start(&store, &seeded, Some(started.clone()));
+            FakeTransport::new(INCARNATION, vec![])
+        };
+
+        let outcome =
+            ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+        assert!(matches!(outcome, StartOutcome::Started { .. }));
+        assert_eq!(
+            transport.sent.len(),
+            usize::from(fresh_mint),
+            "a recorded start receipt is replayed without a wire send"
+        );
+        let lifecycles = lifecycle_observations(&store, &seeded);
+        assert_eq!(
+            lifecycles.len(),
+            1,
+            "ensure_started persists the receipt lifecycle snapshot ({tag})"
+        );
+        assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
+        assert_eq!(
+            lifecycles[0].process.as_ref().and_then(|p| p.leader_pid),
+            Some(41)
+        );
+    }
+}
+
+/// #888 shadow: ensure_started's lifecycle-only request read is
+/// diagnostic; a store failure reading the request row must not
+/// abort the start question or hide the receipt's StartOutcome.
+#[test]
+fn ensure_started_lifecycle_request_read_failure_degrades_to_missing_evidence() {
+    let root = tmp_root("lifecycle-ensure-read-failure");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let seeded = seed(&store, "lifecycle-ensure-read-failure", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let lifecycle = running_lifecycle(&seeded);
+    let known_not_started = json!({
+        "status": "known_not_started",
+        "reason": "known_not_started",
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    seeded_start(&store, &seeded, Some(known_not_started));
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("ALTER TABLE invocation_requests RENAME TO invocation_requests_unreadable;")
+        .unwrap();
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(
+        matches!(outcome, StartOutcome::KnownNotStarted { .. }),
+        "lifecycle-only request read failure must not hide the receipt outcome: {outcome:?}"
+    );
+    assert!(transport.sent.is_empty());
+}
+
+/// #888 shadow: ensure_started's recorded receipt path persists the
+/// lifecycle snapshot for a pending request too, binding the missing
+/// Invocation identity through the executor binding rather than
+/// discarding the evidence.
+#[test]
+fn ensure_started_pending_request_records_receipt_lifecycle_snapshot() {
+    let store = rig("lifecycle-ensure-pending");
+    let seeded = seed_pending(&store, "lifecycle-ensure-pending", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let lifecycle = running_lifecycle(&seeded);
+    let started = json!({
+        "status": "started",
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    seeded_start(&store, &seeded, Some(started));
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(matches!(outcome, StartOutcome::Started { .. }));
+    assert!(transport.sent.is_empty());
+    assert!(
+        store
+            .transact(|tx| tx.invocation_for_request(&seeded.request_id))
+            .unwrap()
+            .is_none()
+    );
+    let lifecycles = lifecycle_observations(&store, &seeded);
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the pending ensure_started receipt lifecycle snapshot is persisted"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
+}
+
+/// #888 shadow: a different-incarnation observe probe receipt may
+/// carry the endpoint's ExecutorRestart lifecycle snapshot. Even
+/// when the receipt is not adoptable and the request fences, its
+/// lifecycle evidence must be persisted as a coordinator observation.
+#[test]
+fn incarnation_change_records_executor_restart_lifecycle_snapshot() {
+    let store = rig("lifecycle-incarnation");
+    let seeded = seed(&store, "lifecycle-incarnation", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: "boot-2".into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Interrupted);
+    lifecycle.interruption =
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart {
+            previous_incarnation_id: INCARNATION.into(),
+            observer_incarnation_id: "boot-2".into(),
+            at_unix_seconds: NOW,
+        };
+    lifecycle.record_milestone(LifecycleMilestoneKind::ExecutorRestartObserved, NOW, None);
+    let receipt = json!({
+        "status": "unknown",
+        "reason": "incarnation_mismatch",
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    let mut transport = FakeTransport::new("boot-2", vec![Step::Answer(receipt)]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "a non-adopted different-incarnation receipt still fences the possibly-live writer"
+    );
+    let lifecycles: Vec<_> = store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|o| match o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the different-incarnation probe lifecycle snapshot is persisted"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Interrupted);
+    assert!(matches!(
+        lifecycles[0].interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart { .. }
+    ));
+}
+
+#[test]
+fn receipt_lifecycle_identity_mismatch_and_overflow_are_rejected() {
+    let store = rig("lifecycle-bounds");
+    let seeded = seed(&store, "lifecycle-bounds", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut base = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: INCARNATION.into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    base.set_phase(LifecyclePhase::Running);
+    base.record_milestone(LifecycleMilestoneKind::ProcessSpawned, NOW, None);
+    let running = |lifecycle: &InvocationLifecycle| {
+        json!({
+            "status": "running",
+            "sequence": 1,
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+            "lifecycle": serde_json::to_value(lifecycle).unwrap(),
+        })
+    };
+
+    let mut bad_execution = base.clone();
+    bad_execution.execution_id = Some("e-foreign".into());
+    let mut bad_work = base.clone();
+    bad_work.work_id = Some("w-foreign".into());
+    let mut bad_endpoint = base.clone();
+    bad_endpoint.observer = LifecycleObserver::Executor {
+        endpoint_id: "executor-foreign".into(),
+        incarnation_id: INCARNATION.into(),
+    };
+    let mut bad_incarnation = base.clone();
+    bad_incarnation.observer = LifecycleObserver::Executor {
+        endpoint_id: "executor-a".into(),
+        incarnation_id: "inc-foreign".into(),
+    };
+    let mut bad_bound = base.clone();
+    bad_bound.bound_incarnation_id = Some("inc-foreign".into());
+    let mut bad_role = base.clone();
+    bad_role.role = Some(InvocationRole::Fix);
+    let mut bad_task_kind = base.clone();
+    bad_task_kind.task_kind = "verify".into();
+    let mut bad_request_id = base.clone();
+    bad_request_id.request_id = "e-foreign:inv:9".into();
+    let mut bad_invocation_id = base.clone();
+    bad_invocation_id.invocation_id = "inv-foreign".into();
+    let mut bad_observer_kind = base.clone();
+    bad_observer_kind.observer = LifecycleObserver::Supervisor;
+    let mut over_bound = base.clone();
+    over_bound.collection = workloop_core::lifecycle_evidence::CollectionEvidence::Invalid {
+        reason: "x".repeat(workloop_core::lifecycle_evidence::MAX_LIFECYCLE_DETAIL_BYTES + 1),
+    };
+
+    for bad in [
+        &bad_execution,
+        &bad_work,
+        &bad_endpoint,
+        &bad_incarnation,
+        &bad_bound,
+        &bad_role,
+        &bad_task_kind,
+        &bad_request_id,
+        &bad_invocation_id,
+        &bad_observer_kind,
+        &over_bound,
+    ] {
+        let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(running(bad))]);
+        reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+        let count = store
+            .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+            .unwrap()
+            .iter()
+            .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+            .count();
+        assert_eq!(
+            count, 0,
+            "foreign/over-bound lifecycle snapshot must not persist"
+        );
+    }
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(running(&base))]);
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    let lifecycles = store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+    assert_eq!(lifecycles, 1, "matching lifecycle snapshot persists once");
+}
+
+#[test]
+fn dispatch_source_lifecycle_observation_dedupes_against_reconcile() {
+    let store = rig("lifecycle-dispatch-dedupe");
+    let seeded = seed(&store, "lifecycle-dispatch-dedupe", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: INCARNATION.into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Running);
+    lifecycle.record_milestone(LifecycleMilestoneKind::ProcessSpawned, NOW, None);
+    lifecycle.process = Some(workloop_core::lifecycle_evidence::LifecycleProcess {
+        evidence_ref: Some("ev-1".into()),
+        leader_pid: Some(41),
+        leader_started_at: Some("start-41".into()),
+        leader_pgid: Some(41),
+        identity_digest: Some("f".repeat(64)),
+        descendant_count: 0,
+    });
+    let lifecycle_value = serde_json::to_value(&lifecycle).unwrap();
+    let running_with_lifecycle = json!({
+        "status": "running",
+        "sequence": 1,
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": lifecycle_value,
+    });
+
+    // Pre-land the lifecycle observation exactly as remote dispatch
+    // persists it: one unified remote lifecycle source namespace and a
+    // digest-derived event id. Reconcile must dedupe the identical
+    // snapshot under that same namespace, never store it twice because
+    // the caller supplied a different source label.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: Some(DeliveryId {
+                        scope: DeliveryScope::Local,
+                        source: "remote_lifecycle".into(),
+                        event_id: format!(
+                            "rec:{}:lifecycle:{}",
+                            seeded.request_id,
+                            lifecycle.digest()
+                        ),
+                    }),
+                    subject_work_id: Some(seeded.work_id.clone()),
+                    subject_execution_id: Some(seeded.execution_id.clone()),
+                    fact: ObservationFact::InvocationLifecycle {
+                        evidence: Box::new(lifecycle.clone()),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(running_with_lifecycle)]);
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    let lifecycles = store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+    assert_eq!(
+        lifecycles, 1,
+        "dispatch and reconcile share one lifecycle delivery source; an identical snapshot dedupes"
+    );
+}
+
 #[test]
 fn lost_start_answer_replays_verbatim_and_adopts() {
     let store = rig("lost-start");
@@ -1099,6 +1743,67 @@ fn incarnation_change_still_adopts_a_bound_stop_proof() {
     assert_eq!(report.proven, vec![seeded.request_id.clone()]);
     assert!(report.fenced.is_empty());
     assert_eq!(inv_state(&store, &seeded), InvocationState::Done);
+}
+
+/// #888 shadow: a restarted endpoint that repairs a crash window
+/// from its durable stop proof emits the Stopped snapshot under its
+/// own observer incarnation. The coordinator's observer==responder
+/// binding must accept that repaired snapshot and persist it instead
+/// of dropping the crash-window evidence as foreign.
+#[test]
+fn restarted_stop_proof_repair_snapshot_is_persisted_with_new_observer() {
+    let store = rig("lifecycle-stop-repair-restart");
+    let seeded = seed(&store, "lifecycle-stop-repair-restart", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: "boot-2".into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Stopped);
+    lifecycle.interruption = workloop_core::lifecycle_evidence::InterruptionEvidence::StopProven {
+        at_unix_seconds: NOW,
+        manner: "exit".into(),
+    };
+    lifecycle.record_milestone(LifecycleMilestoneKind::StopProofCommitted, NOW, None);
+    let mut result = stopped(INCARNATION);
+    result["lifecycle"] = serde_json::to_value(&lifecycle).unwrap();
+    let mut transport = FakeTransport::new("boot-2", vec![Step::Answer(result)]);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(report.proven, vec![seeded.request_id.clone()]);
+    assert!(report.fenced.is_empty());
+    let lifecycles = lifecycle_observations(&store, &seeded);
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the repaired Stopped snapshot under the responding observer persists"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Stopped);
+    assert_eq!(
+        lifecycles[0].observer,
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: "boot-2".into(),
+        }
+    );
+    assert!(matches!(
+        lifecycles[0].interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::StopProven { .. }
+    ));
 }
 
 /// No release without proof: a `stopped` answer whose proof names a
@@ -1640,6 +2345,51 @@ fn ensure_started_replays_an_unreceipted_start() {
     assert!(matches!(outcome, StartOutcome::Started { .. }));
     assert_eq!(transport.sent[0].command_digest, start.command_digest);
     assert_eq!(transport.sent.len(), 1);
+}
+
+/// A stored `refused`/`limit_exceeded` start answer naming a bound
+/// other than `execution_slots` is the operation's durable verdict —
+/// contract §4 scopes the transient busy answer to the execution-slot
+/// bound alone: `ensure_started` replays the sealed receipt verbatim
+/// instead of stripping it and re-running admission over the wire
+/// (#696 review). The outcome stays `Unknown` — an ambiguous refusal
+/// cannot prove the writer never ran.
+#[test]
+fn ensure_started_replays_a_foreign_scope_refusal_verbatim() {
+    let store = rig("ensure-foreign-scope");
+    let seeded = seed(&store, "ensure-foreign-scope", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(
+        &store,
+        &seeded,
+        Some(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        })),
+    );
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(
+        transport.sent.is_empty(),
+        "the sealed durable verdict replays verbatim — nothing resends: {:?}",
+        transport.sent
+    );
+    assert!(
+        matches!(outcome, StartOutcome::Unknown { .. }),
+        "an ambiguous refusal stays possibly-live, never a settled refusal: {outcome:?}"
+    );
+    assert!(
+        ops(&store, &seeded.request_id)
+            .iter()
+            .find(|o| o.operation_kind == OperationKind::Start)
+            .is_some_and(|o| o.receipt_body.is_some()),
+        "the durable verdict is never stripped"
+    );
 }
 
 /// A start under a foreign incarnation is refused before any send —
@@ -2405,8 +3155,10 @@ fn a_dead_incarnation_pending_refused_binding_settles() {
 /// receipt remained while a writer may be live. On the dead-incarnation
 /// resend the endpoint replays the recorded spawn, the `started`
 /// verdict seals over the stale row, and the changed-incarnation rule
-/// fences the possibly-live writer — the binding is retained, never
-/// settled on the strength of a resendable receipt (#756 review).
+/// fences the possibly-live writer — but only after the bounded probes
+/// spend the persisted fault budget, since the endpoint's own settle
+/// sweep may still commit the stop proof a later probe adopts (#756,
+/// #758 reviews).
 #[test]
 fn a_dead_incarnation_pending_start_that_spawned_fences() {
     let store = rig("dead-spawned");
@@ -2424,20 +3176,46 @@ fn a_dead_incarnation_pending_start_that_spawned_fences() {
                 "status": "started",
                 "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
             })),
-            // The one incarnation-change probe: no bound stop proof.
+            // The bounded incarnation-change probes: no bound stop
+            // proof on any of them.
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
             Step::Answer(running()),
         ],
     );
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
 
     assert_eq!(transport.sent.len(), 2);
+    assert!(
+        report.fenced.is_empty(),
+        "the first non-adoptable probe counts a fault, never the fence"
+    );
+    assert_eq!(report.faults.len(), 1);
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a possibly-live writer is never settled away"
+    );
+
+    // The probes pace one shared window apart; only a fourth
+    // non-adoptable answer — once the settle window the endpoint can
+    // need in full has elapsed — lands the unchanged incarnation
+    // fence.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+
+    assert_eq!(transport.sent.len(), 5);
     assert_eq!(
         report.fenced,
         vec![(
             seeded.request_id.clone(),
             RemoteFenceClass::IncarnationChanged
         )],
-        "a possibly-live writer under a changed incarnation fences"
+        "a possibly-live writer under a changed incarnation fences once the probe budget exhausts"
     );
     assert!(
         !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
@@ -2457,8 +3235,11 @@ fn a_dead_incarnation_pending_start_that_spawned_fences() {
 }
 
 /// The same resend under an endpoint whose record cannot prove the
-/// start outcome: `unknown` seals over the stale busy status, the
-/// writer stays possibly-live, and the changed incarnation fences it.
+/// start outcome: `unknown` seals over the stale busy status and the
+/// writer stays possibly-live. The changed incarnation still answers
+/// it — but only once the bounded probes spend their fault budget:
+/// until then the endpoint's own settle sweep can still commit the
+/// bound proof a later probe adopts (#758).
 #[test]
 fn a_dead_incarnation_pending_start_unproven_fences() {
     let store = rig("dead-unknown");
@@ -2471,13 +3252,25 @@ fn a_dead_incarnation_pending_start_unproven_fences() {
         "boot-2",
         vec![
             Step::Answer(unknown("process_identity_unavailable")),
-            // The incarnation-change probe cannot produce a bound
+            // The incarnation-change probes cannot produce a bound
             // stop proof either.
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
             Step::Answer(unknown("process_identity_unavailable")),
         ],
     );
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
 
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
     assert_eq!(
         report.fenced,
         vec![(
@@ -2488,6 +3281,368 @@ fn a_dead_incarnation_pending_start_unproven_fences() {
     assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
 }
 
+/// The adoption path the bounded probes buy: the endpoint's own
+/// dead-incarnation settle sweep commits the bound stop proof on its
+/// shared `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` window — past the first
+/// probe. A later probe under the recorded binding then adopts that
+/// durable proof, and the following pass settles the cursor the
+/// consume gate reads — the pending row closes as the recorded
+/// placement refusal instead of parking on the named Attention (#758).
+#[test]
+fn a_dead_incarnation_pending_start_adopts_a_late_bound_proof() {
+    let store = rig("dead-late-proof");
+    let seeded = seed_pending(&store, "dead-late-proof", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            // The resend: the endpoint's record cannot yet prove the
+            // start outcome — the settle sweep's window has not
+            // matured.
+            Step::Answer(unknown("incarnation_mismatch")),
+            // The first probe: no bound proof yet — a fault, never
+            // the fence.
+            Step::Answer(unknown("process_identity_unavailable")),
+            // The second probe: the sweep committed the bound stop
+            // proof in between — the endpoint replays durable
+            // evidence across its restart.
+            Step::Answer(stopped(INCARNATION)),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "the matured bound proof is adopted under the recorded binding"
+    );
+    assert!(report.fenced.is_empty());
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 31).unwrap();
+    assert!(
+        transport.sent.len() == 3,
+        "only the two probes went on the wire"
+    );
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the adopted terminal proof settles the pending start"
+    );
+    assert!(report.faults.is_empty());
+    assert!(report.fenced.is_empty());
+}
+
+/// The same late adoption through the ambiguous verdict: durable
+/// stop intent answers the resend `refused:request_identity_mismatch`
+/// before the record is consulted, but that record can still mature
+/// the bound proof — the intent-based refusal no longer fences
+/// immediately, so the probe window reaches the adoption the fence
+/// would have frozen out (#758).
+#[test]
+fn a_dead_incarnation_pending_start_with_stop_intent_adopts_a_late_bound_proof() {
+    let store = rig("dead-stopintent-late");
+    let seeded = seed_pending(&store, "dead-stopintent-late", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            // The resend: durable stop intent refuses before the
+            // process record is consulted.
+            Step::Answer(refused("request_identity_mismatch")),
+            // The first probe: the record has not settled yet.
+            Step::Answer(unknown("process_identity_unavailable")),
+            // The second probe: the sweep committed the bound proof.
+            Step::Answer(stopped(INCARNATION)),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "the matured bound proof is adopted past the ambiguous verdict"
+    );
+    assert!(report.fenced.is_empty());
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 31).unwrap();
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the adopted terminal proof settles the pending start"
+    );
+    assert!(report.fenced.is_empty());
+}
+
+/// The pending probes pace on the persisted `next_attempt` — one
+/// shared `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` window per attempt,
+/// the same clock the endpoint's own settle sweep needs. A pass
+/// inside the window sends nothing and reports `held`; the request
+/// re-probes once the slot lands, not before (#758 review).
+#[test]
+fn a_dead_incarnation_pending_start_probe_is_paced_by_the_shared_window() {
+    let store = rig("dead-paced");
+    let seeded = seed_pending(&store, "dead-paced", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(unknown("incarnation_mismatch")),
+            // The first probe: no bound proof yet — a defer, never
+            // the fence.
+            Step::Answer(unknown("process_identity_unavailable")),
+            // The re-probe once the slot lands.
+            Step::Answer(unknown("process_identity_unavailable")),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
+    assert_eq!(report.faults.len(), 1);
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms,
+        (NOW + UNIDENTIFIED_LAUNCH_ABSENT_SECONDS) * 1000 - 1,
+        "the next probe paces one shared window out — the residue marks the spent probe"
+    );
+
+    // A pass inside the window sends nothing and reports held.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 1).unwrap();
+    assert_eq!(report.held, vec![seeded.request_id.clone()]);
+    assert_eq!(transport.sent.len(), 2, "nothing goes on the wire early");
+
+    // The slot lands — the probe resumes the settlement question.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert_eq!(transport.sent.len(), 3, "the paced re-probe");
+    assert_eq!(report.faults.len(), 1);
+    assert!(report.fenced.is_empty());
+}
+
+/// The fence that lands before the proof matures is still
+/// recoverable: lifting it — the operator's row write clearing
+/// `fenced_class` and the spent probe count; there is no in-tree
+/// lift command — re-arms the pending probe, and a late-committed
+/// bound proof adopts through the same arm the fence had frozen
+/// (#758 review).
+#[test]
+fn a_lifted_incarnation_fence_rearms_the_pending_probe_and_adopts() {
+    let store = rig("dead-lifted");
+    let seeded = seed_pending(&store, "dead-lifted", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(unknown("incarnation_mismatch")),
+            // Probes 1–4: the proof has not matured — the fourth
+            // non-adoptable answer lands the fence.
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            // The re-armed probe: the sweep committed the bound proof.
+            Step::Answer(stopped(INCARNATION)),
+        ],
+    );
+    for now in [NOW, NOW + 30, NOW + 60, NOW + 90] {
+        reconcile_once(&store, &config(), &mut transport, now).unwrap();
+    }
+    assert_eq!(
+        cursor(&store, &seeded.request_id).and_then(|c| c.fenced_class),
+        Some("incarnation_changed".to_string()),
+        "the elapsed probe window landed the fence"
+    );
+
+    // The lift is the operator's row write — the named Attention owns
+    // the resolution; clearing the fence and the spent count re-arms
+    // the probe window.
+    let prior = cursor(&store, &seeded.request_id).unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    fenced_class: None,
+                    consecutive_faults: 0,
+                    next_attempt_unix_ms: 0,
+                    updated_seq: prior.updated_seq + 1,
+                    ..prior.clone()
+                },
+                expected_seq: prior.updated_seq,
+            })
+        })
+        .unwrap();
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 91).unwrap();
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "the lifted fence re-arms the probe — the matured proof adopts"
+    );
+    assert!(report.fenced.is_empty());
+
+    reconcile_once(&store, &config(), &mut transport, NOW + 92).unwrap();
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the adopted proof settles the pending start"
+    );
+}
+
+/// Wire-fault history never spends the probe window: the arm marks
+/// its own defers in `next_attempt`'s sub-second residue, and every
+/// other cursor writer (`count_fault` included) leaves the residue
+/// zero — a pass arriving through the transport-fault path starts
+/// the window fresh. The window can restart, never shorten (#758
+/// review, pi FIND-010).
+#[test]
+fn a_dead_incarnation_pending_probe_window_restarts_after_transport_faults() {
+    let store = rig("dead-window-restart");
+    let seeded = seed_pending(&store, "dead-window-restart", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+    // Probes 1–2 answer; the script then runs dry — probe 3 faults
+    // on the wire and its unreceipted row stays for the generic
+    // replay stage, whose own fault clears the probe mark. The
+    // default retry budget (3) stays on the wire faults only —
+    // probe defers never spend it.
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(unknown("incarnation_mismatch")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+        ],
+    );
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 2, "the resend, then probe 1");
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms,
+        (NOW + 30) * 1000 - 1,
+        "the first defer marks one spent probe in the slot's residue"
+    );
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+
+    // Probe 3 faults on the wire — the defer still records the arm's
+    // own count.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms,
+        (NOW + 90) * 1000 - 3,
+        "three arm defers mark three spent probes"
+    );
+
+    // The unreceipted probe replays through the generic arm and
+    // faults again — count_fault paces it, clearing the probe mark.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms
+            % 1000,
+        0,
+        "a non-defer cursor write clears the spent mark — the window restarts"
+    );
+
+    // The recovered endpoint still gets the full window: the replay
+    // lands and four more probes run before the fence — the fault
+    // history did not shorten it.
+    transport
+        .script
+        .extend((0..5).map(|_| Step::Answer(unknown("process_identity_unavailable"))));
+    for (i, now) in [NOW + 90, NOW + 120, NOW + 150].iter().enumerate() {
+        let report = reconcile_once(&store, &config(), &mut transport, *now).unwrap();
+        assert!(
+            report.fenced.is_empty(),
+            "probe {} of the restarted window never fences early",
+            i + 1
+        );
+    }
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 180).unwrap();
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "only the restarted window elapsing lands the fence"
+    );
+    assert!(!cursor(&store, &seeded.request_id).is_some_and(|c| c.settled));
+}
+
+/// The window's last slot still adopts: a proof maturing between the
+/// third and fourth probes is adopted on the fourth — the adoption
+/// arm runs before the fence check (#758 review, pi FIND-011).
+#[test]
+fn a_dead_incarnation_pending_start_adopts_on_the_final_probe_before_the_fence() {
+    let store = rig("dead-final-probe");
+    let seeded = seed_pending(&store, "dead-final-probe", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(unknown("incarnation_mismatch")),
+            // Probes 1–3: the proof has not matured.
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            Step::Answer(unknown("process_identity_unavailable")),
+            // Probe 4 — the window's last slot: the sweep committed
+            // the bound proof just in time.
+            Step::Answer(stopped(INCARNATION)),
+        ],
+    );
+    for (i, now) in [NOW, NOW + 30, NOW + 60].iter().enumerate() {
+        let report = reconcile_once(&store, &config(), &mut transport, *now).unwrap();
+        assert!(
+            report.fenced.is_empty(),
+            "probe {} never fences early",
+            i + 1
+        );
+    }
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "the final probe adopts the proof matured inside the window"
+    );
+    assert!(
+        report.fenced.is_empty(),
+        "adoption outranks the fence on the window's last slot"
+    );
+
+    reconcile_once(&store, &config(), &mut transport, NOW + 91).unwrap();
+    assert!(
+        cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the adopted proof settles the pending start"
+    );
+}
+
 /// Only `refused:incarnation_mismatch` (or `known_not_started`)
 /// proves a dead-incarnation start never ran — the endpoint checks
 /// the process record and the `prepared` state before the incarnation
@@ -2495,7 +3650,10 @@ fn a_dead_incarnation_pending_start_unproven_fences() {
 /// passed `prepared`. A `refused:request_identity_mismatch` answer is
 /// ambiguous instead: durable stop intent produces it *before* the
 /// process record is consulted, so it cannot settle the binding — the
-/// possibly-live writer fences (#756 review).
+/// possibly-live writer takes the bounded-probe path: the record the
+/// intent-based verdict hid can still mature a bound proof a later
+/// probe adopts, and only the exhausted budget fences (#756, #758
+/// reviews).
 #[test]
 fn a_dead_incarnation_pending_start_identity_refusal_fences() {
     let store = rig("dead-stopintent");
@@ -2506,11 +3664,29 @@ fn a_dead_incarnation_pending_start_identity_refusal_fences() {
 
     let mut transport = FakeTransport::new(
         "boot-2",
-        vec![Step::Answer(refused("request_identity_mismatch"))],
+        vec![
+            Step::Answer(refused("request_identity_mismatch")),
+            // The bounded probes: live, never a bound proof.
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+        ],
     );
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
 
-    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
+    assert!(
+        report.fenced.is_empty(),
+        "an ambiguous refusal spends the probe window before fencing"
+    );
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+
     assert_eq!(
         report.fenced,
         vec![(
@@ -2525,6 +3701,106 @@ fn a_dead_incarnation_pending_start_identity_refusal_fences() {
     );
 }
 
+/// A resend answered `refused:limit_exceeded` naming a bound other
+/// than `execution_slots`: contract §4 scopes the transient busy
+/// answer to the execution-slot bound alone, so a foreign-scope
+/// answer is a durable verdict — and one that cannot prove the start
+/// never ran. The possibly-live writer fences rather than parking on
+/// `awaiting_dispatch` for a resend the endpoint will answer the same
+/// way forever (#696 review).
+#[test]
+fn a_dead_incarnation_pending_start_foreign_scope_refusal_fences() {
+    let store = rig("dead-foreign-scope");
+    let seeded = seed_pending(&store, "dead-foreign-scope", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(json!({
+                "status": "refused",
+                "reason": "limit_exceeded",
+                "limit_scope": "verify_task_bytes"
+            })),
+            // The bounded probes: live, never a bound proof.
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+        ],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 2, "the resend, then the first probe");
+    assert!(
+        report.awaiting_dispatch.is_empty(),
+        "a durable verdict is never parked for a resend: {:?}",
+        report.awaiting_dispatch
+    );
+    assert!(
+        report.fenced.is_empty(),
+        "the foreign-scope refusal takes the probe-and-fence path"
+    );
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "an ambiguous refusal fences rather than settling"
+    );
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "a verdict that cannot prove never-started never settles"
+    );
+}
+
+/// The scope check's other half: a resend answered
+/// `refused:limit_exceeded` naming `execution_slots` itself is the
+/// transient busy answer — unreachable from a real dead-incarnation
+/// endpoint, which never runs admission, but if it ever lands the
+/// row is parked for the next pass's resend rather than fenced as a
+/// verdict (#696 review).
+#[test]
+fn a_dead_incarnation_pending_start_slot_scope_answer_awaits_dispatch() {
+    let store = rig("dead-slot-scope");
+    let seeded = seed_pending(&store, "dead-slot-scope", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, Some(refused("limit_exceeded")));
+
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![Step::Answer(json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "execution_slots"
+        }))],
+    );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 1);
+    assert_eq!(
+        report.awaiting_dispatch,
+        vec![seeded.request_id.clone()],
+        "a slot-scoped busy answer stays transient — never a verdict"
+    );
+    assert!(report.fenced.is_empty());
+    assert!(
+        !cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
+        "the transient answer seals nothing — the next pass resends"
+    );
+}
+
 /// The same ambiguous verdict reached through the generic replay
 /// stage: an *unreceipted* pending start under a dead incarnation is
 /// resent by the ordinary replay loop — not the dead-incarnation
@@ -2533,8 +3809,8 @@ fn a_dead_incarnation_pending_start_identity_refusal_fences() {
 /// before the process record is consulted) seals over the row. The
 /// sealed verdict classifies `UnknownStart` — ambiguous under *every*
 /// incarnation — so the possibly-live binding takes the ordinary
-/// probe-and-fence path: one bound observe, then the
-/// changed-incarnation fence — never a settle (#756 review).
+/// probe-and-fence path: the bounded bound observes, then the
+/// changed-incarnation fence — never a settle (#756, #758 reviews).
 #[test]
 fn a_dead_incarnation_replayed_identity_refusal_fences() {
     let store = rig("dead-ambig-replay");
@@ -2546,15 +3822,34 @@ fn a_dead_incarnation_replayed_identity_refusal_fences() {
 
     let mut transport = FakeTransport::new(
         "boot-2",
-        vec![Step::Answer(refused("request_identity_mismatch"))],
+        vec![
+            Step::Answer(refused("request_identity_mismatch")),
+            // The bounded probes: a live `running` answer is never a
+            // bound stop proof.
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+        ],
     );
     let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
 
     assert_eq!(
         transport.sent.len(),
         2,
-        "the replayed start, then the one bound probe before fencing"
+        "the replayed start, then the first bound probe"
     );
+    assert!(
+        report.fenced.is_empty(),
+        "the ambiguous refusal spends the probe window before the fence"
+    );
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+
     assert_eq!(
         report.fenced,
         vec![(
@@ -2582,9 +3877,9 @@ fn a_dead_incarnation_replayed_identity_refusal_fences() {
 /// The same ambiguous verdict already sealed — a stored
 /// `refused:request_identity_mismatch` on a dead-incarnation pending
 /// start — is possibly-live, never `NeverStarted`: the pass drives
-/// the one bound probe the dead-incarnation rule allows, then fences
-/// — a stored refusal that is not a never-started proof cannot close
-/// the writer question (#756 review).
+/// the bounded probes the dead-incarnation rule allows, then fences —
+/// a stored refusal that is not a never-started proof cannot close
+/// the writer question (#756, #758 reviews).
 #[test]
 fn a_dead_incarnation_stored_identity_refusal_fences() {
     let store = rig("dead-ambig-stored");
@@ -2593,14 +3888,31 @@ fn a_dead_incarnation_stored_identity_refusal_fences() {
     prepared(&store, &seeded);
     seeded_start(&store, &seeded, Some(refused("request_identity_mismatch")));
 
-    let mut transport = FakeTransport::new("boot-2", vec![]);
-    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
-
-    assert_eq!(
-        transport.sent.len(),
-        1,
-        "one bound observe probe — the fault answers the fence"
+    // Each bound probe answers `running` — live, never a bound stop
+    // proof — so the passes spend the probe window, and only the
+    // fourth non-adoptable answer lands the fence.
+    let mut transport = FakeTransport::new(
+        "boot-2",
+        vec![
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+            Step::Answer(running()),
+        ],
     );
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    assert_eq!(transport.sent.len(), 1, "the first bound observe probe");
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert!(report.fenced.is_empty());
+    assert_eq!(report.faults.len(), 1);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 60).unwrap();
+    assert!(report.fenced.is_empty());
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 90).unwrap();
+    assert_eq!(transport.sent.len(), 4, "the bounded probes");
     assert_eq!(
         report.fenced,
         vec![(
@@ -2880,5 +4192,52 @@ fn a_consumed_requests_unreceipted_start_closes_through_the_stop_drive() {
     assert!(
         cursor(&store, &seeded.request_id).is_some_and(|c| c.settled),
         "the proved-empty residue settles once the proof is durable"
+    );
+}
+
+/// A productive reset clears the probe window's spent count too:
+/// the defer leaves `consecutive_faults` untouched while the spent
+/// ordinal rides `next_attempt`'s residue, so a fault-only early
+/// return would carry the marks across the reset — the next window
+/// fencing one or more probes early (#758 review, verdict
+/// 58944fbca703).
+#[test]
+fn a_productive_reset_clears_the_probe_residue() {
+    let store = rig("reset-residue");
+    let seeded = seed_pending(&store, "reset-residue", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    seeded_start(&store, &seeded, None); // unreceipted — dispatch owns the replay
+    // A window two defers deep: the defer preserves the fault count,
+    // so `consecutive_faults` reads 0 with the spent ordinal still
+    // live in `next_attempt`'s residue.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertExecutorReconcile {
+                cursor: ExecutorReconcile {
+                    request_id: seeded.request_id.clone(),
+                    consecutive_faults: 0,
+                    fenced_class: None,
+                    next_attempt_unix_ms: (NOW + 30) * 1000 - 2,
+                    updated_seq: 1,
+                    settled: false,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+
+    let mut transport =
+        FakeTransport::new(INCARNATION, vec![Step::Answer(refused("limit_exceeded"))]);
+    // The slot lands — the gate opens and the transient answer sends
+    // the request back to the dispatch queue, a productive step.
+    let report = reconcile_once(&store, &config(), &mut transport, NOW + 30).unwrap();
+    assert_eq!(report.awaiting_dispatch, vec![seeded.request_id.clone()]);
+    assert_eq!(
+        cursor(&store, &seeded.request_id)
+            .unwrap()
+            .next_attempt_unix_ms,
+        0,
+        "the productive reset clears the probe residue with the fault count"
     );
 }

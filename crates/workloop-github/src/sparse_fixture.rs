@@ -20,6 +20,7 @@ use workloop_core::observation::{
 use workloop_core::store::{HostAction, HostActionIntent, Store, StoreError};
 use workloop_core::work::{
     IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+    reviewer_actor_mismatch_reason,
 };
 
 use crate::credential::bind_credential;
@@ -502,7 +503,7 @@ impl SparseHost {
                     Err(error) => {
                         report.credential_blocked.push(CredentialBlock {
                             action_id,
-                            code: error.code(),
+                            code: error.blocked_code(intent.role),
                         });
                         continue;
                     }
@@ -538,15 +539,17 @@ impl SparseHost {
                 ObservedEffect::Present { actor, fact } => {
                     // The remote's attribution authenticates the
                     // receipt: an effect the remote credits to another
-                    // actor is recorded `unknown{actor_mismatch}` by
-                    // the durable ingest path, never `applied`. That
-                    // verdict is non-terminal, so the intent stays
-                    // outstanding — re-observing the identical
-                    // attribution and fact already on the record adds
-                    // nothing.
+                    // actor is recorded `unknown{<lane mismatch>}` by
+                    // the durable ingest path — `actor_mismatch`, or
+                    // `reviewer_actor_mismatch` on the review lanes —
+                    // never `applied`. That verdict is non-terminal,
+                    // so the intent stays outstanding — re-observing
+                    // the identical attribution and fact already on
+                    // the record adds nothing.
                     let already_recorded = matches!(
                         &intent.status,
-                        HostActionStatus::Unknown { reason } if reason == "actor_mismatch"
+                        HostActionStatus::Unknown { reason }
+                            if reason == reviewer_actor_mismatch_reason(&intent)
                     ) && intent.authenticated_actor.as_ref() == Some(&actor)
                         && intent.effects.len() == 1
                         && intent.effects[0] == *fact;
@@ -1198,6 +1201,9 @@ impl SparseHost {
             }
             HostAction::PostComment { .. } => {
                 unsupported(self, "post_comment")?;
+            }
+            HostAction::UpsertComment { .. } => {
+                unsupported(self, "upsert_comment")?;
             }
             HostAction::PublishReviewFeedback { .. } => {
                 unsupported(self, "publish_review_feedback")?;

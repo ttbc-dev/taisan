@@ -55,7 +55,7 @@ $ export TAISAN_TEST_TOKEN=walkthrough-credential-value
 ```
 
 ```text
-$ taisan init --endpoint https://github.com --repo acme/tool:publication --role publication:taisan-publisher:env:TAISAN_TEST_TOKEN --observe publication:taisan-publisher@https://github.com/acme/tool --egress crates.io
+$ taisan init --endpoint https://github.com --repo acme/tool:publication --role publication:matrix-publisher:env:TAISAN_TEST_TOKEN --observe publication:matrix-publisher@https://github.com/acme/tool --egress crates.io
 {
   "schema_version": "1",
   "status": "accepted",
@@ -83,14 +83,17 @@ $ echo $?
 ```
 
 `init` published the profile at the resolved path with the observed
-identity evidence. `check` is the ordered offline preflight: seven
-stages pass and the opt-in probe stage reports `not_run`.
+identity evidence. `check` is the ordered offline preflight — and
+deploy readiness requires a recorded `--probe` pass (#837): the
+init-seeded evidence carries no `probe_unix_seconds`, so stage 2
+refuses `identity.probe_evidence_absent` (exit 3, reason `config`)
+rather than claiming readiness on init-time observation alone.
 
 ```text
 $ taisan check
 {
   "schema_version": "1",
-  "status": "accepted",
+  "status": "error",
   "command": null,
   "work_id": null,
   "execution_id": null,
@@ -105,34 +108,40 @@ $ taisan check
         "status": "pass"
       },
       {
-        "diagnostics": [],
+        "diagnostics": [
+          {
+            "code": "identity.probe_evidence_absent",
+            "key": "identity_evidence.publication",
+            "message": "no recorded --probe evidence for bound role actor 'matrix-publisher' — a passing check --probe records it; readiness never rests on init-time observation alone"
+          }
+        ],
         "stage": "identity_tuples",
-        "status": "pass"
+        "status": "fail"
       },
       {
         "diagnostics": [],
         "stage": "credential_refs",
-        "status": "pass"
+        "status": "not_run"
       },
       {
         "diagnostics": [],
         "stage": "paths",
-        "status": "pass"
+        "status": "not_run"
       },
       {
         "diagnostics": [],
         "stage": "worker_runtime",
-        "status": "pass"
+        "status": "not_run"
       },
       {
         "diagnostics": [],
         "stage": "isolation_primitives",
-        "status": "pass"
+        "status": "not_run"
       },
       {
         "diagnostics": [],
         "stage": "store",
-        "status": "pass"
+        "status": "not_run"
       },
       {
         "diagnostics": [],
@@ -140,18 +149,29 @@ $ taisan check
         "status": "not_run"
       }
     ],
-    "success": true
+    "success": false
   },
-  "reason": null,
+  "reason": {
+    "code": "config",
+    "message": "check failed at identity_tuples: identity.probe_evidence_absent — no recorded --probe evidence for bound role actor 'matrix-publisher' — a passing check --probe records it; readiness never rests on init-time observation alone"
+  },
   "evidence_refs": []
 }
+--- stderr ---
+taisan: config: check failed at identity_tuples: identity.probe_evidence_absent — no recorded --probe evidence for bound role actor 'matrix-publisher' — a passing check --probe records it; readiness never rests on init-time observation alone
 $ echo $?
-0
+3
 ```
 
-`check --probe` is opt-in and fails closed — no probe backend is wired,
-so the probe stage fails with `capability.unknown` at config class
-(exit 3) rather than fabricating a pass. A plain `check` never probes.
+`check --probe` is opt-in and fails closed — the bound github host
+gets a `GithubProbe` backend, but the scripted credential cannot
+prove the bound actor, so the identity read is `capability.unknown`
+and every capability the launch gate would ask reports per-axis
+diagnostics (`#837`: support and grant are independent — `mark_ready`
+surfaces `unsupported` on the support axis AND `unknown` on the grant
+axis rather than one collapsed verdict). A failed probe records no
+`probe_unix_seconds` — and clears any marker a previous passing probe
+recorded — so the next plain `check` still refuses readiness.
 
 ```text
 $ taisan check --probe
@@ -163,7 +183,20 @@ $ taisan check --probe
   "execution_id": null,
   "result": {
     "kind": "check",
-    "probe_operations": [],
+    "probe_operations": [
+      {
+        "actor": "matrix-publisher",
+        "call": "identity",
+        "kind": "read",
+        "role": "publication"
+      },
+      {
+        "actor": "matrix-publisher",
+        "call": "capabilities",
+        "kind": "read",
+        "role": "publication"
+      }
+    ],
     "remote_writes": 0,
     "stages": [
       {
@@ -205,8 +238,53 @@ $ taisan check --probe
         "diagnostics": [
           {
             "code": "capability.unknown",
-            "key": "probe",
-            "message": "--probe was requested but no adapter probe backend is wired for this installation — probe reads require the host adapter; nothing was probed and nothing was written"
+            "key": "identity_evidence.publication",
+            "message": "probe identity read for role 'publication' is unknown (not denied): credential.unresolvable"
+          },
+          {
+            "code": "capability.unknown",
+            "key": "capabilities.required.publication",
+            "message": "required capability 'repository_read' for role 'publication' grant is unknown — hold, never read as denied or allowed"
+          },
+          {
+            "code": "capability.unknown",
+            "key": "capabilities.required.publication",
+            "message": "required capability 'branch_read' for role 'publication' grant is unknown — hold, never read as denied or allowed"
+          },
+          {
+            "code": "capability.unknown",
+            "key": "capabilities.required.publication",
+            "message": "required capability 'push_ref' for role 'publication' grant is unknown — hold, never read as denied or allowed"
+          },
+          {
+            "code": "capability.unknown",
+            "key": "capabilities.required.publication",
+            "message": "required capability 'change_request_read' for role 'publication' grant is unknown — hold, never read as denied or allowed"
+          },
+          {
+            "code": "capability.unknown",
+            "key": "capabilities.required.publication",
+            "message": "required capability 'change_request_create' for role 'publication' grant is unknown — hold, never read as denied or allowed"
+          },
+          {
+            "code": "capability.unknown",
+            "key": "capabilities.required.publication",
+            "message": "required capability 'change_request_update' for role 'publication' grant is unknown — hold, never read as denied or allowed"
+          },
+          {
+            "code": "capability.unknown",
+            "key": "capabilities.required.publication",
+            "message": "required capability 'comment_write' for role 'publication' grant is unknown — hold, never read as denied or allowed"
+          },
+          {
+            "code": "capability.unsupported",
+            "key": "capabilities.required.publication",
+            "message": "required capability 'mark_ready' for role 'publication' is unsupported by the bound adapter"
+          },
+          {
+            "code": "capability.unknown",
+            "key": "capabilities.required.publication",
+            "message": "required capability 'mark_ready' for role 'publication' grant is unknown — hold, never read as denied or allowed"
           }
         ],
         "stage": "probe_capabilities",
@@ -217,12 +295,12 @@ $ taisan check --probe
   },
   "reason": {
     "code": "config",
-    "message": "check failed at probe_capabilities: capability.unknown — --probe was requested but no adapter probe backend is wired for this installation — probe reads require the host adapter; nothing was probed and nothing was written"
+    "message": "check failed at probe_capabilities: capability.unknown — probe identity read for role 'publication' is unknown (not denied): credential.unresolvable"
   },
   "evidence_refs": []
 }
 --- stderr ---
-taisan: config: check failed at probe_capabilities: capability.unknown — --probe was requested but no adapter probe backend is wired for this installation — probe reads require the host adapter; nothing was probed and nothing was written
+taisan: config: check failed at probe_capabilities: capability.unknown — probe identity read for role 'publication' is unknown (not denied): credential.unresolvable
 $ echo $?
 3
 ```
@@ -542,8 +620,10 @@ $ taisan --db /runs/20261115T100027Z-3632335b/worker-root/workspaces/20261115T10
   "result": {
     "deferred": [],
     "holders": [],
+    "leaks": [],
     "limit": 1,
     "reservations": [],
+    "unbacked": [],
     "used": 0
   },
   "reason": null,
