@@ -18,12 +18,15 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::coverage::resolve_change_work;
 use crate::domain::*;
 use crate::identity::*;
-use crate::observation::{DeliveryId, HostActionStatus, NormalizedEffectFact, ObservationFact};
+use crate::observation::{
+    DeliveryId, HostActionStatus, NormalizedEffectFact, Observation, ObservationFact,
+};
 use crate::stage::Reviewer;
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
-use crate::work::{WorkloopConfig, admit_queued_role, new_execution};
+use crate::work::{WorkloopConfig, admit_queued_role, automatic_seconds_used, new_execution};
 
 /// Which producer requested the arm (§2.3). Recorded on the arm and on
 /// every decision row — never a gate input.
@@ -108,8 +111,17 @@ pub enum BindingProvenance {
     /// the `attribute_change` fallback.
     Lane,
     /// The review-arm gate adopted a foreign change into a review-only
-    /// Work (D2).
+    /// Work (D2). Whether the bound Work is review-only is a property
+    /// of the Work record (`Work.provenance`), never of this field.
+    /// Rows written by the CLI `adopt` path before v33 carry this tag
+    /// too — both adoption tags get the same vehicle exemption, so the
+    /// stale tag reads correctly everywhere it is consumed.
     Adopted,
+    /// The `adopt` command's acceptance commit bound the row to its
+    /// admitted convergence Work (#599). A CLI-adopted Work is
+    /// write-capable — it shares neither the D2 Work's review-only
+    /// provenance nor its read-only capabilities.
+    CliAdopted,
 }
 
 impl BindingProvenance {
@@ -117,7 +129,16 @@ impl BindingProvenance {
         match self {
             Self::Lane => "lane",
             Self::Adopted => "adopted",
+            Self::CliAdopted => "cli_adopted",
         }
+    }
+
+    /// Whether an adoption path wrote the row — the D2 gate or the CLI
+    /// `adopt` acceptance. Both admit their bound Work's first
+    /// Execution with `next_role = Review`, so a queued Review there is
+    /// the arm's own dispatch vehicle, never a producer.
+    pub fn is_adoption(&self) -> bool {
+        matches!(self, Self::Adopted | Self::CliAdopted)
     }
 }
 
@@ -154,8 +175,11 @@ pub struct ReviewArm {
     pub change: ChangeRequestRef,
     /// The head the triggering event named.
     pub event_head: CommitRevision,
-    /// The verified-live head at dispatch — the latest `ChangeHead`
-    /// observation when present, else the recorded `event_head`.
+    /// The verified-live head the arm resolved to — the newest head
+    /// evidence: the latest `ChangeHead` observation when its stamp is
+    /// at least as fresh as the arm's own head claim
+    /// (`last_head_update_unix_seconds`), else the recorded
+    /// `event_head`.
     pub resolved_head: Option<CommitRevision>,
     pub source: ArmSource,
     /// Host-reported head author. Recorded for telemetry; never a
@@ -294,6 +318,151 @@ pub fn arm_review(
     store.transact(|tx| arm_review_tx(tx, config, req, now_unix_seconds))
 }
 
+/// The delivery identity under which a cancelled-Work skip persists
+/// its head claim and replay/conflict guard. It is namespaced apart
+/// from the transport delivery so a real ingest observation carrying
+/// the same `DeliveryId` (for example a webhook ChangeHead observation
+/// followed by the arming call) can never be mistaken for a skip
+/// marker.
+fn skip_delivery_marker(delivery: &DeliveryId) -> DeliveryId {
+    let encoded = serde_json::to_value(delivery).unwrap_or_default();
+    let digest = sha256_hex("arm-skip-delivery-v1", &canonical_json(&encoded));
+    DeliveryId {
+        scope: delivery.scope.clone(),
+        // A leading control character is impossible in a transport
+        // `source` (`check_opaque` rejects control characters), so this
+        // internal namespace cannot alias any client-supplied delivery.
+        source: "\u{1}arm-skipped".into(),
+        event_id: digest,
+    }
+}
+
+/// Canonical content fingerprint for a cancelled-Work skip delivery.
+/// Covers every request field that defines the event (raw emit stamp
+/// included, never the ingest-clamped one), so a redelivery reusing the
+/// id with any changed content is refused while a faithful redelivery
+/// at a later observed clock still matches.
+fn request_content_digest(req: &ArmRequest) -> String {
+    let value = serde_json::json!({
+        "change": req.change,
+        "event_head": req.event_head,
+        "source": req.source,
+        "author": req.author,
+        "source_branch": req.source_branch,
+        "target_branch": req.target_branch,
+        "base": req.base,
+        "target_revision": req.target_revision,
+        "emitted_at_unix_seconds": req.emitted_at_unix_seconds,
+    });
+    sha256_hex("arm-skip-content-v1", &canonical_json(&value))
+}
+
+fn observation_matches_request(obs: &Observation, req: &ArmRequest) -> bool {
+    matches!(&obs.fact, ObservationFact::ChangeHead { change, head }
+        if change == &req.change && head == &req.event_head)
+        && obs.subject_execution_id.as_ref().map(|id| id.0.as_str())
+            == Some(request_content_digest(req).as_str())
+}
+
+/// Record the incoming arm request's head claim as a durable
+/// `ChangeHead` observation, deduplicated only against a same-(head,
+/// subject) record at least as fresh as the ingest-clamped emit time.
+/// Every fresher claim writes even when the newest observation already
+/// names the head: suppressing a fresh claim would leave the ledger
+/// behind the arm's head-claim anchor, and a delayed write for another
+/// head stamped inside that gap would become the newest observation
+/// while the arm keeps resolving its own head. Subject stays part of
+/// the key so an unattributed or differently-bound record of the same
+/// head is re-recorded for the resolved Work's subject-bound read. A
+/// cancelled-Work skip (which mints no arm row) persists the
+/// namespaced delivery marker alongside its claim so replay/conflict
+/// stays durable.
+fn record_head_claim(
+    tx: &mut dyn TxView,
+    req: &ArmRequest,
+    now_unix_seconds: i64,
+    persist_delivery: bool,
+) -> Result<(), StoreError> {
+    let head_claim_unix_seconds = req
+        .emitted_at_unix_seconds
+        .map(|t| t.min(now_unix_seconds))
+        .unwrap_or(now_unix_seconds);
+    let claim_work = resolved_work_for_change(tx, &req.change)?;
+    let claim_seen_at = tx
+        .observations_for_change(&req.change)?
+        .iter()
+        .filter(|o| {
+            matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
+                if c.change_request == req.change.change_request
+                    && c.repository == req.change.repository
+                    && *head == req.event_head)
+                && o.subject_work_id == claim_work
+        })
+        .map(|o| o.observed_unix_seconds)
+        .max();
+    let delivery = if persist_delivery {
+        req.delivery.as_ref().map(skip_delivery_marker)
+    } else {
+        None
+    };
+    if persist_delivery && let Some(delivery) = &delivery {
+        // The cancelled-Work skip has no arm row to carry the delivery
+        // identity, so it must persist a delivery-keyed observation
+        // even when an equal-or-fresher head observation already
+        // exists — otherwise a later conflicting redelivery under the
+        // same id would have no durable record to be refused against.
+        if tx.observation_for_delivery(delivery)?.is_some() {
+            return Ok(());
+        }
+        tx.apply(&Effect::InsertObservation {
+            observation: Observation {
+                delivery: Some(delivery.clone()),
+                subject_work_id: claim_work.clone(),
+                subject_execution_id: Some(ExecutionId(request_content_digest(req))),
+                fact: ObservationFact::ChangeHead {
+                    change: req.change.clone(),
+                    head: req.event_head.clone(),
+                },
+                observed_unix_seconds: head_claim_unix_seconds,
+            },
+        })?;
+        crate::signal::refresh_status_on_change_head(
+            tx,
+            &req.change,
+            &req.event_head,
+            claim_work.as_ref(),
+            now_unix_seconds,
+        )?;
+        return Ok(());
+    }
+    if !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
+        tx.apply(&Effect::InsertObservation {
+            observation: Observation {
+                // Normal arm paths persist the delivery on the arm row.
+                delivery: None,
+                subject_work_id: claim_work.clone(),
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: req.change.clone(),
+                    head: req.event_head.clone(),
+                },
+                observed_unix_seconds: head_claim_unix_seconds,
+            },
+        })?;
+        // This observation bypasses `work::assess`; refresh the
+        // shadow-status head state here so pending/deferred/skipped
+        // arms still update the comment on a new head claim.
+        crate::signal::refresh_status_on_change_head(
+            tx,
+            &req.change,
+            &req.event_head,
+            claim_work.as_ref(),
+            now_unix_seconds,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn arm_review_tx(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
@@ -352,6 +521,87 @@ pub(crate) fn arm_review_tx(
             arm_id: existing.arm_id,
         });
     }
+    // A cancelled-Work skip mints no arm row, so its persisted head
+    // observation carries the delivery identity instead. Re-check it
+    // here so a redelivery reusing the id with different content cannot
+    // inject a newer head observation that recovery would validate.
+    if let Some(marker) = req.delivery.as_ref().map(skip_delivery_marker)
+        && let Some(existing) = tx.observation_for_delivery(&marker)?
+        && matches!(existing.fact, ObservationFact::ChangeHead { .. })
+    {
+        if !observation_matches_request(&existing, req) {
+            return Ok(ArmOutcome::Rejected {
+                reason: "delivery identity reused with different content".into(),
+            });
+        }
+        // A faithful redelivery of a cancelled-Work skip consumes the
+        // delivery id even after explicit recovery re-binds the change
+        // to a live Work: return Duplicate without minting a fresh arm
+        // or rewriting the observed head.
+        if cancelled_work_for_change(tx, &req.change)?.is_none() {
+            let arm_id = match tx
+                .arms_for_change(&req.change.repository, req.change.change_request.as_str())?
+                .into_iter()
+                .last()
+            {
+                Some(arm) => arm.arm_id,
+                None => tx.alloc_id("arm")?,
+            };
+            return Ok(ArmOutcome::Duplicate { arm_id });
+        }
+    }
+    // Durable Work terminal intent (#910): a change whose live bound
+    // Work was operator-cancelled records no open/re-armed request —
+    // the cancel closed its open arms, and a fresh event for the pair
+    // is a terminal skip with the recorded reason. No automatic path
+    // resurrects the Work; explicit operator recovery is a new Work
+    // (`adopt`/`submit`), which re-binds the change.
+    if cancelled_work_for_change(tx, &req.change)?.is_some() {
+        // Even a terminal skip records the observed head claim: a later
+        // authorized operator recovery (`adopt`) validates its exact head
+        // against the newest recorded `ChangeHead`, and the live-source
+        // poller skips terminal Works — without this write the observed
+        // post-cancel head would be lost and recovery would refuse
+        // `stale_head` against the pre-cancel observation (#910).
+        record_head_claim(tx, req, now_unix_seconds, true)?;
+        if let Some(mut open) =
+            tx.open_arm(&req.change.repository, req.change.change_request.as_str())?
+        {
+            close_open_arm_cancelled(tx, &mut open, now_unix_seconds)?;
+            return Ok(ArmOutcome::Skipped {
+                arm_id: open.arm_id,
+                reason: "work_cancelled".into(),
+            });
+        }
+        // No open arm to close: a fresh automatic event for the
+        // cancelled Work writes no arm row and no decision — the
+        // terminal Work is not an arming obligation. The outcome still
+        // names the reason; the id is the newest ledger row for
+        // provenance when one exists, else a fresh opaque id that
+        // mints no row.
+        let arm_id = match tx
+            .arms_for_change(&req.change.repository, req.change.change_request.as_str())?
+            .into_iter()
+            .last()
+        {
+            Some(arm) => arm.arm_id,
+            None => tx.alloc_id("arm")?,
+        };
+        return Ok(ArmOutcome::Skipped {
+            arm_id,
+            reason: "work_cancelled".into(),
+        });
+    }
+    // The producer's head claim is host-attested evidence: record it
+    // at its claim time so the dispatch side's `current_target` (the
+    // newest `ChangeHead` observation) derives the same head this arm
+    // resolves to — an unrecorded claim leaves the minted review bound
+    // to older evidence while the arm names the claimed one (a dead
+    // lane with only a stale observation pays a second review on the
+    // covered revision). The record stamps the same ingest-clamped
+    // emit time the arm's `last_head_update` anchor uses, so a delayed
+    // delivery cannot outrank fresher evidence.
+    record_head_claim(tx, req, now_unix_seconds, false)?;
     // Open-arm supersession: a re-emit for the same pair never mints a
     // second open arm — the open arm re-targets the newer head and its
     // quiet window re-anchors.
@@ -436,10 +686,19 @@ pub(crate) fn arm_review_tx(
             "skipped",
             Some("reviewer_axis"),
         )?;
+        settle_linked_works(tx, &arm, now_unix_seconds)?;
         return Ok(ArmOutcome::Skipped {
             arm_id,
             reason: "reviewer_axis".into(),
         });
+    }
+
+    // The freshly-open arm is a pending continuation for every Work
+    // the change links to: a Work whose execution-less wait marker was
+    // anchored hands the wait back to the machinery — the marker
+    // closes (#831).
+    for work_id in wait_linked_works(tx, &arm)? {
+        crate::work::close_wait(tx, &work_id, None, now_unix_seconds)?;
     }
 
     // D6 quiet window: a fresh `pending` arm evaluates only when the
@@ -587,16 +846,20 @@ pub fn service_review_arms(
             if !scope.is_none_or(|w| arm.bound_work_id.as_ref() == Some(w)) {
                 continue;
             }
-            // The deadline is re-read per item, like every other pass
-            // item loop: a pass that started inside budget can still
-            // cross it mid-scan, and the unvisited tail waits for the
-            // next pass.
+            // The eligibility filter runs before the deadline arm —
+            // like every other pass item loop (#329 review): an arm
+            // the pass would skip anyway is never stopped serviceable
+            // work, so a window crossing over only non-due arms
+            // stamps no cut.
+            if !due_for_eval(&arm, config, now_unix_seconds) {
+                continue;
+            }
+            // The deadline is re-read per item: a pass that started
+            // inside budget can still cross it mid-scan, and the
+            // unvisited tail waits for the next pass.
             if deadline_unix_seconds.is_some_and(|d| clock() >= d) {
                 report.deferred_scan = true;
                 break;
-            }
-            if !due_for_eval(&arm, config, now_unix_seconds) {
-                continue;
             }
             report.scanned += 1;
             let mut arm = arm;
@@ -770,6 +1033,34 @@ fn evaluate(
                 record_decision(tx, &arm.arm_id, arm.source, "released", None)?;
             }
             record_decision(tx, &arm.arm_id, arm.source, "armed", None)?;
+            // #334 (docs/review-signals.md): binding a vehicle to the
+            // resolved head is a head-bound signal — the `armed` and
+            // `status:armed` obligations commit in the same
+            // transaction as the arm. A re-armed arm (its own
+            // idempotency found it already armed) never reaches here
+            // twice; a recommitted one dedupes on the artifact key.
+            if let (Some(work_id), Some(head)) = (&arm.bound_work_id, &arm.resolved_head)
+                && let Some(work) = tx.work(work_id)?
+            {
+                let execution = arm
+                    .armed_execution_id
+                    .as_ref()
+                    .map(|id| tx.execution(id))
+                    .transpose()?
+                    .flatten();
+                crate::signal::commit_lifecycle(
+                    tx,
+                    &work,
+                    &arm.change,
+                    head,
+                    crate::signal::SignalState::Armed,
+                    arm.armed_request_id.as_deref().unwrap_or_default(),
+                    None,
+                    execution.as_ref(),
+                    now_unix_seconds,
+                    Some(arm.arm_id.as_str()),
+                )?;
+            }
         }
         Eval::Deferred { hold, uncertain } => {
             // D4: a deferral past its revisit bound drops — binding
@@ -781,7 +1072,7 @@ fn evaluate(
                 } else {
                     "producer_unknown"
                 };
-                drop_arm(tx, arm, reason, expected)?;
+                drop_arm(tx, arm, reason, expected, now_unix_seconds)?;
                 return Ok(());
             }
             let hold_changed = arm.hold_reason != Some(hold);
@@ -812,14 +1103,85 @@ fn evaluate(
             record_decision(tx, &arm.arm_id, arm.source, "deferred", Some(hold.as_str()))?;
         }
         Eval::Dropped { reason } => {
-            drop_arm(tx, arm, &reason, expected)?;
+            drop_arm(tx, arm, &reason, expected, now_unix_seconds)?;
         }
         Eval::Skipped { reason } => {
             arm.state = ArmState::Skipped;
             arm.closed_reason = Some(reason.clone());
             upsert_arm(tx, arm, Some(expected))?;
             record_decision(tx, &arm.arm_id, arm.source, "skipped", Some(&reason))?;
+            // The last open arm closing may leave a linked Work with
+            // nothing able to act — the execution-less wait opens on
+            // every Work the change names, bound or merely bindable
+            // (#831).
+            settle_linked_works(tx, arm, now_unix_seconds)?;
         }
+    }
+    Ok(())
+}
+
+/// Every Work the arm's change durably links to — `bound_work_id`,
+/// the `change_bindings` row, and any Work carrying the pair in its
+/// own adoption record (`works.change_binding`): the same directions
+/// `execution_less_wait_opens` consults, so an arm's open/death
+/// transitions re-evaluate the wait on all of them (#831).
+fn wait_linked_works(tx: &dyn ReadView, arm: &ReviewArm) -> Result<Vec<WorkId>, StoreError> {
+    let live = tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())?;
+    // `bound_work_id` and an embedded adoption record still naming the
+    // change are stale linkage once the change's live binding names a
+    // different Work — the same currency rule
+    // `execution_less_wait_opens` applies, so an arm transition's
+    // close/settle never touches a Work the machinery no longer
+    // continues (#831). At arm-open the column is gate-resolved from
+    // this same live binding, so the stale `bound_work_id` branch is
+    // structural for the settle-side callers (drop/skip), where an
+    // excluded Work loses nothing — its settle would be
+    // predicate-consistent anyway.
+    let stale = |work_id: &WorkId| live.as_ref().is_some_and(|b| b.work_id != *work_id);
+    let mut ids: Vec<WorkId> = Vec::new();
+    if let Some(work_id) = &arm.bound_work_id
+        && !stale(work_id)
+    {
+        ids.push(work_id.clone());
+    }
+    if let Some(b) = &live
+        && !ids.contains(&b.work_id)
+    {
+        ids.push(b.work_id.clone());
+    }
+    // The adoption-record direction is narrowed store-side on the
+    // host-insensitive repository id — a full `works()` scan would
+    // deserialize every Work row on every arm transition (#831). The
+    // narrowing is shared with `settle_stale_change_links` via
+    // `adoption_record_works` so the live set collected here stays the
+    // exact complement of the stale set binding writes settle.
+    for work_id in crate::work::adoption_record_works(tx, &arm.change)? {
+        if !stale(&work_id) && !ids.contains(&work_id) {
+            ids.push(work_id);
+        }
+    }
+    Ok(ids)
+}
+
+/// The settle set at an arm close: every live-linked Work plus the
+/// arm's own `bound_work_id` even when stale. `wait_linked_works`
+/// excludes the stale bound Work because the machinery no longer
+/// continues it — but closing the arm erases the only evidence by
+/// which it could be found later, so its wait re-checks here in the
+/// same commit, predicate-consistent like every settle (#831).
+fn settle_linked_works(
+    tx: &mut dyn TxView,
+    arm: &ReviewArm,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let mut ids = wait_linked_works(tx, arm)?;
+    if let Some(bound) = &arm.bound_work_id
+        && !ids.contains(bound)
+    {
+        ids.push(bound.clone());
+    }
+    for work_id in ids {
+        crate::work::settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
     }
     Ok(())
 }
@@ -829,12 +1191,18 @@ fn drop_arm(
     arm: &mut ReviewArm,
     reason: &str,
     expected: EventSequence,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     arm.state = ArmState::Dropped;
     arm.closed_reason = Some(reason.to_string());
     arm.next_revisit_unix_seconds = None;
     upsert_arm(tx, arm, Some(expected))?;
     record_decision(tx, &arm.arm_id, arm.source, "dropped", Some(reason))?;
+    // The dropped arm was a durable pending continuation: with it gone
+    // a linked Work may hold nothing able to act — the execution-less
+    // wait re-checks and opens on every Work the change names, bound
+    // or merely bindable (#831).
+    settle_linked_works(tx, arm, now_unix_seconds)?;
     // Attention (D4): a bound drop rides the bound Work's recovery
     // ledger — a bound Work with no resolved Execution still anchors;
     // an unbound drop is a standing arm record the global attention
@@ -872,15 +1240,66 @@ fn gate(
     arm: &mut ReviewArm,
     now_unix_seconds: i64,
 ) -> Result<Eval, StoreError> {
-    // The verified-live head the dispatch binds: the latest ChangeHead
-    // observation for the change when present, else the recorded event
-    // head.
-    arm.resolved_head =
-        Some(latest_observed_head(tx, &arm.change)?.unwrap_or_else(|| arm.event_head.clone()));
+    // The verified-live head the arm names: the newest head evidence
+    // the system holds. `last_head_update_unix_seconds` is the arm's
+    // head-claim time — the same anchor the supersede stale-guard and
+    // the quiet window compare against — so a ChangeHead observation
+    // wins only when it is at least as fresh as the claim itself; an
+    // older observation is evidence for a superseded revision and must
+    // not re-anchor the arm: on a dead lane no live Execution polls
+    // the moved head into an observation, and a coverage-enumerated
+    // head would resolve back onto the stale observation and close
+    // `covered` on the wrong revision. This orders *evidence*, not
+    // revisions — the head a dispatch actually binds is `current_target`'s
+    // independent derivation from the newest observation.
+    arm.resolved_head = Some(match latest_observed_head(tx, &arm.change)? {
+        Some((observed_at, head, _)) if observed_at >= arm.last_head_update_unix_seconds => head,
+        _ => arm.event_head.clone(),
+    });
+
+    // A Work-level operator cancellation is durable and outranks every
+    // automatic reconciliation path (#910): no open arm bound to the
+    // cancelled Work may arm, defer, or keep coverage, and the gate
+    // closes it with the recorded reason.
+    if let Some(work_id) = cancelled_work_for_change(tx, &arm.change)? {
+        // Replacing a stale bound_work_id erases the only direction
+        // that could later find the previous Work, so re-check its
+        // execution-less wait here before the close's settle set only
+        // names the new cancelled Work (#831).
+        if let Some(previous_bound) = &arm.bound_work_id
+            && *previous_bound != work_id
+        {
+            crate::work::settle_wait(tx, previous_bound, None, None, now_unix_seconds)?;
+        }
+        arm.bound_work_id = Some(work_id);
+        return Ok(Eval::Skipped {
+            reason: "work_cancelled".into(),
+        });
+    }
+
+    // Decision-time coverage re-check (#626): the record-time dedup in
+    // `arm_review_tx` sees only what existed when the event landed.
+    // Coverage that lands while the arm holds open — a sibling
+    // review's sealed complete round, or another arm's still-
+    // outstanding review — closes the arm covered rather than minting
+    // a second review on the same head. The check runs before binding
+    // resolution so a covered head never resolves (or adopts) a
+    // vehicle it will not use.
+    if let Some(head) = &arm.resolved_head
+        && head_covered(tx, &arm.change, head)?
+    {
+        return Ok(Eval::Skipped {
+            reason: "covered".into(),
+        });
+    }
 
     // Binding resolution (§4): the durable change_binding, the
     // attribute_change fallback over intents/receipts/observations, or —
-    // for a positively-unowned change — adoption.
+    // for a positively-unowned change — adoption. `stale_links_settled`
+    // tracks whether the resolution's own write already re-settled the
+    // stale directions (including this arm's still-stored bound Work)
+    // so the previous-bound settle below doesn't repeat it.
+    let mut stale_links_settled = false;
     let binding =
         match tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())? {
             Some(b) => Some(b),
@@ -890,7 +1309,7 @@ fn gate(
                     let binding = ChangeBinding {
                         repository: arm.change.repository.clone(),
                         change_request: arm.change.change_request.as_str().to_string(),
-                        work_id,
+                        work_id: work_id.clone(),
                         target_branch: target_branch.or_else(|| arm.target_branch.clone()),
                         base: None,
                         target_revision: None,
@@ -901,6 +1320,20 @@ fn gate(
                         binding: binding.clone(),
                         expected_seq: 0,
                     })?;
+                    // The fresh binding makes this open arm a pending
+                    // continuation for the resolved Work: a Work whose
+                    // execution-less wait marker was anchored hands the
+                    // wait back to the machinery — the marker closes
+                    // (#831).
+                    crate::work::close_wait(tx, &work_id, None, now_unix_seconds)?;
+                    crate::work::settle_stale_change_links(
+                        tx,
+                        &arm.change,
+                        &work_id,
+                        None,
+                        now_unix_seconds,
+                    )?;
+                    stale_links_settled = true;
                     Some(binding)
                 }
                 None => None,
@@ -921,7 +1354,13 @@ fn gate(
                 });
             }
             match adopt_change(tx, config, arm, now_unix_seconds)? {
-                Some(b) => b,
+                // `adopt_change` writes the binding and settles stale
+                // links itself — its arm walk already re-checked this
+                // arm's stored bound Work.
+                Some(b) => {
+                    stale_links_settled = true;
+                    b
+                }
                 None => {
                     return Ok(Eval::Skipped {
                         reason: "capability".into(),
@@ -930,6 +1369,19 @@ fn gate(
             }
         }
     };
+    // A bound_work_id pointing at a Work the live row no longer names
+    // is stale linkage evidence — residue a store written before the
+    // settle coverage existed can carry. Overwriting it here erases
+    // the only direction by which that Work could later be found, so
+    // its wait re-checks in the same commit, exactly like the stale
+    // set a binding write settles — unless the resolution's own
+    // binding write already did (#831).
+    if !stale_links_settled
+        && let Some(previous_bound) = &arm.bound_work_id
+        && *previous_bound != binding.work_id
+    {
+        crate::work::settle_wait(tx, previous_bound, None, None, now_unix_seconds)?;
+    }
     arm.bound_work_id = Some(binding.work_id.clone());
     let work = match tx.work(&binding.work_id)? {
         Some(w) => w,
@@ -942,6 +1394,11 @@ fn gate(
             });
         }
     };
+    if work.terminal_intent.is_some() {
+        return Ok(Eval::Skipped {
+            reason: "work_cancelled".into(),
+        });
+    }
     let Some(execution) = current_bound_execution(tx, &work.id)? else {
         return Ok(Eval::Deferred {
             hold: ArmHold::BindingUnresolvable,
@@ -954,23 +1411,39 @@ fn gate(
     // pending/deferred/dropped/skipped arms do not. Checked after the
     // binding resolves so a bound-hit drop anchors the bound Work for
     // Attention.
-    let armed_count = tx
-        .arms_for_change(&arm.change.repository, arm.change.change_request.as_str())?
-        .iter()
-        .filter(|a| a.state == ArmState::Armed)
-        .count() as u32;
+    let mut armed_count = 0u32;
+    for candidate in
+        tx.arms_for_change(&arm.change.repository, arm.change.change_request.as_str())?
+    {
+        if candidate.state != ArmState::Armed {
+            continue;
+        }
+        // An armed row bound to an operator-cancelled Work no longer
+        // charges the change's D7 bound (#910): its obligation was
+        // closed with that Work, not with a live review lane.
+        if arm_bound_to_cancelled_work(tx, &candidate)? {
+            continue;
+        }
+        armed_count += 1;
+    }
     if armed_count >= config.policy.max_review_arms_per_change {
         return Ok(Eval::Dropped {
             reason: "arm_bound".into(),
         });
     }
 
-    // Producer liveness (§2.3). For adopted bindings the bound Execution
-    // is the review vehicle itself — the producing-writer and
-    // head-moving-intent clauses cannot apply, and the `queued` vehicle
-    // dispatches now rather than deferring on itself.
-    let adopted = binding.provenance == BindingProvenance::Adopted;
-    if adopted {
+    // Producer liveness (§2.3). A review-only Work (D2 `adopt_change`,
+    // `work.provenance == Adopted`) can never hold a producing writer
+    // or a head-moving intent — the bound Execution is the review
+    // vehicle itself and its vehicle states are the whole check. Every
+    // other bound Work answers the full producer-liveness clauses: a
+    // CLI-`adopt`ed convergence Work is write-capable, and the
+    // `cli_adopted` provenance its binding row carries (#599) must not
+    // exempt its unresolved writers or outstanding PushRef /
+    // UpdateChangeRequest intents. Only the queued review vehicle
+    // reads as dispatchable rather than producer-live.
+    let adopted = binding.provenance.is_adoption();
+    if work.provenance == WorkProvenance::Adopted {
         match &execution.state {
             ExecutionState::Queued | ExecutionState::Waiting | ExecutionState::Paused => {}
             s if s.is_terminal() => {}
@@ -984,7 +1457,7 @@ fn gate(
             }
         }
     } else {
-        match producer_liveness(tx, &work.id, &execution)? {
+        match producer_liveness(tx, &work.id, &execution, adopted)? {
             Liveness::Dead => {}
             Liveness::Live { uncertain } => {
                 return Ok(Eval::Deferred {
@@ -1007,14 +1480,26 @@ enum Liveness {
 /// §2.3: a producer is live while the bound Execution holds a
 /// non-terminal non-settled state, an unresolved producing writer
 /// exists, or a head-moving intent is outstanding. `uncertain` marks
-/// the unknowable half of live — the D4 drop target.
+/// the unknowable half of live — the D4 drop target. `adopted`
+/// exempts one case from the bound-Execution clause: on a binding an
+/// adoption path wrote (`adopted` or `cli_adopted`) a `queued`
+/// Execution recorded with `next_role = Review` is the arm's own
+/// dispatch vehicle, not a producer. The exemption reaches no
+/// further — the writer and head-moving-intent clauses still apply to
+/// it, because a CLI-`adopt`ed Work (unlike the review-only D2 Work)
+/// can produce.
 fn producer_liveness(
     tx: &mut dyn TxView,
     work_id: &WorkId,
     execution: &Execution,
+    adopted: bool,
 ) -> Result<Liveness, StoreError> {
     let mut uncertain = false;
+    let review_vehicle = adopted
+        && execution.state == ExecutionState::Queued
+        && execution.next_role == Some(InvocationRole::Review);
     match execution.state {
+        _ if review_vehicle => {}
         ExecutionState::Queued
         | ExecutionState::Ready
         | ExecutionState::Running
@@ -1090,9 +1575,34 @@ fn dispatch(
                 request_id: None,
             })
         }
-        // A terminal bound Execution gets a successor Execution whose
-        // only role is Review.
-        s if s.is_terminal() => {
+        // A cancelled bound Execution never mints a successor (#910):
+        // the Work's terminal intent is operator cancellation, not a
+        // contract-eligible terminal state for a review successor.
+        ExecutionState::Cancelled => Ok(Eval::Skipped {
+            reason: "work_cancelled".into(),
+        }),
+        // A succeeded or failed terminal bound Execution gets a
+        // successor Execution whose only role is Review (docs/review-arming.md
+        // §4.1 D3 — Cancelled is deliberately not in this set).
+        ExecutionState::Succeeded | ExecutionState::Failed => {
+            // The Work-wide automatic-time ceiling gates the mint
+            // itself: past it the successor could only fail
+            // `automatic_time_exhausted` at admission while the arm
+            // re-defers and mints another every pass — an unbounded
+            // Execution chain for one spent budget (#694). A spent
+            // ceiling settles the arm instead — the same terminal rule
+            // admission, the sweep, and resume apply — and the drop
+            // anchors the bound Work's recovery ledger.
+            let usage = tx
+                .work_usage(&work.id)?
+                .unwrap_or_else(|| WorkUsage::new(&work.id));
+            if automatic_seconds_used(&usage, now_unix_seconds)
+                .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds)
+            {
+                return Ok(Eval::Dropped {
+                    reason: "automatic_time_exhausted".into(),
+                });
+            }
             let spec = tx
                 .spec(&work.id, Some(work.spec))?
                 .ok_or_else(|| StoreError::Internal {
@@ -1121,12 +1631,58 @@ fn dispatch(
             tx.apply(&Effect::InsertExecution {
                 execution: successor.clone(),
             })?;
+            // The minted vehicle closes the execution-less wait the
+            // bound ship's settle opened (#831).
+            crate::work::close_wait(tx, &work.id, None, now_unix_seconds)?;
             admit_review(tx, config, &successor, now_unix_seconds)
         }
         _ => Ok(Eval::Deferred {
             hold: ArmHold::ProducerLive,
             uncertain: execution.state == ExecutionState::Uncertain,
         }),
+    }
+}
+
+/// The producing Execution a `kind: review_arm` vehicle ultimately
+/// carried the outcome of: resolves the vehicle's `arm_id` through the
+/// arm ledger's `bound_execution_id`, following the chain past any
+/// discharged vehicles — a fresh arm binds `executions.last()`, which
+/// is a discharged vehicle whenever no producing Execution is active
+/// (`current_bound_execution`). The first non-`review_discharged`
+/// bound ancestor is the retryable producing attempt. `None` when the
+/// chain leaves the ledger — an unknown `arm_id`, an unbound arm, a
+/// bound row naming no live execution record, or a discharged cycle —
+/// a vehicle without a ledger-resolved producer has no retryable
+/// producing attempt.
+pub(crate) fn bound_producer_id<V: ReadView + ?Sized>(
+    tx: &V,
+    work_id: &WorkId,
+    vehicle: &Execution,
+) -> Result<Option<ExecutionId>, StoreError> {
+    let mut hop = vehicle.clone();
+    let mut seen = std::collections::HashSet::from([hop.id.clone()]);
+    loop {
+        let Some(arm_id) = hop.input.input.get("arm_id").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let Some(bound) = tx
+            .arms_for_work(work_id)?
+            .into_iter()
+            .find(|a| a.arm_id == arm_id)
+            .and_then(|a| a.bound_execution_id)
+        else {
+            return Ok(None);
+        };
+        let Some(bound_exec) = tx.execution(&bound)? else {
+            return Ok(None);
+        };
+        if bound_exec.terminal_code.as_deref() != Some("review_discharged") {
+            return Ok(Some(bound_exec.id));
+        }
+        if !seen.insert(bound_exec.id.clone()) {
+            return Ok(None);
+        }
+        hop = bound_exec;
     }
 }
 
@@ -1189,6 +1745,7 @@ fn resolve_bound_work(
             HostAction::UpdateChangeRequest { change: c, .. }
             | HostAction::MarkReady { change: c, .. }
             | HostAction::PostComment { change: c, .. }
+            | HostAction::UpsertComment { change: c, .. }
             | HostAction::PublishReviewFeedback { change: c, .. }
             | HostAction::ReplyToThread { change: c, .. }
             | HostAction::ResolveThread { change: c, .. } => Some(c),
@@ -1201,7 +1758,7 @@ fn resolve_bound_work(
             return Ok(Some((intent.work_id.clone(), None)));
         }
     }
-    for o in tx.all_observations()? {
+    for o in tx.observations_for_change(change)? {
         if let ObservationFact::ChangeHead { change: c, .. } = &o.fact
             && c.change_request == change.change_request
             && c.repository == change.repository
@@ -1241,6 +1798,32 @@ fn lane_publish_plausible(tx: &mut dyn TxView, arm: &ReviewArm) -> Result<bool, 
     Ok(false)
 }
 
+/// Whether the gate would still defer this arm on
+/// `binding_unresolvable` — no durable `change_binding` or
+/// `attribute_change` fallback resolves, a resolved binding names no
+/// live Work or no bound Execution, or the change still plausibly
+/// awaits the lane's own binding. Coverage uses this to hold a declined
+/// head across scans without minting a fresh arm per scan (#872);
+/// re-evaluated each scan so a later binding/work/execution write
+/// un-declines the head.
+pub(crate) fn binding_unresolvable_still_holds(
+    tx: &mut dyn TxView,
+    arm: &ReviewArm,
+) -> Result<bool, StoreError> {
+    let bound_work =
+        match tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())? {
+            Some(binding) => Some(binding.work_id),
+            None => resolve_bound_work(tx, &arm.change)?.map(|(work_id, _)| work_id),
+        };
+    let Some(work_id) = bound_work else {
+        return lane_publish_plausible(tx, arm);
+    };
+    let Some(work) = tx.work(&work_id)? else {
+        return Ok(true);
+    };
+    Ok(current_bound_execution(tx, &work.id)?.is_none())
+}
+
 /// Adopt a positively-unowned change (D2): mint the review-only Work,
 /// its queued Execution, and the durable binding in one transaction —
 /// the binding write the deferred-arm ledger resolves on.
@@ -1248,7 +1831,7 @@ fn adopt_change(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
     arm: &ReviewArm,
-    _now_unix_seconds: i64,
+    now_unix_seconds: i64,
 ) -> Result<Option<ChangeBinding>, StoreError> {
     // The review needs a comparison point the wire can bind: without a
     // host-read base the adopted review can never prove its diff —
@@ -1277,11 +1860,13 @@ fn adopt_change(
         sources: vec![],
         constraints: vec![],
         verification_argv: vec![],
+        verification_writable_paths: None,
         required_checks: vec![],
         lanes: LanePolicy {
             invariant_check: false,
             code_review: true,
         },
+        invariant_set: None,
     };
     let payload_json = serde_json::to_value(&payload).map_err(|e| StoreError::Internal {
         detail: format!("adopted spec payload: {e}"),
@@ -1309,6 +1894,8 @@ fn adopt_change(
         provenance: WorkProvenance::Adopted,
         created_seq: seq,
         change_binding: None,
+        terminal_intent: None,
+        terminal_intent_seq: None,
     };
     let mut execution = new_execution(
         tx,
@@ -1351,7 +1938,197 @@ fn adopt_change(
         binding: binding.clone(),
         expected_seq: 0,
     })?;
+    crate::work::settle_stale_change_links(
+        tx,
+        &arm.change,
+        &binding.work_id,
+        None,
+        now_unix_seconds,
+    )?;
     Ok(Some(binding))
+}
+
+/// Whether the Work carries a durable operator terminal intent (#910).
+fn is_work_cancelled(tx: &dyn ReadView, work_id: &WorkId) -> Result<bool, StoreError> {
+    Ok(tx
+        .work(work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some()))
+}
+
+/// Whether this arm's bound Work was operator-cancelled. A recorded
+/// `bound_work_id` naming a cancelled Work stays cancelled-bound even
+/// after the change re-binds to a new live Work (#910: an armed row
+/// bound to a cancelled Work is ledger history, not coverage or a D7
+/// charge for the recovered Work). The change's live Work resolution
+/// is also consulted, so an arm whose stale recorded bound id names a
+/// live superseded Work cannot satisfy coverage or charge D7 for a
+/// live Work that is itself cancelled.
+pub(crate) fn arm_bound_to_cancelled_work(
+    tx: &dyn ReadView,
+    arm: &ReviewArm,
+) -> Result<bool, StoreError> {
+    if let Some(work_id) = &arm.bound_work_id
+        && is_work_cancelled(tx, work_id)?
+    {
+        return Ok(true);
+    }
+    Ok(cancelled_work_for_change(tx, &arm.change)?.is_some())
+}
+
+/// The Work a change resolves to for read-side coverage/arming checks:
+/// the durable `change_bindings` row and attribute fallback first, then
+/// an embedded `works.change_binding` adoption record when neither
+/// names a Work (#910).
+pub(crate) fn resolved_work_for_change(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Option<WorkId>, StoreError> {
+    if let Some(work_id) = resolve_change_work(tx, change)? {
+        return Ok(Some(work_id));
+    }
+    Ok(crate::work::adoption_record_works(tx, change)?
+        .into_iter()
+        .next())
+}
+
+/// The live Work a change resolves to, if that Work carries durable
+/// operator terminal intent. The durable `change_bindings` row and the
+/// attribute fallback answer first (a rebind to a new live Work wins);
+/// an embedded `works.change_binding` adoption record is the fallback
+/// only when neither names a Work (#910).
+pub(crate) fn cancelled_work_for_change(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Option<WorkId>, StoreError> {
+    if let Some(work_id) = resolve_change_work(tx, change)? {
+        return Ok(is_work_cancelled(tx, &work_id)?.then_some(work_id));
+    }
+    for work_id in crate::work::adoption_record_works(tx, change)? {
+        if is_work_cancelled(tx, &work_id)? {
+            return Ok(Some(work_id));
+        }
+    }
+    Ok(None)
+}
+
+/// Close one open arm because its bound Work was operator-cancelled:
+/// `skipped{work_cancelled}` with a decision row and the linked-work
+/// wait re-checked. `skipped` carries no Attention or recovery drop —
+/// the cancellation is the decided terminal intent.
+fn close_open_arm_cancelled(
+    tx: &mut dyn TxView,
+    arm: &mut ReviewArm,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let expected = arm.recorded_seq;
+    arm.state = ArmState::Skipped;
+    arm.closed_reason = Some("work_cancelled".into());
+    arm.hold_reason = None;
+    arm.next_revisit_unix_seconds = None;
+    arm.deferred_since_unix_seconds = None;
+    upsert_arm(tx, arm, Some(expected))?;
+    record_decision(
+        tx,
+        &arm.arm_id,
+        arm.source,
+        "skipped",
+        Some("work_cancelled"),
+    )?;
+    settle_linked_works(tx, arm, now_unix_seconds)?;
+    Ok(())
+}
+
+/// Close every open (`pending`/`deferred`) arm linked to `work` when
+/// the operator cancels it (#910). The change's live `change_bindings`
+/// row decides the current linkage (the same currency rule
+/// `wait_linked_works` applies); a recorded `bound_work_id` is
+/// consulted only when no live row exists, so a stale bound id naming
+/// the cancelled Work never closes an arm owned by another live-bound
+/// Work. Armed rows stay in the ledger as history but are excluded
+/// from D7 and coverage by `arm_bound_to_cancelled_work` and
+/// `is_work_cancelled`; arms of other live-bound or unowned changes
+/// are untouched. Each closed arm re-settles every Work it links to
+/// (`settle_linked_works`), so a linked Work whose wait the arm was
+/// holding closed opens in the same commit — including the stale
+/// bound Work whose only evidence the close erases.
+pub(crate) fn close_arms_for_cancelled_work(
+    tx: &mut dyn TxView,
+    work: &Work,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let mut candidates: Vec<ReviewArm> = Vec::new();
+    let mut push = |arm: ReviewArm| {
+        if !candidates.iter().any(|a| a.arm_id == arm.arm_id) {
+            candidates.push(arm);
+        }
+    };
+    for arm in tx.arms_for_work(&work.id)? {
+        push(arm);
+    }
+    let mut changes: Vec<(crate::identity::RepositoryRef, String)> = Vec::new();
+    let mut push_change = |repo: crate::identity::RepositoryRef, cr: String| {
+        if !changes.iter().any(|(r, c)| *r == repo && *c == cr) {
+            changes.push((repo, cr));
+        }
+    };
+    for binding in tx.change_bindings_for_work(&work.id)? {
+        push_change(binding.repository, binding.change_request);
+    }
+    if let Some(binding) = &work.change_binding {
+        push_change(
+            binding.change.repository.clone(),
+            binding.change.change_request.as_str().to_string(),
+        );
+    }
+    let attributed = crate::work::attributed_changes_for_work(tx, &work.id)?;
+    for change in &attributed {
+        push_change(
+            change.repository.clone(),
+            change.change_request.as_str().to_string(),
+        );
+    }
+    for (repository, change_request) in changes {
+        for arm in tx.arms_for_change(&repository, &change_request)? {
+            push(arm);
+        }
+    }
+    for mut arm in candidates {
+        if !arm.state.is_open() {
+            continue;
+        }
+        let linked =
+            match tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())? {
+                Some(live) => live.work_id == work.id,
+                None => match &arm.bound_work_id {
+                    Some(bound) => *bound == work.id,
+                    None => {
+                        work.change_binding
+                            .as_ref()
+                            .is_some_and(|binding| binding.change == arm.change)
+                            || attributed.iter().any(|c| c == &arm.change)
+                    }
+                },
+            };
+        if !linked {
+            continue;
+        }
+        let expected = arm.recorded_seq;
+        arm.state = ArmState::Skipped;
+        arm.closed_reason = Some("work_cancelled".into());
+        arm.hold_reason = None;
+        arm.next_revisit_unix_seconds = None;
+        arm.deferred_since_unix_seconds = None;
+        upsert_arm(tx, &mut arm, Some(expected))?;
+        record_decision(
+            tx,
+            &arm.arm_id,
+            arm.source,
+            "skipped",
+            Some("work_cancelled"),
+        )?;
+        settle_linked_works(tx, &arm, now_unix_seconds)?;
+    }
+    Ok(())
 }
 
 fn current_bound_execution(
@@ -1364,12 +2141,18 @@ fn current_bound_execution(
     Ok(tx.executions_for_work(work_id)?.into_iter().last())
 }
 
-fn latest_observed_head(
+/// The newest `ChangeHead` observation for the change, as `(observed
+/// stamp, head, subject_work_id)` — insertion order breaks stamp ties
+/// the same way `current_target`'s newest-observation read does. The
+/// subject rides along so callers recording a head can tell an
+/// unattributed observation of the same head from one already bound
+/// to the work that needs it.
+pub(crate) fn latest_observed_head(
     tx: &dyn ReadView,
     change: &ChangeRequestRef,
-) -> Result<Option<CommitRevision>, StoreError> {
+) -> Result<Option<(i64, CommitRevision, Option<WorkId>)>, StoreError> {
     Ok(tx
-        .all_observations()?
+        .observations_for_change(change)?
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {
@@ -1377,13 +2160,97 @@ fn latest_observed_head(
                 && c.change_request == change.change_request
                 && c.repository == change.repository
             {
-                Some((o.observed_unix_seconds, index, head))
+                Some((o.observed_unix_seconds, index, head, &o.subject_work_id))
             } else {
                 None
             }
         })
-        .max_by_key(|(t, i, _)| (*t, *i))
-        .map(|(_, _, h)| h.clone()))
+        .max_by_key(|(t, i, _, _)| (*t, *i))
+        .map(|(t, _, h, s)| (t, h.clone(), s.clone())))
+}
+
+/// Whether an armed arm's outstanding review covers `head`. An arm
+/// whose recorded `resolved_head` is `head` covers it while its review
+/// is outstanding. An arm whose resolved head is still the arming-time
+/// head also covers the current target head when its pending Review
+/// request will bind that moved head: a `kind: review_arm` successor's
+/// request skips only the produced-commit equality check (#912), and
+/// an adopted review-only Work's request binds its current target head
+/// by construction (D2). The pending request is durable before any
+/// launch, so the coverage scan and arm-time dedup must see that
+/// obligation before the consume pass builds the wire body; otherwise
+/// a push between arming and consumption mints a duplicate arm row.
+pub(crate) fn armed_arm_covers_head(
+    tx: &dyn ReadView,
+    arm: &ReviewArm,
+    head: &CommitRevision,
+) -> Result<bool, StoreError> {
+    if arm.state != ArmState::Armed {
+        return Ok(false);
+    }
+    let resolved = arm.resolved_head.as_ref() == Some(head);
+    let follows_target = pending_review_request_follows_target_head(tx, arm, head)?;
+    if !resolved && !follows_target {
+        return Ok(false);
+    }
+    armed_review_outstanding(tx, arm, head)
+}
+
+/// Whether `arm` holds a pending Review request whose later wire body
+/// will bind the current accepted target head `head` after a move.
+fn pending_review_request_follows_target_head(
+    tx: &dyn ReadView,
+    arm: &ReviewArm,
+    head: &CommitRevision,
+) -> Result<bool, StoreError> {
+    let Some(work_id) = arm.bound_work_id.as_ref() else {
+        return Ok(false);
+    };
+    let Some(execution_id) = arm.armed_execution_id.as_ref() else {
+        return Ok(false);
+    };
+    let Some(request_id) = arm.armed_request_id.as_deref() else {
+        return Ok(false);
+    };
+    let pending = tx.pending_requests()?;
+    let request_pending = pending.iter().any(|request| {
+        request.request_id == request_id
+            && request.execution_id == *execution_id
+            && request.work_id == *work_id
+            && request.role == InvocationRole::Review
+    });
+    if !request_pending {
+        return Ok(false);
+    }
+    let Some(work) = tx.work(work_id)? else {
+        return Ok(false);
+    };
+    let follows_target = work.provenance == WorkProvenance::Adopted
+        || tx
+            .execution(execution_id)?
+            .is_some_and(|execution| execution.is_review_arm_successor());
+    if !follows_target {
+        return Ok(false);
+    }
+    // A remote dispatch may have persisted the immutable wire body
+    // before a transport fault/Busy answer left the request pending.
+    // That body pins the head the retry will actually dispatch, so a
+    // later current-target move must not extend the pending request's
+    // coverage to a head it will never review. The already-built body
+    // is authoritative once present.
+    if let Some(body) = tx.worker_request_body(request_id)? {
+        let Ok(wire) = crate::worker_v2::WorkerRequestV2::parse(&body.canonical_body) else {
+            return Ok(false);
+        };
+        let crate::worker_v2::TaskBody::CodeReview { target, .. } = &wire.task else {
+            return Ok(false);
+        };
+        return Ok(target.change == arm.change.change_request.as_str()
+            && target.head == head.object
+            && head.repository == work.binding.repository);
+    }
+    Ok(crate::work::current_target(tx, work_id)?
+        .is_some_and(|target| target.change == arm.change && target.head == *head))
 }
 
 /// A sealed complete round or an armed arm whose review is still
@@ -1397,10 +2264,7 @@ fn head_covered(
     head: &CommitRevision,
 ) -> Result<bool, StoreError> {
     for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
-        if arm.state == ArmState::Armed
-            && arm.resolved_head.as_ref() == Some(head)
-            && armed_review_outstanding(tx, &arm, head)?
-        {
+        if armed_arm_covers_head(tx, &arm, head)? {
             return Ok(true);
         }
     }
@@ -1424,31 +2288,91 @@ fn head_covered(
 /// or a `next_role = Review` still carried by a live Execution with no
 /// newer round for this head.
 pub(crate) fn armed_review_outstanding(
-    tx: &mut dyn TxView,
+    tx: &dyn ReadView,
     arm: &ReviewArm,
     head: &CommitRevision,
 ) -> Result<bool, StoreError> {
+    // An arm bound to an operator-cancelled Work is closed by Work
+    // terminal intent (#910): it never holds coverage `covered` and
+    // cannot mint a successor, regardless of a legacy vehicle row.
+    if arm_bound_to_cancelled_work(tx, arm)? {
+        return Ok(false);
+    }
     // The recorded vehicle must still be able to deliver — a terminal
     // or missing Execution orphans whatever it was carrying.
-    if let Some(execution_id) = &arm.armed_execution_id {
+    let recorded_execution = if let Some(execution_id) = &arm.armed_execution_id {
         match tx.execution(execution_id)? {
             Some(execution) if execution.state.is_terminal() => return Ok(false),
             None => return Ok(false),
-            _ => {}
+            Some(execution) => Some(execution),
         }
+    } else {
+        None
+    };
+    // A Review whose target-branch revision was unobserved now waits
+    // for the observation under the same Execution, including a
+    // wait-preserving source/spec pause or the restored Waiting row
+    // with no next_role; that obligation still owns the arm's change
+    // head, so coverage does not re-arm duplicates while the wait is
+    // open.
+    let target_observation_wait = recorded_execution.as_ref().is_some_and(|execution| {
+        execution.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+            || (execution.waiting_reason == Some(WaitingReason::TargetObservation)
+                && matches!(
+                    execution.state,
+                    ExecutionState::Waiting | ExecutionState::Uncertain
+                ))
+    });
+    if target_observation_wait
+        && let Some(work_id) = &arm.bound_work_id
+        && crate::work::current_target(tx, work_id)?
+            .is_some_and(|target| target.change == arm.change && target.head == *head)
+    {
+        return Ok(true);
     }
     match &arm.armed_request_id {
         Some(request_id) => {
-            if tx
-                .pending_requests()?
-                .iter()
-                .any(|r| r.request_id == *request_id)
-            {
+            let pending = tx.pending_requests()?;
+            if pending.iter().any(|r| r.request_id == *request_id) {
                 return Ok(true);
             }
-            Ok(tx
-                .invocation_for_request(request_id)?
-                .is_some_and(|i| i.state.is_unresolved_writer()))
+            let Some(invocation) = tx.invocation_for_request(request_id)? else {
+                return Ok(false);
+            };
+            if invocation.state.is_unresolved_writer() {
+                return Ok(true);
+            }
+            // The request resolved: coverage is still owed while the
+            // recorded vehicle carries a live `next_role = Review`
+            // continuation — the #320 failure parks (deterministic
+            // refusal, denied credential, exhausted transient budget)
+            // all resume through the same review mint, so the parked
+            // vehicle owns the head the way the `paused` vehicle
+            // below does. Without it the scan would re-arm a
+            // deterministically-refused review until the D7 bound. A
+            // vehicle resolved without a continuation (in-budget
+            // transient retry, still owed to the scan's re-arm) or a
+            // terminal one covers nothing.
+            let Some(execution_id) = &arm.armed_execution_id else {
+                return Ok(false);
+            };
+            // The top-level gate already proved a recorded vehicle is
+            // non-terminal; here only the continuation marker
+            // distinguishes a parked review from a discharged one.
+            let Some(execution) = tx.execution(execution_id)? else {
+                return Ok(false);
+            };
+            if execution.next_role != Some(InvocationRole::Review) {
+                return Ok(false);
+            }
+            if let (Some(work_id), Some(armed_seq)) = (&arm.bound_work_id, arm.armed_seq) {
+                for round in tx.rounds_for_work(work_id)? {
+                    if round.target.head == *head && round.seq > armed_seq {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
         }
         None => {
             // The `paused` vehicle records `next_role = Review` and

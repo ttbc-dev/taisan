@@ -50,6 +50,13 @@ pub struct EndpointConfig {
     /// inputs plus produced output may not exceed it (bounded storage).
     #[serde(default = "default_max_state_bytes")]
     pub max_state_bytes: u64,
+    /// The number of execution slots this endpoint admits at once
+    /// (#696, contract §4): how many Invocations — Worker and
+    /// `verify-task/1` share the one pool — may hold a live request
+    /// record at the same time. Absent means 1, the historical
+    /// single-slot semantics; a present 0 refuses at load.
+    #[serde(default = "default_max_concurrent_invocations")]
+    pub max_concurrent_invocations: u32,
     /// The endpoint-side worker model-API egress allowlist (contract
     /// §7): a launch's declared `model_api_hosts` must be a subset —
     /// an unlisted host refuses the request at prepare, the same gate
@@ -94,6 +101,32 @@ pub struct VerificationConfig {
     /// digested in configured order.
     #[serde(default)]
     pub caches: Vec<PathBuf>,
+    /// Installation-owned dependency mounts (#672): a provisioned
+    /// subtree keyed by the produced tree's `key_file` content binds
+    /// read-only at `tree_path` inside the verify workspace —
+    /// `node_modules` as a read-only dependency input, never a
+    /// writable output and never a host path the task picks. Empty
+    /// provisions nothing.
+    #[serde(default)]
+    pub dependency_mounts: Vec<DependencyMountConfig>,
+}
+
+/// One endpoint-side dependency mount declaration (#672) — the
+/// grammar is toolchain-agnostic; nothing here knows a package
+/// manager.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyMountConfig {
+    /// Normalized relative in-tree destination the provisioned
+    /// subtree binds at — the same grammar a spec's declared
+    /// writable path answers to.
+    pub tree_path: String,
+    /// Normalized relative in-tree file whose sha256 selects the
+    /// provisioned subtree under `source_root`.
+    pub key_file: String,
+    /// Installation-owned provisioning root — absolute, and the
+    /// resolved source is `<source_root>/<sha256(key)>/<tree_path>`.
+    pub source_root: PathBuf,
 }
 
 fn default_protocols() -> Vec<String> {
@@ -110,6 +143,10 @@ fn default_max_one_way_delay_ms() -> u64 {
 
 fn default_max_state_bytes() -> u64 {
     256 * 1024 * 1024
+}
+
+fn default_max_concurrent_invocations() -> u32 {
+    1
 }
 
 /// Errors in endpoint configuration are fatal at load — a helper that
@@ -162,6 +199,13 @@ impl EndpointConfig {
         }
         if self.supported_protocols.is_empty() {
             return Err(malformed("supported_protocols is empty".into()));
+        }
+        if self.max_concurrent_invocations == 0 {
+            return Err(malformed(
+                "max_concurrent_invocations is 0 — a bound that admits no Invocation \
+                 can never be honored"
+                    .into(),
+            ));
         }
         if self.profile().is_none() {
             return Err(malformed(format!(
@@ -217,6 +261,58 @@ impl EndpointConfig {
                     ));
                 }
                 prev = Some(host);
+            }
+            // #672: dependency-mount declarations take the writable-path
+            // grammar for both in-tree members — a malformed member or a
+            // non-absolute provisioning root is a load-time refusal, and
+            // two declarations may never nest (the mount order would let
+            // one decide the other's visibility).
+            if verification.dependency_mounts.len()
+                > workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+            {
+                return Err(malformed(format!(
+                    "verification dependency_mounts carries more than {} entries",
+                    workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+                )));
+            }
+            for (i, mount) in verification.dependency_mounts.iter().enumerate() {
+                workloop_core::domain::validate_verification_writable_path(&mount.tree_path)
+                    .map_err(|e| {
+                        malformed(format!(
+                            "verification dependency_mounts[{i}].tree_path: {e}"
+                        ))
+                    })?;
+                workloop_core::domain::validate_verification_writable_path(&mount.key_file)
+                    .map_err(|e| {
+                        malformed(format!("verification dependency_mounts[{i}].key_file: {e}"))
+                    })?;
+                if !mount.source_root.is_absolute() {
+                    return Err(malformed(format!(
+                        "verification dependency_mounts[{i}].source_root is not absolute"
+                    )));
+                }
+                // The same load-time refusal the installation-side
+                // twin applies — a symlinked provision root would
+                // resolve mounts outside the configured directory.
+                if mount.source_root.is_symlink() {
+                    return Err(malformed(format!(
+                        "verification dependency_mounts[{i}].source_root must not be a symlink"
+                    )));
+                }
+                for other in verification.dependency_mounts.iter().skip(i + 1) {
+                    if other.tree_path == mount.tree_path
+                        || other
+                            .tree_path
+                            .starts_with(&format!("{}/", mount.tree_path))
+                        || mount
+                            .tree_path
+                            .starts_with(&format!("{}/", other.tree_path))
+                    {
+                        return Err(malformed(format!(
+                            "verification dependency_mounts entries {i} nests with another"
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -340,8 +436,55 @@ impl CoordinatorEndpoint {
 
 #[cfg(test)]
 mod tests {
-    use super::CoordinatorEndpoint;
+    use super::{CoordinatorEndpoint, EndpointConfig};
     use workloop_core::placement::BoundEndpoint;
+
+    /// The absent-member default keeps the pre-#696 single-slot
+    /// semantics — a config written before the member existed binds
+    /// exactly the bound it ran under.
+    #[test]
+    fn an_absent_concurrency_bound_defaults_to_one() {
+        let config: EndpointConfig = toml::from_str(
+            r#"
+            installation_id           = "inst-1"
+            endpoint_id               = "edge-1"
+            state_root                = "/var/lib/ep"
+            socket_path               = "/var/lib/ep.sock"
+            endpoint_credential_file  = "/etc/ep.cred"
+            coordinator_credential_file = "/etc/coord.cred"
+            worker_argv               = ["worker"]
+            isolation_profile_id      = "fixture-worker-v0.1"
+            "#,
+        )
+        .expect("config parses");
+        assert_eq!(config.max_concurrent_invocations, 1);
+    }
+
+    /// A spelling the grammar cannot carry — zero and negative —
+    /// refuses at parse or validation, never silently defaults (#696).
+    #[test]
+    fn an_invalid_concurrency_bound_refuses() {
+        let base = r#"
+            installation_id           = "inst-1"
+            endpoint_id               = "edge-1"
+            state_root                = "/var/lib/ep"
+            socket_path               = "/var/lib/ep.sock"
+            endpoint_credential_file  = "/etc/ep.cred"
+            coordinator_credential_file = "/etc/coord.cred"
+            worker_argv               = ["worker"]
+            isolation_profile_id      = "fixture-worker-v0.1"
+        "#;
+        // Negative does not decode into u32 at all.
+        assert!(
+            toml::from_str::<EndpointConfig>(&format!("{base}\nmax_concurrent_invocations = -1\n"))
+                .is_err()
+        );
+        // Zero decodes but fails validation.
+        let config: EndpointConfig =
+            toml::from_str(&format!("{base}\nmax_concurrent_invocations = 0\n"))
+                .expect("zero decodes");
+        assert!(config.validate().is_err());
+    }
 
     /// A mode-0600 credential file — the shape `file:` resolution
     /// requires (owner-only permissions, effective-user owned).
@@ -367,6 +510,8 @@ mod tests {
             endpoint_credential_ref: endpoint_ref,
             coordinator_credential_ref: coordinator_ref,
             allowed_protocols: vec!["taisan.executor/1".into()],
+            limits: workloop_core::executor::ExecutorLimits::default(),
+            max_concurrent_invocations: 1,
         }
     }
 

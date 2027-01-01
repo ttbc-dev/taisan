@@ -281,6 +281,203 @@ fn contract_worker_refuses_a_write_through_a_workspace_symlink() {
     );
 }
 
+/// The local manifest write gates on the declared `--file` slot, not
+/// the reserved `artifact.json` slot: tracked repository content at
+/// the target is preserved even when `artifact.json` is absent, and a
+/// tracked `artifact.json` never suppresses a write to another
+/// untracked declared file.
+#[test]
+fn contract_worker_local_manifest_write_gates_on_the_declared_file_slot() {
+    let port = PosixProcessControl;
+    let git = |ws: &Path, args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .current_dir(ws)
+            .args(args)
+            .status()
+            .expect("git")
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    let init = |ws: &Path, tracked: &[(&str, &str)]| {
+        git(ws, &["init", "-q"]);
+        git(ws, &["config", "user.email", "test@example.invalid"]);
+        git(ws, &["config", "user.name", "test"]);
+        for (name, body) in tracked {
+            std::fs::write(ws.join(name), body).unwrap();
+            git(ws, &["add", name]);
+        }
+        git(ws, &["commit", "-q", "-m", "seed"]);
+    };
+
+    let ws = tmp_root("localfile-content");
+    std::fs::write(
+        ws.join("request.json"),
+        r#"{"request_id":"r","invocation_id":"i"}"#,
+    )
+    .unwrap();
+    init(&ws, &[("notes.json", "repository content\n")]);
+    let out = ws.join("out");
+    let request_path = ws.join("request.json");
+    let args = [
+        "clean-exit",
+        "run",
+        "--file",
+        "notes.json",
+        "--request",
+        request_path.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    let leader = spawn(&contract_bin(), &args, &ws);
+    wait_for(
+        || matches!(port.inspect(&leader), ProcessEvidence::Stopped { .. }),
+        "exit",
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.json")).unwrap(),
+        "repository content\n",
+        "tracked content at the declared --file slot is never rewritten"
+    );
+
+    // A leading `./` names the same tracked slot; the gate must
+    // compare normalized paths, not the raw spelling.
+    let args_dot = [
+        "clean-exit",
+        "run",
+        "--file",
+        "./notes.json",
+        "--request",
+        request_path.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    let leader_dot = spawn(&contract_bin(), &args_dot, &ws);
+    wait_for(
+        || matches!(port.inspect(&leader_dot), ProcessEvidence::Stopped { .. }),
+        "exit",
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.json")).unwrap(),
+        "repository content\n",
+        "a `./` spelling still names the tracked slot"
+    );
+
+    // A locally tracked blob that merely parses as a manifest is
+    // repository content, not superseded remote debris: an
+    // uncontained local launch commits no manifest.
+    let ws3 = tmp_root("localfile-local-manifest");
+    std::fs::write(
+        ws3.join("request.json"),
+        r#"{"request_id":"r","invocation_id":"i"}"#,
+    )
+    .unwrap();
+    init(
+        &ws3,
+        &[(
+            "notes.json",
+            "{\"format_version\":\"taisan.worker.artifact/1\"}",
+        )],
+    );
+    let out3 = ws3.join("out");
+    let request_path3 = ws3.join("request.json");
+    let args3 = [
+        "clean-exit",
+        "run",
+        "--file",
+        "notes.json",
+        "--request",
+        request_path3.to_str().unwrap(),
+        "--out",
+        out3.to_str().unwrap(),
+    ];
+    let leader3 = spawn(&contract_bin(), &args3, &ws3);
+    wait_for(
+        || matches!(port.inspect(&leader3), ProcessEvidence::Stopped { .. }),
+        "exit",
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws3.join("notes.json")).unwrap(),
+        "{\"format_version\":\"taisan.worker.artifact/1\"}",
+        "a local launch never classifies a tracked slot as manifest debris"
+    );
+
+    let ws2 = tmp_root("localfile-other");
+    std::fs::write(
+        ws2.join("request.json"),
+        r#"{"request_id":"r","invocation_id":"i"}"#,
+    )
+    .unwrap();
+    init(&ws2, &[("artifact.json", "repository content\n")]);
+    let out2 = ws2.join("out");
+    let request_path2 = ws2.join("request.json");
+    let args2 = [
+        "clean-exit",
+        "run",
+        "--file",
+        "notes.json",
+        "--request",
+        request_path2.to_str().unwrap(),
+        "--out",
+        out2.to_str().unwrap(),
+    ];
+    let leader2 = spawn(&contract_bin(), &args2, &ws2);
+    wait_for(
+        || matches!(port.inspect(&leader2), ProcessEvidence::Stopped { .. }),
+        "exit",
+    );
+    assert!(
+        ws2.join("notes.json").exists(),
+        "a tracked artifact.json never suppresses the declared --file write"
+    );
+}
+
+/// Non-producing run modes validate no declared `--file` path: an
+/// escaping spelling is ignored like the contract worker's, and the
+/// report is still written rather than exiting before it.
+#[test]
+fn fixture_worker_nonproducing_run_ignores_an_escaping_file() {
+    let port = PosixProcessControl;
+    for (tag, request) in [
+        (
+            "fixture-nonprod-exit",
+            r#"{"request_id":"r","invocation_id":"i"}"#,
+        ),
+        (
+            "fixture-nonprod-readonly",
+            r#"{"request_id":"r","invocation_id":"i","workspace":{"read_only":true}}"#,
+        ),
+    ] {
+        let ws = tmp_root(tag);
+        let out = ws.join("out");
+        let request_path = ws.join("request.json");
+        std::fs::write(&request_path, request).unwrap();
+        let mode = if tag.ends_with("exit") {
+            "exit-no-artifact"
+        } else {
+            "clean-exit"
+        };
+        let args = [
+            mode,
+            "run",
+            "--file",
+            "../escape.txt",
+            "--request",
+            request_path.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        let leader = spawn(&fixture_bin(), &args, &ws);
+        wait_for(
+            || matches!(port.inspect(&leader), ProcessEvidence::Stopped { .. }),
+            "exit",
+        );
+        assert!(
+            out.join("report.json").is_file(),
+            "{tag}: non-producing run mode must still write its report"
+        );
+    }
+}
+
 /// The fixed-name heartbeat takes the same write boundary: a
 /// committed `heartbeat.log` symlink is a host write — refused.
 #[test]
@@ -337,6 +534,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -364,6 +564,7 @@ fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let d = handle_command(store, &config(), &req, NOW).unwrap();

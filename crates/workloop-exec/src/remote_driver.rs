@@ -21,16 +21,19 @@
 //!   feeds the same `WorkerReport` fact pipeline a local finish
 //!   delivers.
 //!
-//! The minted command shape is the deployed service's inline wire
-//! form (`docs/remote-executor-endpoint.md` §4): one `prepare` op
-//! carrying the launch configuration and every staged item's body in
-//! the command payload, bounded by `MAX_COMMAND_BYTES` on the wire;
-//! the endpoint answers `prepared{prepared_id}` or a typed refusal.
-//! The contract §6 chunked sequence stays with `remote_transfer`'s
-//! `TransferStore` — resumable transfer is outside this slice.
+//! The minted command shape follows the exported input's size: an
+//! export that fits one `prepare` command crosses inline (the
+//! deployed service's wire form, `docs/remote-executor-endpoint.md`
+//! §4 — every staged item's body in the command payload, bounded by
+//! `MAX_COMMAND_BYTES`); past that bound the same input crosses as
+//! the contract §6 chunked sequence — a `declare` op binding the
+//! manifest, one `chunk` op per journaled segment, a `finalize` op
+//! that materializes the same prepared layout. Every leg is a
+//! recorded `prepare` of this request, so the receipt layer's
+//! persist-before-send resume is the transfer's resume.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -39,12 +42,15 @@ use workloop_core::domain::{
     Invocation, InvocationId, InvocationRequest, InvocationRole, InvocationState, WorkId,
 };
 use workloop_core::executor::{
-    ExecutorBinding, ExecutorBindingFields, ExecutorCollection, ExecutorCollectionRecord,
-    ExecutorCollectionState, ExecutorCommandV1, ExecutorHelloReplyV1, ExecutorOperation,
-    ExecutorReceiptV1, ExecutorTransferV1, OperationKind, TransferItemV1, collection_digest,
-    executor_canonical_json, item_content_digest, launch_config_digest,
+    ExecutorBinding, ExecutorBindingFields, ExecutorChunkV1, ExecutorCollection,
+    ExecutorCollectionRecord, ExecutorCollectionState, ExecutorCommandV1, ExecutorHelloReplyV1,
+    ExecutorOperation, ExecutorReceiptV1, ExecutorReconcile, ExecutorTransferV1, OperationKind,
+    TransferItemV1, collection_digest, executor_canonical_json, item_content_digest,
+    launch_config_digest,
 };
-use workloop_core::observation::{ObservationFact, RemoteFenceClass, WorkerReportEvidence};
+use workloop_core::observation::{
+    Observation, ObservationFact, RemoteFenceClass, WorkerReportEvidence,
+};
 use workloop_core::placement::{BoundEndpoint, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError, TxView};
 use workloop_core::work::WorkloopConfig;
@@ -57,19 +63,32 @@ use crate::remote_dispatch::{
     remote_read,
 };
 use crate::remote_reconcile::{
-    Answer, CredentialDeliveryOutcome, ReconcileReport, RemoteTransport, TransportError,
-    count_fault, count_kind, deadline_payload, emit_fence, issue_or_replay, mint_command,
-    receipt_reason, reconcile_request, record_and_issue, remote_identity, report_fact,
-    terminal_receipt, unreceipted_op,
+    Answer, CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, CredentialDeliveryOutcome,
+    ReconcileReport, RemoteTransport, TransportError, WriterState, absorb_reconcile_outcome,
+    adopt_terminal, count_fault, count_kind, deadline_payload, emit_fence, issue_or_replay,
+    mint_command, possibly_live, receipt_reason, reconcile_request, record_and_issue, refence_fact,
+    remote_identity, report_fact, required_transfer_capability, reset_cursor, settle_request,
+    stored_fence, terminal_receipt, unreceipted_op, writer_state,
 };
 use crate::supervisor::ExecError;
 
-/// The chunk size the transfer manifests declare — the canonical
-/// layout parameter `ExecutorTransferV1` carries; actual delivery is
-/// the inline `prepare`/`collected` payloads the deployed endpoint
-/// speaks (chunked resumable transfer is `remote_transfer`'s, outside
-/// this slice).
-const PREPARE_CHUNK_BYTES: u64 = 384 * 1024;
+/// The chunk size the transfer manifests declare — also the body
+/// bound one `chunk` op carries inline: 384 KiB keeps every chunked
+/// op inside `MAX_COMMAND_BYTES` after base64 expansion.
+pub(crate) const PREPARE_CHUNK_BYTES: u64 = 384 * 1024;
+/// The most collect legs one pass issues for one request — the pull
+/// drains and mints inside a single shared session, so a large
+/// collection spans passes instead of starving the endpoint's other
+/// bound requests; journaled progress carries what is still owed.
+const MAX_COLLECT_OPS_PER_PASS: usize = 8;
+/// The deterministic transfer id the endpoint declares for a
+/// request's output collection — the same name
+/// `runner::collection_manifest` mints; the shared derivation keeps
+/// the token inside the transfer-id grammar for `/`-bearing request
+/// identities.
+fn output_transfer_id(request_id: &str) -> String {
+    workloop_core::executor::output_transfer_id(request_id)
+}
 /// The stop grace the minted launch config grants — the bounded
 /// escalation window a `request_stop` runs before SIGKILL.
 const STOP_GRACE_MS: u64 = 5_000;
@@ -79,7 +98,7 @@ const STOP_GRACE_MS: u64 = 5_000;
 const MAX_RUNTIME_SECRET_BYTES: u64 = 4096;
 /// The deterministic transfer id for a request's input closure.
 fn input_transfer_id(request_id: &str) -> String {
-    format!("tr-in-{request_id}")
+    workloop_core::executor::input_transfer_id(request_id)
 }
 
 /// A session factory: the transport half of the remote port. The
@@ -121,6 +140,36 @@ fn rs_write(
     mut effect: impl FnMut(&mut dyn TxView) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     store.transact(&mut effect)
+}
+
+/// Commit the consumed Invocation transaction, then persist its
+/// diagnostic lifecycle snapshot best-effort. The consume commit is
+/// authoritative and must not fail because reconcile already persisted
+/// the identical digest-derived lifecycle observation.
+fn commit_consumed_invocation(
+    store: &dyn RemoteStore,
+    invocation: &Invocation,
+    request_id: &str,
+    lifecycle: Option<&Observation>,
+) -> Result<(), StoreError> {
+    rs_write(store, |tx| {
+        tx.apply(&Effect::InsertInvocation {
+            invocation: invocation.clone(),
+        })?;
+        tx.apply(&Effect::MarkRequestConsumed {
+            request_id: request_id.to_string(),
+        })?;
+        Ok(())
+    })?;
+    if let Some(observation) = lifecycle {
+        // Lifecycle evidence is diagnostic-only: an identical snapshot
+        // already persisted by reconcile (or any lifecycle persistence
+        // failure) must never fault the dispatch whose consume commit
+        // already landed. Reconcile records later receipt snapshots
+        // again when available.
+        let _ = crate::remote_reconcile::record_lifecycle_observation(store, observation);
+    }
+    Ok(())
 }
 
 /// The launch-config JSON the endpoint's `prepare` verifies — the
@@ -260,6 +309,277 @@ fn prepare_payload(
     Ok(payload)
 }
 
+/// What issuing one leg produced — the prepare sequence must tell a
+/// durable replay apart from a wire answer because a *recorded*
+/// `unknown` is retryable under a fresh op id while a fresh wire
+/// `unknown` is this pass's one attempt.
+enum LegReply {
+    /// A durable receipt replayed verbatim — the wire was not touched.
+    Replayed(ExecutorReceiptV1),
+    /// The command crossed the wire this pass (first issue or an
+    /// unreceipted record replayed over the wire); `None` on a
+    /// transport fault.
+    Issued(Option<ExecutorReceiptV1>),
+}
+
+/// Issue one deterministic prepare leg — and its retry series. A
+/// recorded `unknown` or `pending` receipt is an unproven answer,
+/// never replay-complete — only `prepared`/`refused` are terminal
+/// enough to replay verbatim. The leg re-mints at the next ordinal
+/// of its own series (`leg_ordinal + k·leg_count` — disjoint per
+/// leg, so one leg's retries can never replay another leg's
+/// recorded retry) and the fresh command re-runs the endpoint step
+/// against the kept state — for a journaled chunk that re-send is
+/// the resume: `accept_chunk` re-verifies the range (`Replayed`),
+/// accepts it at the staged offset (`Accepted`), or reports the
+/// journaled position (`OutOfOrder`), so re-driving the legs in
+/// order repairs any mid-stream gap. This is the same
+/// mint-fresh-per-attempt rule `remote_verify`'s persisted
+/// `op_counts` gives the single-leg path; here the durable op
+/// ledger is the attempt counter, so a crash replays the recorded
+/// series back to exactly this point. A fresh send that still
+/// answers unproven ends the pass — the next pass walks the
+/// recorded series past it and tries once more, bounding wire
+/// attempts to one per leg per pass.
+fn issue_prepare_leg<F>(
+    fields: &ExecutorBindingFields,
+    leg_ordinal: usize,
+    leg_count: usize,
+    payload: Value,
+    issue: &mut F,
+) -> Result<ExecutorReceiptV1, RemoteDispatchError>
+where
+    F: FnMut(ExecutorOperation) -> Result<LegReply, RemoteDispatchError>,
+{
+    let fault = |detail: String| RemoteDispatchError::Fault(detail);
+    let mut mint_ordinal = leg_ordinal;
+    loop {
+        let command = mint_command(
+            fields,
+            OperationKind::Prepare,
+            mint_ordinal,
+            payload.clone(),
+        )
+        .map_err(|e| fault(e.to_string()))?;
+        // A transfer op must still fit the command bound — the
+        // manifest's chunk size guarantees it, so an oversize here is
+        // a minting defect, never a verdict to relay.
+        if command
+            .to_canonical_bytes()
+            .map_err(|e| fault(format!("prepare command: {e}")))?
+            .len() as u64
+            > workloop_core::executor::MAX_COMMAND_BYTES
+        {
+            return Err(fault(format!(
+                "prepare op {} exceeds the {}-byte command bound",
+                mint_ordinal + 1,
+                workloop_core::executor::MAX_COMMAND_BYTES
+            )));
+        }
+        let op = ExecutorOperation::new(&command)
+            .map_err(|e| fault(format!("prepare command cannot seal: {e}")))?;
+        let (receipt, replayed) = match issue(op)? {
+            LegReply::Replayed(r) => (r, true),
+            LegReply::Issued(Some(r)) => (r, false),
+            LegReply::Issued(None) => {
+                return Err(fault("prepare answer could not be delivered".into()));
+            }
+        };
+        let status = receipt
+            .result
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown");
+        // A recorded `pending` is no more replay-complete than a
+        // recorded `unknown`: the wire answer was true when it
+        // recorded, but replaying it verbatim can never resume a
+        // mid-stream gap or commit a kept transfer — the leg
+        // re-mints fresh and the endpoint's journaled position
+        // decides the honest answer again.
+        if matches!(status, "unknown" | "pending") && replayed {
+            mint_ordinal += leg_count;
+            continue;
+        }
+        return Ok(receipt);
+    }
+}
+
+/// Drive the §6 chunked-input sequence for an export that cannot fit
+/// the inline `prepare` command: a `declare` op binds the manifest
+/// (the provider contract folded in as one digested item), one
+/// `chunk` op per manifest segment lands a journaled body, and
+/// `finalize` materializes the staged transfer into the same prepared
+/// layout the inline op mints. Every leg is a recorded `prepare` of
+/// this request — deterministic ordinals, replayed receipts — so a
+/// later dispatch pass resumes the transfer at the first unreceipted
+/// op without new machinery. Returns the prepared id the start mints
+/// under.
+#[allow(clippy::too_many_arguments)]
+fn chunked_prepare<F>(
+    fields: &ExecutorBindingFields,
+    launch_config: &Value,
+    lc_digest: &str,
+    exported: &crate::remote_export::ExportedTransfer,
+    provider_item: Option<&[u8]>,
+    launch: &RemoteLaunch<'_>,
+    mut issue: F,
+) -> Result<String, RemoteDispatchError>
+where
+    F: FnMut(ExecutorOperation) -> Result<LegReply, RemoteDispatchError>,
+{
+    let unavailable = |detail: String| RemoteDispatchError::Unavailable { detail };
+    let fault = |detail: String| RemoteDispatchError::Fault(detail);
+
+    // The provider contract folds into the transfer as one item —
+    // the manifest's own bytes/digest cover it, and the endpoint maps
+    // it to the same `provider` destination an inline item names.
+    let mut items = exported.items.clone();
+    let mut manifest_items = exported.manifest.items.clone();
+    if let Some(bytes) = provider_item {
+        items.push(crate::remote_export::ExportedItem {
+            item_id: crate::remote_export::PROVIDER_ITEM.into(),
+            path: crate::remote_export::PROVIDER_ITEM.into(),
+            body: bytes.to_vec(),
+        });
+        manifest_items.push(TransferItemV1 {
+            item_id: crate::remote_export::PROVIDER_ITEM.into(),
+            path: crate::remote_export::PROVIDER_ITEM.into(),
+            bytes: bytes.len() as u64,
+            digest: item_content_digest(bytes),
+        });
+    }
+    let manifest = ExecutorTransferV1::declared(
+        exported.manifest.transfer_id.clone(),
+        exported.manifest.collection_id.clone(),
+        exported.manifest.chunk_size,
+        manifest_items,
+    )
+    .map_err(|e| {
+        fault(format!(
+            "provider item cannot join the transfer manifest: {e}"
+        ))
+    })?;
+    let manifest_json = serde_json::to_value(&manifest)
+        .map_err(|e| fault(format!("transfer manifest cannot serialize: {e}")))?;
+
+    let base_payload = || {
+        let mut payload = deadline_payload(fields, launch.now_unix_seconds);
+        payload["launch_config"] = launch_config.clone();
+        payload["launch_config_digest"] = json!(lc_digest);
+        payload
+    };
+
+    // declare → one chunk op per journaled segment → finalize. The
+    // minted sequence is deterministic for one binding: a replayed
+    // dispatch re-derives the identical op identities.
+    let mut payloads: Vec<Value> = Vec::new();
+    let mut declare = base_payload();
+    declare["transfer"] = json!({
+        "phase": "declare",
+        "manifest": manifest_json,
+    });
+    payloads.push(declare);
+    for item in &items {
+        for (chunk, body) in
+            crate::remote_transfer::item_chunks(&manifest, &item.item_id, &item.body)
+        {
+            let mut payload = base_payload();
+            payload["transfer"] = json!({
+                "phase": "chunk",
+                "chunk": serde_json::to_value(&chunk).map_err(|e| {
+                    fault(format!("chunk header cannot serialize: {e}"))
+                })?,
+                "data_b64": base64_encode(body),
+            });
+            payloads.push(payload);
+        }
+    }
+    let finalize_ordinal = payloads.len();
+    let mut finalize = base_payload();
+    finalize["transfer"] = json!({
+        "phase": "finalize",
+        "manifest": manifest_json,
+    });
+    payloads.push(finalize);
+
+    let leg_count = payloads.len();
+    for (leg_index, payload) in payloads.into_iter().enumerate() {
+        // The end of this leg's covered range — the `pending`
+        // receipt's `next_offset` is the item's journaled position,
+        // so anything short of the end is the endpoint asking for
+        // bytes this leg was supposed to land.
+        let chunk_end = payload["transfer"]["chunk"]
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .zip(
+                payload["transfer"]["chunk"]
+                    .get("bytes")
+                    .and_then(|v| v.as_u64()),
+            )
+            .map(|(offset, bytes)| offset + bytes);
+        let receipt = issue_prepare_leg(fields, leg_index, leg_count, payload, &mut issue)?;
+        let status = receipt
+            .result
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown");
+        match (status, leg_index == finalize_ordinal) {
+            ("pending", false) => {
+                if receipt.result.get("transfer_id").and_then(|v| v.as_str())
+                    != Some(manifest.transfer_id.as_str())
+                {
+                    return Err(fault(
+                        "pending receipt names a foreign transfer — outcome unproven".into(),
+                    ));
+                }
+                if let Some(end) = chunk_end {
+                    let reported = receipt
+                        .result
+                        .get("next_offset")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if reported < end {
+                        return Err(fault(format!(
+                            "pending receipt reports {reported} staged of {end} covered — outcome unproven"
+                        )));
+                    }
+                }
+            }
+            ("prepared", _) => {
+                // Any leg may answer `prepared`: once the endpoint
+                // has committed this request, its bound-request
+                // shortcut answers `prepared` for every op bound to
+                // the identical digest/invocation/launch-config —
+                // e.g. a re-driven declare after a crash between the
+                // endpoint's finalize commit and the start mint.
+                // That verdict is bound to this request's content, so
+                // it ends the prepare phase — no later leg needs
+                // re-driving.
+                return receipt
+                    .result
+                    .get("prepared_id")
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()));
+            }
+            ("refused", _) => {
+                return Err(unavailable(format!(
+                    "remote prepare refused: {}",
+                    receipt_reason(Some(&receipt))
+                )));
+            }
+            (other, _) => {
+                return Err(fault(format!(
+                    "prepare answered {other} — outcome unproven"
+                )));
+            }
+        }
+    }
+    Err(fault(
+        "chunked prepare ended without a prepared answer".into(),
+    ))
+}
+
 impl RemoteDispatch for ProtocolDriver {
     fn dispatch(
         &self,
@@ -374,13 +694,17 @@ impl RemoteDispatch for ProtocolDriver {
             };
             // A different responder under a recorded binding is the
             // incarnation fence reconcile owns — dispatch never sends
-            // a command under it.
+            // a command under it, and the drift is parked, never
+            // faulted: a consume-pass abort here would starve the
+            // reconcile drive that settles the writer question.
             if transport.session_incarnation() != fields.bound_incarnation_id {
-                return Err(fault(format!(
-                    "responder incarnation {} differs from recorded binding incarnation {}",
-                    transport.session_incarnation(),
-                    fields.bound_incarnation_id
-                )));
+                return Err(RemoteDispatchError::IncarnationDrift {
+                    detail: format!(
+                        "responder incarnation {} differs from recorded binding incarnation {}",
+                        transport.session_incarnation(),
+                        fields.bound_incarnation_id
+                    ),
+                });
             }
             (fields, None)
         } else {
@@ -440,13 +764,17 @@ impl RemoteDispatch for ProtocolDriver {
             };
             // A different responder under a recorded binding is the
             // incarnation fence reconcile owns — dispatch never sends
-            // a command under it.
+            // a command under it, and the drift is parked, never
+            // faulted: a consume-pass abort here would starve the
+            // reconcile drive that settles the writer question.
             if transport.session_incarnation() != fields.bound_incarnation_id {
-                return Err(fault(format!(
-                    "responder incarnation {} differs from recorded binding incarnation {}",
-                    transport.session_incarnation(),
-                    fields.bound_incarnation_id
-                )));
+                return Err(RemoteDispatchError::IncarnationDrift {
+                    detail: format!(
+                        "responder incarnation {} differs from recorded binding incarnation {}",
+                        transport.session_incarnation(),
+                        fields.bound_incarnation_id
+                    ),
+                });
             }
 
             // --- input export: deterministic for one request ---------
@@ -497,7 +825,8 @@ impl RemoteDispatch for ProtocolDriver {
                 )));
             }
 
-            // --- the single inline prepare op ------------------------
+            // --- prepare: inline when the command fits, §6 chunked
+            // when it does not ---------------------------------------
             let mut payload = prepare_payload(
                 &fields,
                 &launch_config,
@@ -523,64 +852,117 @@ impl RemoteDispatch for ProtocolDriver {
                         "data_b64": base64_encode(bytes),
                     }));
             }
-            let command = mint_command(&fields, OperationKind::Prepare, 0, payload)
+            let inline_command = mint_command(&fields, OperationKind::Prepare, 0, payload.clone())
                 .map_err(|e| fault(e.to_string()))?;
-            // The inline wire shape bounds the whole command — an
-            // export that cannot fit one `prepare` can never reach this
-            // endpoint, a terminal verdict for the request, never a
-            // retry.
-            if command
+            let chunked = inline_command
                 .to_canonical_bytes()
                 .map_err(|e| fault(format!("prepare command: {e}")))?
                 .len() as u64
-                > workloop_core::executor::MAX_COMMAND_BYTES
+                > workloop_core::executor::MAX_COMMAND_BYTES;
+            // The chunked sequence is the endpoint's declared
+            // mechanism — an endpoint that only speaks the inline
+            // shape refuses before any operation is recorded, the
+            // same terminal verdict the inline bound itself was.
+            if chunked
+                && !transport
+                    .capabilities()
+                    .iter()
+                    .any(|c| c == CHUNKED_PREPARE_CAPABILITY)
             {
                 return Err(unavailable(format!(
-                    "exported input exceeds the {}-byte inline prepare bound",
+                    "exported input exceeds the {}-byte inline prepare bound and the endpoint does not declare chunked_prepare",
                     workloop_core::executor::MAX_COMMAND_BYTES
                 )));
             }
-            let op = ExecutorOperation::new(&command)
-                .map_err(|e| fault(format!("prepare command cannot seal: {e}")))?;
-            let ops = remote_read(store, |tx| {
-                tx.executor_operations_for_request(&request.request_id)
-            })
-            .map_err(|e| fault(e.to_string()))?;
-            let receipt = match ops.iter().find(|o| o.operation_id == op.operation_id) {
-                Some(recorded) => match issue_or_replay(store, &mut *transport, recorded)
-                    .map_err(|e| fault(e.to_string()))?
-                {
-                    Answer::Receipt(r) => Some(*r),
-                    Answer::Fault => None,
-                },
-                None => record_and_issue(store, &mut *transport, op)
-                    .map_err(|e| fault(e.to_string()))?,
+
+            // One minted operation through the recorded-receipt layer:
+            // a recorded receipt returns verbatim, an unreceipted
+            // record travels the wire — the resume rule every prepare
+            // leg shares. The reply keeps the two apart: a replayed
+            // `unknown` is an unproven answer the leg may retry under
+            // a fresh op id, while a wire answer — `unknown` or not —
+            // is this pass's one attempt.
+            let record_prepare_lifecycle = |receipt: &ExecutorReceiptV1| {
+                let remote: &dyn RemoteStore = store;
+                crate::remote_reconcile::record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    receipt,
+                    launch.now_unix_seconds,
+                );
             };
-            let Some(receipt) = receipt else {
-                return Err(fault("prepare answer could not be delivered".into()));
-            };
-            let status = receipt
-                .result
-                .get("status")
-                .and_then(|s| s.as_str())
-                .unwrap_or("unknown");
-            let prepared_id = match status {
-                "prepared" => receipt
-                    .result
-                    .get("prepared_id")
-                    .and_then(|p| p.as_str())
-                    .map(str::to_string)
-                    .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()))?,
-                "refused" => {
-                    return Err(unavailable(format!(
-                        "remote prepare refused: {}",
-                        receipt_reason(Some(&receipt))
-                    )));
+            let mut issue = |op: ExecutorOperation| -> Result<LegReply, RemoteDispatchError> {
+                // Only this leg's own record — the full-ledger
+                // read would re-fetch every leg's ~1 MiB body per
+                // leg, quadratic on a many-chunked export.
+                let recorded = remote_read(store, |tx| {
+                    tx.executor_operation(&request.request_id, &op.operation_id)
+                })
+                .map_err(|e| fault(e.to_string()))?;
+                match recorded {
+                    Some(recorded) => {
+                        let replayed = recorded.receipt_body.is_some();
+                        match issue_or_replay(store, &mut *transport, &recorded)
+                            .map_err(|e| fault(e.to_string()))?
+                        {
+                            Answer::Receipt(r) if replayed => {
+                                record_prepare_lifecycle(&r);
+                                Ok(LegReply::Replayed(*r))
+                            }
+                            Answer::Receipt(r) => {
+                                record_prepare_lifecycle(&r);
+                                Ok(LegReply::Issued(Some(*r)))
+                            }
+                            Answer::Fault => Ok(LegReply::Issued(None)),
+                        }
+                    }
+                    None => {
+                        let receipt = record_and_issue(store, &mut *transport, op)
+                            .map_err(|e| fault(e.to_string()))?;
+                        if let Some(receipt) = &receipt {
+                            record_prepare_lifecycle(receipt);
+                        }
+                        Ok(LegReply::Issued(receipt))
+                    }
                 }
-                other => {
-                    return Err(fault(format!(
-                        "prepare answered {other} — outcome unproven"
-                    )));
+            };
+
+            let prepared_id = if chunked {
+                chunked_prepare(
+                    &fields,
+                    &launch_config,
+                    &lc_digest,
+                    &exported,
+                    provider_item.as_deref(),
+                    launch,
+                    &mut issue,
+                )?
+            } else {
+                let receipt = issue_prepare_leg(&fields, 0, 1, payload, &mut issue)?;
+                let status = receipt
+                    .result
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("unknown");
+                match status {
+                    "prepared" => receipt
+                        .result
+                        .get("prepared_id")
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| fault("prepared receipt carries no prepared_id".into()))?,
+                    "refused" => {
+                        return Err(unavailable(format!(
+                            "remote prepare refused: {}",
+                            receipt_reason(Some(&receipt))
+                        )));
+                    }
+                    other => {
+                        return Err(fault(format!(
+                            "prepare answered {other} — outcome unproven"
+                        )));
+                    }
                 }
             };
 
@@ -653,6 +1035,16 @@ impl RemoteDispatch for ProtocolDriver {
                     .ok_or_else(|| fault("start answer could not be delivered".into()))?
             }
         };
+        {
+            let remote: &dyn RemoteStore = store;
+            crate::remote_reconcile::record_receipt_lifecycle(
+                remote,
+                request,
+                &fields.invocation_id,
+                &receipt,
+                launch.now_unix_seconds,
+            );
+        }
         let status = receipt
             .result
             .get("status")
@@ -660,6 +1052,19 @@ impl RemoteDispatch for ProtocolDriver {
             .unwrap_or("unknown");
         match status {
             "started" => {}
+            "refused" if crate::remote_reconcile::receipt_is_slot_saturation(&receipt) => {
+                // Capacity admission's transient backpressure
+                // (docs/remote-executor.md §2.3): the answer was never
+                // sealed on the operation — neither side stores a
+                // `limit_exceeded` start receipt — so the request
+                // defers and the next pass replays this same recorded
+                // start identity once a slot frees. A durable
+                // refusal would be terminal here: `executor_operations`
+                // admits exactly one start record per request.
+                return Err(RemoteDispatchError::Busy {
+                    detail: "remote start refused: limit_exceeded".into(),
+                });
+            }
             "known_not_started" | "refused" => {
                 return Err(unavailable(format!(
                     "remote start refused: {}",
@@ -683,16 +1088,14 @@ impl RemoteDispatch for ProtocolDriver {
             required_artifacts: crate::supervisor::required_artifacts(request),
             evidence_refs: vec![],
         };
-        rs_write(store, |tx| {
-            tx.apply(&Effect::InsertInvocation {
-                invocation: invocation.clone(),
-            })?;
-            tx.apply(&Effect::MarkRequestConsumed {
-                request_id: request.request_id.clone(),
-            })?;
-            Ok(())
-        })
-        .map_err(|e| fault(e.to_string()))?;
+        let lifecycle = crate::remote_reconcile::lifecycle_observation(
+            request,
+            &fields.invocation_id,
+            &receipt,
+            launch.now_unix_seconds,
+        );
+        commit_consumed_invocation(store, &invocation, &request.request_id, lifecycle.as_ref())
+            .map_err(|e| fault(e.to_string()))?;
 
         Ok(RemoteDispatchOutcome {
             invocation_id: invocation_id.clone(),
@@ -713,7 +1116,18 @@ impl RemoteDispatch for ProtocolDriver {
 /// A transport that answers every issue with the same fault — the
 /// sweep's stand-in when an endpoint session cannot be opened, so a
 /// down endpoint's recorded operations still count against the
-/// bounded fault budget instead of waiting silently.
+/// bounded fault budget instead of waiting silently. It reports the
+/// bound incarnation: a failed session proves nothing about the
+/// responder — neither that the recorded incarnation still lives nor
+/// that it died — so the honest read is the recorded one, and the
+/// down endpoint takes the bounded-fault path rather than an instant
+/// `incarnation_changed` fence it has not earned. That read is safe
+/// because verdict classification is incarnation-independent: a
+/// stored ambiguous refusal is `UnknownStart` under every reported
+/// session (`remote_reconcile.rs`'s `writer_state`), so an
+/// unreachable endpoint can never settle a binding or resolve a
+/// writer on ambiguous evidence — it only counts bounded faults
+/// (#756 review).
 struct NullTransport {
     incarnation: String,
     detail: String,
@@ -781,6 +1195,9 @@ pub struct RemoteSweepReport {
     pub reconcile: ReconcileReport,
     /// Requests whose remote collection landed (or replayed) this pass.
     pub collected: Vec<String>,
+    /// Bindings the pass never reached because the tick deadline
+    /// arrived first (#733) — durable work, the next pass resumes it.
+    pub deferred: Vec<String>,
 }
 
 /// The remote lifecycle step of one run-loop pass: reconcile every
@@ -800,15 +1217,238 @@ pub fn drive_remote(
     scope: Option<&WorkId>,
     now_unix_seconds: i64,
 ) -> Result<RemoteSweepReport, ExecError> {
+    drive_remote_bounded(
+        store,
+        config,
+        port,
+        env,
+        scope,
+        now_unix_seconds,
+        &mut || now_unix_seconds,
+        None,
+    )
+}
+
+/// Close a durable binding the drive can never reach — its request
+/// row is gone, or the placement it was bound under is absent, so no
+/// session can ever be opened for it. The slot probe still reads the
+/// binding as a same-endpoint candidate
+/// (`executor_bindings_for_endpoint` fails closed on an unresolvable
+/// placement), so skipping it silently wedges the endpoint slot on
+/// the recorded residue (#756 review). The close mirrors the driven
+/// path's semantics on the durable record alone — terminal proofs are
+/// adopted, ledger disagreements keep the `conflicting_replay`
+/// class, never-started verdicts resolve the writer, and a possibly
+/// live residue fences `unanswerable`, the named Attention that owns
+/// the question a transport can never answer. One orphan's
+/// contention or corruption never aborts the sweep — the same
+/// absorption `reconcile_one` runs for driven bindings.
+fn reconcile_orphaned_binding(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    binding: &ExecutorBinding,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    let request_id = binding.request_id.clone();
+    absorb_reconcile_outcome(
+        reconcile_orphaned_binding_inner(store, config, binding, now_unix_seconds, report),
+        store,
+        config,
+        &request_id,
+        now_unix_seconds,
+        report,
+    )
+}
+
+fn reconcile_orphaned_binding_inner(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    binding: &ExecutorBinding,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    let request_id = binding.request_id.clone();
+    let fields = match binding.fields() {
+        Ok(f) => f,
+        Err(e) => {
+            return emit_fence(
+                store,
+                config,
+                &request_id,
+                RemoteFenceClass::RecordCorrupt,
+                &format!("executor binding failed verification: {e}"),
+                now_unix_seconds,
+                report,
+            );
+        }
+    };
+    let prior = store.transact(|tx| tx.executor_reconcile(&request_id))?;
+    // A settled orphan owes the pass nothing; inside the fault window
+    // it is owed nothing either — the persisted backoff gate the
+    // driven path applies to the same cursor.
+    if prior.as_ref().is_some_and(|c| c.settled) {
+        return Ok(());
+    }
+    if prior.as_ref().is_some_and(|c| {
+        c.fenced_class.is_none() && now_unix_seconds * 1000 < c.next_attempt_unix_ms
+    }) {
+        report.held.push(request_id);
+        return Ok(());
+    }
+    // A corrupt operation ledger fences this binding instead of
+    // aborting the sweep — the same integrity arm the driven pass
+    // runs on the same read (#756 review).
+    let ops = match store.transact(|tx| tx.executor_operations_for_request(&request_id)) {
+        Ok(ops) => ops,
+        Err(e) => {
+            let detail = e.to_string();
+            if detail.contains("integrity") {
+                return emit_fence(
+                    store,
+                    config,
+                    &request_id,
+                    RemoteFenceClass::RecordCorrupt,
+                    &format!("operation ledger failed verification: {detail}"),
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            return Err(ExecError::Store(e));
+        }
+    };
+    let request = store.transact(|tx| tx.request(&request_id))?;
+    let invocation = store.transact(|tx| tx.invocation_for_request(&request_id))?;
+
+    // A bound stop proof is adopted before any settle — the driven
+    // path's terminal arm, run on the orphan's durable record.
+    if let Some(receipt) = terminal_receipt(&ops, &fields.bound_incarnation_id) {
+        adopt_terminal(
+            store,
+            config,
+            &request,
+            &invocation,
+            &fields,
+            &receipt,
+            now_unix_seconds,
+            report,
+        )?;
+        // Fenced requests never settle: they fall through to the
+        // durable-fence arm — the `RemoteFence` fact repair duty
+        // outlives the adoption, and the receipt is durable, so a bare
+        // return would drop the re-report on every pass.
+        if prior.as_ref().is_none_or(|c| c.fenced_class.is_none()) {
+            return settle_request(store, &request_id, &prior);
+        }
+    }
+
+    // A durable fence is re-reported, never settled: marking the
+    // cursor settled would drop the `RemoteFence` fact's
+    // at-least-once repair duty. Without a request row there is no
+    // work to scan, so the re-report is skipped like the driven arm.
+    if let Some((stored_class, class)) = stored_fence(prior.as_ref()) {
+        if let Some(request) = &request {
+            refence_fact(
+                store,
+                config,
+                request,
+                invocation.as_ref().map(|i| i.id.clone()),
+                &stored_class,
+                class,
+                &request_id,
+                now_unix_seconds,
+                report,
+            )?;
+        }
+        report.fenced.push((request_id, class));
+        return Ok(());
+    }
+
+    match writer_state(&ops, &fields.bound_incarnation_id) {
+        // `conflicting_replay` is ledger disagreement, not a
+        // never-started proof — the orphan keeps the driven path's
+        // class (#756 review).
+        WriterState::LedgerConflict => emit_fence(
+            store,
+            config,
+            &request_id,
+            RemoteFenceClass::ConflictingReplay,
+            "the orphaned binding's recorded start refuses as conflicting_replay",
+            now_unix_seconds,
+            report,
+        ),
+        state if possibly_live(&state) => emit_fence(
+            store,
+            config,
+            &request_id,
+            RemoteFenceClass::Unanswerable,
+            "the binding's request or placement is missing; the possibly-live \
+             residue can never be driven to a verdict",
+            now_unix_seconds,
+            report,
+        ),
+        // A sealed never-started verdict resolves an unresolved
+        // writer as the launch refusal the driven arm reports; with
+        // the writer question already closed — or no Invocation to
+        // tell — the cursor settles like the driven arm (#756 review).
+        WriterState::NeverStarted { reason } => {
+            if let (Some(request), Some(invocation)) = (&request, &invocation)
+                && invocation.state.is_unresolved_writer()
+            {
+                report_fact(
+                    store,
+                    config,
+                    request,
+                    ObservationFact::LaunchRefused {
+                        invocation_id: invocation.id.clone(),
+                        reason: format!("remote_{reason}"),
+                    },
+                    format!("rec:{request_id}:refused:{reason}"),
+                    now_unix_seconds,
+                )?;
+                report.refused.push(request_id.clone());
+                return reset_cursor(store, &request_id, &prior);
+            }
+            settle_request(store, &request_id, &prior)
+        }
+        _ => settle_request(store, &request_id, &prior),
+    }
+}
+
+/// `drive_remote` with the pass's measured clock and absolute tick
+/// deadline (#733): the per-binding loop yields between bindings —
+/// unreached requests keep their durable state and resume next pass.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_remote_bounded(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    port: &dyn RemoteDispatch,
+    env: &RemoteSweepEnv<'_>,
+    scope: Option<&WorkId>,
+    now_unix_seconds: i64,
+    clock: &mut dyn FnMut() -> i64,
+    deadline: Option<i64>,
+) -> Result<RemoteSweepReport, ExecError> {
+    let deadline_reached = |clock: &mut dyn FnMut() -> i64| deadline.is_some_and(|d| clock() >= d);
     let mut report = RemoteSweepReport::default();
-    let bindings = store.transact(|tx| tx.executor_bindings())?;
+    let bindings: Vec<ExecutorBinding> = store.transact(|tx| tx.executor_bindings())?;
 
     // Bucket the bindings by their recorded endpoint — each request's
     // placement record carries the descriptor, so a config reload can
     // never retarget a bound request.
     let mut by_endpoint: BTreeMap<String, (BoundEndpoint, Vec<ExecutorBinding>)> = BTreeMap::new();
-    for binding in bindings {
+    for binding in &bindings {
         let Some(request) = store.transact(|tx| tx.request(&binding.request_id))? else {
+            // A binding whose request row is gone can never be driven
+            // — but the slot probe reads it as a same-endpoint
+            // candidate, so it must be closed here, not skipped.
+            reconcile_orphaned_binding(
+                store,
+                config,
+                binding,
+                now_unix_seconds,
+                &mut report.reconcile,
+            )?;
             continue;
         };
         if let Some(work_id) = scope
@@ -822,13 +1462,23 @@ pub fn drive_remote(
             .and_then(|p| p.endpoint.as_ref())
             .cloned()
         else {
+            // The placement is immutable — a bound request without
+            // one can never reach a remote session, so the same
+            // orphaned-residue close applies (#756 review).
+            reconcile_orphaned_binding(
+                store,
+                config,
+                binding,
+                now_unix_seconds,
+                &mut report.reconcile,
+            )?;
             continue;
         };
         by_endpoint
             .entry(endpoint.endpoint_id.clone())
             .or_insert_with(|| (endpoint, Vec::new()))
             .1
-            .push(binding);
+            .push(binding.clone());
     }
 
     // The durable retry set: resolved invocations whose WorkerReport
@@ -844,6 +1494,10 @@ pub fn drive_remote(
             .session(&endpoint, now_unix_seconds.saturating_mul(1000))
             .ok();
         for binding in &group {
+            if deadline_reached(clock) {
+                report.deferred.push(binding.request_id.clone());
+                continue;
+            }
             let fields = match binding.fields() {
                 Ok(f) => f,
                 Err(e) => {
@@ -933,7 +1587,83 @@ pub fn drive_remote(
             }
         }
     }
+    sweep_collect_scratch(store, env, &bindings, &pending);
     Ok(report)
+}
+
+/// Bound `.invocations/remote-collect*` growth: a request's staging
+/// trees are live only while its collect question is open — the
+/// report slot uncollected, or a `Collected` row still owing the
+/// endpoint its acknowledge — because both the pull resume and the
+/// `collect_remote` replay arm re-read them. Once the drive closes
+/// (`Acknowledged` + report landed, or terminally invalid), and once
+/// the reconcile cursor fences the request whatever the slots say,
+/// the bounded-per-request trees are dead weight and the pass
+/// reclaims them.
+fn sweep_collect_scratch(
+    store: &impl Store,
+    env: &RemoteSweepEnv<'_>,
+    bindings: &[ExecutorBinding],
+    pending: &HashSet<String>,
+) {
+    let mut live: HashSet<&str> = pending.iter().map(String::as_str).collect();
+    for binding in bindings {
+        let owed = store
+            .transact(|tx| tx.executor_collection(&binding.request_id))
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.state == ExecutorCollectionState::Collected);
+        if owed {
+            live.insert(&binding.request_id);
+        }
+    }
+    live.retain(|request_id| {
+        !store
+            .transact(|tx| tx.executor_reconcile(request_id))
+            .ok()
+            .flatten()
+            .is_some_and(|cursor| cursor.fenced_class.is_some())
+    });
+    let mut keep: HashSet<PathBuf> = live
+        .into_iter()
+        .flat_map(|request_id| {
+            let key = crate::isolation::sanitize_key(request_id);
+            [
+                env.scratch_root.join("remote-collect").join(&key),
+                env.scratch_root.join("remote-collect-transfer").join(&key),
+            ]
+        })
+        .collect();
+    // A remote-verification pull journals into the same
+    // `remote-collect-transfer` container keyed by verification id
+    // (#658): every non-terminal run keeps its staged prefix —
+    // verification only ever drives runs on *acknowledged* handoffs,
+    // which `incomplete_handoffs` never names — or a reconcile pass
+    // would reclaim an in-flight pull's journal and force it to
+    // re-serve from zero.
+    // The runs enumeration failing closed is the conservative
+    // direction: an `Err` means the live set is unknown, so the
+    // transfer container is left untouched this pass — reclaiming an
+    // in-flight pull's journal on a transient store error would
+    // reintroduce the restart-from-zero the keep-set exists to
+    // prevent.
+    let transfer_sweepable = match store.transact(|tx| tx.live_verification_runs()) {
+        Ok(runs) => {
+            for run in &runs {
+                keep.insert(
+                    env.scratch_root
+                        .join("remote-collect-transfer")
+                        .join(crate::isolation::sanitize_key(&run.verification_id)),
+                );
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    crate::isolation::sweep_children(&env.scratch_root.join("remote-collect"), &keep);
+    if transfer_sweepable {
+        crate::isolation::sweep_children(&env.scratch_root.join("remote-collect-transfer"), &keep);
+    }
 }
 
 /// The `collect` → `acknowledge` drive for one proven-terminal
@@ -948,13 +1678,9 @@ fn drive_collection(
     request_id: &str,
     now_unix_seconds: i64,
 ) -> Result<bool, ExecError> {
-    let ops = store.transact(|tx| tx.executor_operations_for_request(request_id))?;
-    let Some(request) = store.transact(|tx| tx.request(request_id))? else {
-        return Ok(false);
-    };
-    let Some(invocation) = store.transact(|tx| tx.invocation_for_request(request_id))? else {
-        return Ok(false);
-    };
+    // The cursor gates run before the operation-ledger read (#733): a
+    // fenced or backoff-held request owes the drive nothing, so its
+    // ~380KB/row bodies stay on disk.
     let prior = store.transact(|tx| tx.executor_reconcile(request_id))?;
     // A fenced request mints nothing — the fence already stands.
     if prior.as_ref().is_some_and(|c| c.fenced_class.is_some()) {
@@ -967,6 +1693,13 @@ fn drive_collection(
     {
         return Ok(false);
     }
+    let ops = store.transact(|tx| tx.executor_operations_for_request(request_id))?;
+    let Some(request) = store.transact(|tx| tx.request(request_id))? else {
+        return Ok(false);
+    };
+    let Some(invocation) = store.transact(|tx| tx.invocation_for_request(request_id))? else {
+        return Ok(false);
+    };
     let policy = store
         .transact(|tx| tx.work(&request.work_id))?
         .map(|w| w.policy)
@@ -1054,13 +1787,26 @@ fn drive_collection(
             // report slot still resolves here: a pass that crashed
             // between the row commit and the report emit repairs on
             // this pass, deriving the identical classification from
-            // the sealed row.
+            // the sealed row and the recorded collect receipt.
+            let wire = store
+                .transact(|tx| tx.worker_request_body(request_id))?
+                .and_then(|b| WorkerRequestV2::parse(&b.canonical_body).ok())
+                .ok_or_else(|| {
+                    ExecError::Fault("durable request body missing for collect".into())
+                })?;
+            let collection = collection.as_ref().expect("matched Some");
+            let collect_receipt = collect_receipt_for(&ops, collection);
+            let member_dir = transfer_member_dir(env, request_id);
             emit_terminal_collection_report(
                 store,
                 config,
                 &request,
                 &invocation,
-                collection.as_ref().expect("matched Some"),
+                collection,
+                &wire,
+                env.bodies,
+                collect_receipt.as_ref(),
+                member_dir.as_deref(),
                 now_unix_seconds,
                 &mut local_report,
             )?;
@@ -1123,14 +1869,66 @@ fn drive_collection(
     // the pending op toward a fresh ordinal and supersede it, leaving
     // an orphan the endpoint never answers.
     let receipt = match unreceipted_op(&ops, OperationKind::Collect) {
-        Some(recorded) => match issue_or_replay(store, transport, recorded)? {
-            Answer::Receipt(r) => Some(*r),
-            Answer::Fault => None,
-        },
+        Some(recorded) => {
+            // Capability honesty is per session (#650): a recorded
+            // `transfer`-member leg never resends to a session that
+            // does not declare `chunked_collect`. The reconcile
+            // replay stage skips such legs first; this arm is the
+            // bounded fault the skip owes, and the gate for any leg
+            // the replay fan-out cap left unreached.
+            if required_transfer_capability(recorded) == Some(CHUNKED_COLLECT_CAPABILITY)
+                && !transport
+                    .capabilities()
+                    .iter()
+                    .any(|c| c == CHUNKED_COLLECT_CAPABILITY)
+            {
+                count_fault(
+                    store,
+                    config,
+                    request_id,
+                    &prior,
+                    &policy,
+                    max_faults,
+                    RemoteFenceClass::Unanswerable,
+                    "collect transfer legs require the chunked_collect capability",
+                    now_unix_seconds,
+                    &mut local_report,
+                )?;
+                return Ok(false);
+            }
+            match issue_or_replay(store, transport, recorded)? {
+                Answer::Receipt(r) => Some(*r),
+                Answer::Fault => None,
+            }
+        }
         // Mint the collect — deterministic ordinal over the recorded
         // attempts; a fresh id only once every recorded collect is
         // receipted.
         None => {
+            // A series already carrying §6 transfer legs is a pull in
+            // flight halted with every leg receipted — an `unknown`
+            // answer or a bounded fault. Resuming the walk is the
+            // journaled store's whole purpose: a bare mint here would
+            // answer `incomplete` over the same over-bound collection
+            // and the walk would read that stray receipt as a leg's
+            // answer, sealing `limit_exceeded` over a collection the
+            // endpoint still serves (#650).
+            if collect_transfer_in_flight(&ops) {
+                return drive_collect_transfer(
+                    store,
+                    config,
+                    transport,
+                    env,
+                    fields,
+                    &request,
+                    &invocation,
+                    &terminal,
+                    &policy,
+                    max_faults,
+                    now_unix_seconds,
+                    &mut local_report,
+                );
+            }
             let ordinal = count_kind(&ops, OperationKind::Collect);
             let mut payload = deadline_payload(fields, now_unix_seconds);
             payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
@@ -1155,6 +1953,16 @@ fn drive_collection(
         )?;
         return Ok(false);
     };
+    {
+        let remote: &dyn RemoteStore = store;
+        crate::remote_reconcile::record_receipt_lifecycle(
+            remote,
+            &request,
+            &fields.invocation_id,
+            &receipt,
+            now_unix_seconds,
+        );
+    }
     let status = receipt
         .result
         .get("status")
@@ -1177,6 +1985,30 @@ fn drive_collection(
             &mut local_report,
         ),
         "incomplete" => {
+            // An over-budget collection is only undeliverable inline:
+            // an endpoint advertising `chunked_collect` serves it over
+            // the §6 pull (#650) instead of sealing the refusal.
+            if receipt_reason(Some(&receipt)) == "limit_exceeded"
+                && transport
+                    .capabilities()
+                    .iter()
+                    .any(|c| c == CHUNKED_COLLECT_CAPABILITY)
+            {
+                return drive_collect_transfer(
+                    store,
+                    config,
+                    transport,
+                    env,
+                    fields,
+                    &request,
+                    &invocation,
+                    &terminal,
+                    &policy,
+                    max_faults,
+                    now_unix_seconds,
+                    &mut local_report,
+                );
+            }
             // The endpoint's reason is part of the closed invalid
             // vocabulary: a produced-but-undeliverable collection is
             // `limit_exceeded` — the same token `collect_remote`
@@ -1185,7 +2017,8 @@ fn drive_collection(
             // wire reason records the closed default; the
             // classification matches what a repair pass re-derives
             // from the sealed row.
-            let reason = match receipt_reason(Some(&receipt)).as_str() {
+            let wire_reason = receipt_reason(Some(&receipt));
+            let reason = match wire_reason.as_str() {
                 "limit_exceeded" => "limit_exceeded",
                 _ => "collection_incomplete",
             };
@@ -1211,12 +2044,49 @@ fn drive_collection(
                 &invocation,
                 classification,
                 None,
+                // The endpoint's own wire reason survives the closed
+                // vocabulary fold — `absent` would drop it otherwise.
+                crate::report_v2::bounded_detail_text(&wire_reason),
                 None,
+                None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
         }
+        // A `pending` receipt can only come from a transfer leg —
+        // recorded declare/chunk ops replayed or issued this pass.
+        // The walk resumes from the recorded series.
+        "pending" => drive_collect_transfer(
+            store,
+            config,
+            transport,
+            env,
+            fields,
+            &request,
+            &invocation,
+            &terminal,
+            &policy,
+            max_faults,
+            now_unix_seconds,
+            &mut local_report,
+        ),
         "invalid" => {
+            // A resent leg answered `invalid` under `conflicting_replay`
+            // names durable divergence — the same fence the walk's
+            // refusal arm gives, never a terminal seal (#650).
+            if fence_conflicting_collect(
+                store,
+                config,
+                request_id,
+                "collect leg answered conflicting_replay",
+                &receipt,
+                now_unix_seconds,
+                &mut local_report,
+            )? {
+                return Ok(false);
+            }
             record_terminal_collection(
                 store,
                 fields,
@@ -1236,36 +2106,38 @@ fn drive_collection(
                 },
                 None,
                 None,
+                None,
+                None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
         }
         "refused" => {
-            let reason = receipt_reason(Some(&receipt));
-            if reason.contains("conflicting_replay") {
-                emit_fence(
-                    store,
-                    config,
-                    request_id,
-                    RemoteFenceClass::ConflictingReplay,
-                    &format!("endpoint refused a recorded collect: {reason}"),
-                    now_unix_seconds,
-                    &mut local_report,
-                )?;
-            } else {
-                count_fault(
-                    store,
-                    config,
-                    request_id,
-                    &prior,
-                    &policy,
-                    max_faults,
-                    RemoteFenceClass::Unanswerable,
-                    &format!("collect refused: {reason}"),
-                    now_unix_seconds,
-                    &mut local_report,
-                )?;
+            if fence_conflicting_collect(
+                store,
+                config,
+                request_id,
+                "endpoint refused a recorded collect",
+                &receipt,
+                now_unix_seconds,
+                &mut local_report,
+            )? {
+                return Ok(false);
             }
+            count_fault(
+                store,
+                config,
+                request_id,
+                &prior,
+                &policy,
+                max_faults,
+                RemoteFenceClass::Unanswerable,
+                &format!("collect refused: {}", receipt_reason(Some(&receipt))),
+                now_unix_seconds,
+                &mut local_report,
+            )?;
             Ok(false)
         }
         _ => {
@@ -1284,6 +2156,49 @@ fn drive_collection(
             Ok(false)
         }
     }
+}
+
+/// True when the recorded `collect` series already carries a §6
+/// transfer leg (#650) — a pull in flight the next pass must resume
+/// from the journaled store and the receipted series, never re-enter
+/// through the bare inline form. The leg membership lives in the
+/// recorded command's own `transfer` member, so a replayed ledger
+/// alone decides it.
+fn collect_transfer_in_flight(ops: &[ExecutorOperation]) -> bool {
+    ops.iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .filter_map(|o| ExecutorCommandV1::parse(&o.command_body).ok())
+        .any(|c| c.payload.get("transfer").is_some())
+}
+
+/// The `conflicting_replay` verdict — wherever a collect answer
+/// carries it — names durable divergence, never an undeliverable
+/// collection: fence the request instead of sealing or faulting.
+/// `true` when the fence stands.
+#[allow(clippy::too_many_arguments)]
+fn fence_conflicting_collect(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    request_id: &str,
+    context: &str,
+    receipt: &ExecutorReceiptV1,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<bool, ExecError> {
+    let reason = receipt_reason(Some(receipt));
+    if !reason.contains("conflicting_replay") {
+        return Ok(false);
+    }
+    emit_fence(
+        store,
+        config,
+        request_id,
+        RemoteFenceClass::ConflictingReplay,
+        &format!("{context}: {reason}"),
+        now_unix_seconds,
+        report,
+    )?;
+    Ok(true)
 }
 
 /// The recorded `collect` receipt that committed this durable row —
@@ -1311,6 +2226,933 @@ fn collect_receipt_for(
         })
 }
 
+/// The `transfer.phase` a recorded collect leg carries (#650) —
+/// `None` for the bare inline form or an unparseable record: neither
+/// is a walk answer, so the series drain steps over both.
+fn collect_leg_phase(recorded: &ExecutorOperation) -> Option<String> {
+    ExecutorCommandV1::parse(&recorded.command_body)
+        .ok()?
+        .payload
+        .get("transfer")?
+        .get("phase")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Mint one collect transfer leg at the recorded series' end —
+/// persist-before-send — and issue it (contract §6, #650). `None`
+/// on a transport fault leaves the recorded op unreceipted for the
+/// next pass's verbatim resend.
+fn mint_collect_leg(
+    store: &impl Store,
+    transport: &mut dyn RemoteTransport,
+    fields: &ExecutorBindingFields,
+    request: &InvocationRequest,
+    series: &mut Vec<ExecutorOperation>,
+    payload: &Value,
+    now_unix_seconds: i64,
+) -> Result<Option<ExecutorReceiptV1>, ExecError> {
+    let command = mint_command(
+        fields,
+        OperationKind::Collect,
+        series.len(),
+        payload.clone(),
+    )?;
+    if command
+        .to_canonical_bytes()
+        .map_err(|e| ExecError::Fault(format!("collect command: {e}")))?
+        .len() as u64
+        > workloop_core::executor::MAX_COMMAND_BYTES
+    {
+        return Err(ExecError::Fault(format!(
+            "collect op {} exceeds the {}-byte command bound",
+            series.len() + 1,
+            workloop_core::executor::MAX_COMMAND_BYTES
+        )));
+    }
+    let op = ExecutorOperation::new(&command)
+        .map_err(|e| ExecError::Fault(format!("collect command cannot seal: {e}")))?;
+    series.push(op.clone());
+    let receipt = record_and_issue(store, transport, op)?;
+    if let Some(receipt) = &receipt {
+        let remote: &dyn RemoteStore = store;
+        crate::remote_reconcile::record_receipt_lifecycle(
+            remote,
+            request,
+            &fields.invocation_id,
+            receipt,
+            now_unix_seconds,
+        );
+    }
+    Ok(receipt)
+}
+
+/// Seal the durable `invalid{limit_exceeded}` row and resolve the
+/// report slot — the terminal disposition every over-bound signal
+/// the collect pull can observe converges on (#650): an endpoint
+/// declaring an extent past the output bound, a staged extent that
+/// crosses it mid-pull, or the bare `incomplete` a non-capable
+/// endpoint answered.
+#[allow(clippy::too_many_arguments)]
+fn seal_collect_limit_exceeded(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    fields: &ExecutorBindingFields,
+    invocation: &Invocation,
+    request: &InvocationRequest,
+    terminal: &ExecutorReceiptV1,
+    now_unix_seconds: i64,
+) -> Result<(), ExecError> {
+    record_terminal_collection(
+        store,
+        fields,
+        &fields.request_id,
+        invocation,
+        terminal,
+        "limit_exceeded",
+        now_unix_seconds,
+    )?;
+    emit_remote_report(
+        store,
+        config,
+        request,
+        invocation,
+        ReportClassification::Invalid {
+            reasons: vec!["limit_exceeded".into()],
+        },
+        None,
+        None,
+        None,
+        None,
+        vec![],
+        vec![],
+        now_unix_seconds,
+    )?;
+    Ok(())
+}
+
+/// The non-serving answer a collect transfer leg can give, mapped to
+/// the collection drive's terminal/fault vocabulary — the same
+/// disposition the inline collect's status match gives: `incomplete`
+/// and `invalid` seal the durable terminal row and resolve the
+/// report slot; a conflicting replay fences; everything else counts
+/// against the bounded fault budget.
+#[allow(clippy::too_many_arguments)]
+fn collect_transfer_refusal(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    request: &InvocationRequest,
+    invocation: &Invocation,
+    fields: &ExecutorBindingFields,
+    terminal: &ExecutorReceiptV1,
+    prior: &Option<ExecutorReconcile>,
+    policy: &workloop_core::domain::WorkPolicy,
+    max_faults: u32,
+    receipt: &ExecutorReceiptV1,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<bool, ExecError> {
+    let request_id = &fields.request_id;
+    match receipt
+        .result
+        .get("status")
+        .and_then(|s| s.as_str())
+        .unwrap_or("unknown")
+    {
+        "incomplete" => {
+            let wire_reason = receipt_reason(Some(receipt));
+            let reason = match wire_reason.as_str() {
+                "limit_exceeded" => "limit_exceeded",
+                _ => "collection_incomplete",
+            };
+            record_terminal_collection(
+                store,
+                fields,
+                request_id,
+                invocation,
+                terminal,
+                reason,
+                now_unix_seconds,
+            )?;
+            let classification = match reason {
+                "collection_incomplete" => ReportClassification::Absent,
+                other => ReportClassification::Invalid {
+                    reasons: vec![other.to_string()],
+                },
+            };
+            emit_remote_report(
+                store,
+                config,
+                request,
+                invocation,
+                classification,
+                None,
+                // The endpoint's own wire reason survives the closed
+                // vocabulary fold — `absent` would drop it otherwise.
+                crate::report_v2::bounded_detail_text(&wire_reason),
+                None,
+                None,
+                vec![],
+                vec![],
+                now_unix_seconds,
+            )?;
+            Ok(true)
+        }
+        "invalid" => {
+            // `conflicting_replay` under `invalid` is the endpoint's
+            // verdict for a foreign transfer/collection id or a
+            // finalize manifest that does not re-derive — durable
+            // state divergence, the same fence class the `refused`
+            // arm names; only a plain `invalid` seals the row.
+            if fence_conflicting_collect(
+                store,
+                config,
+                request_id,
+                "collect leg answered conflicting_replay",
+                receipt,
+                now_unix_seconds,
+                report,
+            )? {
+                return Ok(false);
+            }
+            record_terminal_collection(
+                store,
+                fields,
+                request_id,
+                invocation,
+                terminal,
+                "collection_invalid",
+                now_unix_seconds,
+            )?;
+            emit_remote_report(
+                store,
+                config,
+                request,
+                invocation,
+                ReportClassification::Invalid {
+                    reasons: vec!["collection_invalid".into()],
+                },
+                None,
+                None,
+                None,
+                None,
+                vec![],
+                vec![],
+                now_unix_seconds,
+            )?;
+            Ok(true)
+        }
+        "refused" => {
+            if fence_conflicting_collect(
+                store,
+                config,
+                request_id,
+                "endpoint refused a recorded collect",
+                receipt,
+                now_unix_seconds,
+                report,
+            )? {
+                return Ok(false);
+            }
+            count_fault(
+                store,
+                config,
+                request_id,
+                prior,
+                policy,
+                max_faults,
+                RemoteFenceClass::Unanswerable,
+                &format!("collect refused: {}", receipt_reason(Some(receipt))),
+                now_unix_seconds,
+                report,
+            )?;
+            Ok(false)
+        }
+        other => {
+            count_fault(
+                store,
+                config,
+                request_id,
+                prior,
+                policy,
+                max_faults,
+                RemoteFenceClass::Unanswerable,
+                &format!("collect answered {other}"),
+                now_unix_seconds,
+                report,
+            )?;
+            Ok(false)
+        }
+    }
+}
+
+/// The §6 chunked-output sequence a `limit_exceeded` inline collect
+/// falls back to when the endpoint advertises `chunked_collect`
+/// (#650): the endpoint is the transfer's sender — a `declare` leg
+/// commits the durable collection and names the manifest its
+/// retained bodies serve under, one `chunk` leg per journaled
+/// segment pulls a bounded slice into the coordinator's
+/// `TransferStore`, and a `finalize` leg seals the collection once
+/// the reported manifest re-derives byte-identically. Every leg is a
+/// recorded `collect` of this request, so a resume re-walks the
+/// receipted series verbatim and the journaled store position
+/// decides what is still owed.
+#[allow(clippy::too_many_arguments)]
+fn drive_collect_transfer(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    transport: &mut dyn RemoteTransport,
+    env: &RemoteSweepEnv<'_>,
+    fields: &ExecutorBindingFields,
+    request: &InvocationRequest,
+    invocation: &Invocation,
+    terminal: &ExecutorReceiptV1,
+    policy: &workloop_core::domain::WorkPolicy,
+    max_faults: u32,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<bool, ExecError> {
+    let request_id = fields.request_id.clone();
+    let prior = store.transact(|tx| tx.executor_reconcile(&request_id))?;
+    // Capability honesty is per session, not per series (#650): a
+    // session that does not declare `chunked_collect` gets no
+    // `transfer` member — no fresh mint, no recorded resend — even
+    // when the recorded pull began under a session that declared it.
+    // A `pending` answer that reaches here on such a session is out
+    // of vocabulary either way: count the bounded fault.
+    if !transport
+        .capabilities()
+        .iter()
+        .any(|c| c == CHUNKED_COLLECT_CAPABILITY)
+    {
+        count_fault(
+            store,
+            config,
+            &request_id,
+            &prior,
+            policy,
+            max_faults,
+            RemoteFenceClass::Unanswerable,
+            "collect transfer legs require the chunked_collect capability",
+            now_unix_seconds,
+            report,
+        )?;
+        return Ok(false);
+    }
+    let store_root = env
+        .scratch_root
+        .join("remote-collect-transfer")
+        .join(crate::isolation::sanitize_key(&request_id));
+    let transfers = crate::remote_transfer::TransferStore::new(store_root);
+    let bound = crate::remote_transfer::TransferBound::output(&fields.limits);
+    let mut series: Vec<ExecutorOperation> = store
+        .transact(|tx| tx.executor_operations_for_request(&request_id))?
+        .into_iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .collect();
+    let faulted = |report: &mut ReconcileReport, detail: String| {
+        count_fault(
+            store,
+            config,
+            &request_id,
+            &prior,
+            policy,
+            max_faults,
+            RemoteFenceClass::TransportExhausted,
+            &detail,
+            now_unix_seconds,
+            report,
+        )
+    };
+
+    // --- recorded series drain --------------------------------------
+    // Position 0 is the bare inline collect the caller consumed —
+    // transfer legs occupy positions 1.. in the order earlier passes
+    // minted them, and each answers where it stands: a receipted leg
+    // replays its durable receipt verbatim, an unreceipted one resends
+    // the recorded bytes, a recorded `unknown` is skipped as unproven
+    // (its retry mints fresh below), and an op carrying no `transfer`
+    // member is never a walk answer. The journaled store — not the
+    // series position — decides what the pull still owes, so a resume
+    // over an accepted prefix neither re-serves nor mis-reads the
+    // recorded legs (#650).
+    let mut declared: Option<(ExecutorTransferV1, BTreeMap<String, u64>)> = None;
+    // Wire issuances this pass — resends and fresh mints alike count
+    // against the shared session (see MAX_COLLECT_OPS_PER_PASS).
+    let mut issued = 0usize;
+    let mut cursor = 1usize;
+    while let Some(recorded) = series.get(cursor) {
+        cursor += 1;
+        let Some(phase) = collect_leg_phase(recorded) else {
+            continue;
+        };
+        let receipt = match &recorded.receipt_body {
+            Some(body) => {
+                let receipt = ExecutorReceiptV1::parse(body).map_err(|e| {
+                    ExecError::Fault(format!(
+                        "recorded receipt {}/{} unparseable: {e}",
+                        recorded.request_id, recorded.operation_id
+                    ))
+                })?;
+                {
+                    let remote: &dyn RemoteStore = store;
+                    crate::remote_reconcile::record_receipt_lifecycle(
+                        remote,
+                        request,
+                        &fields.invocation_id,
+                        &receipt,
+                        now_unix_seconds,
+                    );
+                }
+                if receipt.result.get("status").and_then(|s| s.as_str()) == Some("unknown") {
+                    // A recorded `unknown` proves nothing — the leg's
+                    // retry mints fresh once the drain ends.
+                    continue;
+                }
+                receipt
+            }
+            None => {
+                if issued == MAX_COLLECT_OPS_PER_PASS {
+                    return Ok(false);
+                }
+                issued += 1;
+                match issue_or_replay(store, transport, recorded)? {
+                    Answer::Receipt(receipt) => {
+                        let remote: &dyn RemoteStore = store;
+                        crate::remote_reconcile::record_receipt_lifecycle(
+                            remote,
+                            request,
+                            &fields.invocation_id,
+                            &receipt,
+                            now_unix_seconds,
+                        );
+                        *receipt
+                    }
+                    Answer::Fault => {
+                        faulted(
+                            report,
+                            format!(
+                                "transport fault reissuing collect leg {}",
+                                recorded.operation_id
+                            ),
+                        )?;
+                        return Ok(false);
+                    }
+                }
+            }
+        };
+        let status = || {
+            receipt
+                .result
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("unknown")
+        };
+        match phase.as_str() {
+            "declare" => {
+                if status() != "pending" {
+                    return collect_transfer_refusal(
+                        store,
+                        config,
+                        request,
+                        invocation,
+                        fields,
+                        terminal,
+                        &prior,
+                        policy,
+                        max_faults,
+                        &receipt,
+                        now_unix_seconds,
+                        report,
+                    );
+                }
+                let parsed = receipt
+                    .result
+                    .get("manifest")
+                    .and_then(|m| serde_json::to_vec(m).ok())
+                    .and_then(|raw| ExecutorTransferV1::parse(&raw).ok());
+                let Some(manifest) = parsed else {
+                    faulted(
+                        report,
+                        "declare receipt carries no parseable manifest".into(),
+                    )?;
+                    return Ok(false);
+                };
+                match transfers.declare(&manifest, &bound) {
+                    Ok(progress) => {
+                        declared = Some((manifest, progress.into_iter().collect()));
+                    }
+                    Err(crate::remote_transfer::TransferError::ConflictingReplay { detail }) => {
+                        emit_fence(
+                            store,
+                            config,
+                            &request_id,
+                            RemoteFenceClass::ConflictingReplay,
+                            &format!("collection transfer conflicts: {detail}"),
+                            now_unix_seconds,
+                            report,
+                        )?;
+                        return Ok(false);
+                    }
+                    Err(crate::remote_transfer::TransferError::LimitExceeded { .. }) => {
+                        seal_collect_limit_exceeded(
+                            store,
+                            config,
+                            fields,
+                            invocation,
+                            request,
+                            terminal,
+                            now_unix_seconds,
+                        )?;
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        faulted(report, format!("collection transfer declare: {e}"))?;
+                        return Ok(false);
+                    }
+                }
+            }
+            "chunk" => {
+                if status() != "pending" {
+                    return collect_transfer_refusal(
+                        store,
+                        config,
+                        request,
+                        invocation,
+                        fields,
+                        terminal,
+                        &prior,
+                        policy,
+                        max_faults,
+                        &receipt,
+                        now_unix_seconds,
+                        report,
+                    );
+                }
+                let Some((manifest, progress)) = declared.as_mut() else {
+                    faulted(report, "recorded chunk leg precedes its declare".into())?;
+                    return Ok(false);
+                };
+                let chunk = receipt
+                    .result
+                    .get("chunk")
+                    .and_then(|c| serde_json::to_vec(c).ok())
+                    .and_then(|raw| ExecutorChunkV1::parse(&raw).ok());
+                let body = receipt
+                    .result
+                    .get("data_b64")
+                    .and_then(|d| d.as_str())
+                    .and_then(|s| base64_decode(s).ok());
+                let (Some(chunk), Some(body)) = (chunk, body) else {
+                    faulted(
+                        report,
+                        "chunk receipt carries no parseable header or body".into(),
+                    )?;
+                    return Ok(false);
+                };
+                // The recorded leg's own slice — the journal, not the
+                // position, is the resume truth: the receipt's bytes
+                // re-verify against the staged range (`Replayed`) or
+                // diverge into `ConflictingReplay`.
+                match transfers.accept_chunk(manifest, &bound, &chunk, &body) {
+                    Ok(crate::remote_transfer::ChunkOutcome::Accepted { next_offset })
+                    | Ok(crate::remote_transfer::ChunkOutcome::Replayed { next_offset })
+                    | Err(crate::remote_transfer::TransferError::OutOfOrder { next_offset }) => {
+                        progress.insert(chunk.item_id.clone(), next_offset);
+                    }
+                    Err(crate::remote_transfer::TransferError::ConflictingReplay { detail }) => {
+                        emit_fence(
+                            store,
+                            config,
+                            &request_id,
+                            RemoteFenceClass::ConflictingReplay,
+                            &format!("collection chunk conflicts: {detail}"),
+                            now_unix_seconds,
+                            report,
+                        )?;
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        // A served slice violating its own declared
+                        // manifest (LimitExceeded), a body failing its
+                        // declared digest, or any other store refusal
+                        // is the wire's unproven outcome — bounded
+                        // like a fault, never a terminal verdict.
+                        faulted(report, format!("collection chunk refused: {e}"))?;
+                        return Ok(false);
+                    }
+                }
+            }
+            "finalize" => {
+                if status() == "collected" {
+                    return collect_items(
+                        store,
+                        config,
+                        transport,
+                        env,
+                        fields,
+                        &receipt,
+                        request,
+                        invocation,
+                        terminal,
+                        policy,
+                        max_faults,
+                        now_unix_seconds,
+                        report,
+                    );
+                }
+                return collect_transfer_refusal(
+                    store,
+                    config,
+                    request,
+                    invocation,
+                    fields,
+                    terminal,
+                    &prior,
+                    policy,
+                    max_faults,
+                    &receipt,
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            // A phase outside declare|chunk|finalize is never a walk
+            // answer — the drain steps over it.
+            _ => continue,
+        }
+    }
+
+    // --- declare -------------------------------------------------
+    // The drain ends with either the declared manifest or nothing —
+    // no recorded declare means the pull never started, so it mints
+    // here at the series end.
+    let (manifest, mut progress) = match declared {
+        Some(declared) => declared,
+        None => {
+            if issued == MAX_COLLECT_OPS_PER_PASS {
+                return Ok(false);
+            }
+            let mut payload = deadline_payload(fields, now_unix_seconds);
+            payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
+            payload["transfer"] = json!({"phase": "declare"});
+            issued += 1;
+            let Some(receipt) = mint_collect_leg(
+                store,
+                transport,
+                fields,
+                request,
+                &mut series,
+                &payload,
+                now_unix_seconds,
+            )?
+            else {
+                faulted(report, "transport fault issuing collect declare".into())?;
+                return Ok(false);
+            };
+            let status = receipt
+                .result
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("unknown");
+            if status != "pending" {
+                return collect_transfer_refusal(
+                    store,
+                    config,
+                    request,
+                    invocation,
+                    fields,
+                    terminal,
+                    &prior,
+                    policy,
+                    max_faults,
+                    &receipt,
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            let parsed = receipt
+                .result
+                .get("manifest")
+                .and_then(|m| serde_json::to_vec(m).ok())
+                .and_then(|raw| ExecutorTransferV1::parse(&raw).ok());
+            let Some(manifest) = parsed else {
+                faulted(
+                    report,
+                    "declare receipt carries no parseable manifest".into(),
+                )?;
+                return Ok(false);
+            };
+            match transfers.declare(&manifest, &bound) {
+                Ok(progress) => (manifest, progress.into_iter().collect()),
+                Err(crate::remote_transfer::TransferError::ConflictingReplay { detail }) => {
+                    emit_fence(
+                        store,
+                        config,
+                        &request_id,
+                        RemoteFenceClass::ConflictingReplay,
+                        &format!("collection transfer conflicts: {detail}"),
+                        now_unix_seconds,
+                        report,
+                    )?;
+                    return Ok(false);
+                }
+                Err(crate::remote_transfer::TransferError::LimitExceeded { .. }) => {
+                    seal_collect_limit_exceeded(
+                        store,
+                        config,
+                        fields,
+                        invocation,
+                        request,
+                        terminal,
+                        now_unix_seconds,
+                    )?;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    faulted(report, format!("collection transfer declare: {e}"))?;
+                    return Ok(false);
+                }
+            }
+        }
+    };
+
+    // --- chunks ----------------------------------------------------
+    // The series is drained: every leg minted below is a fresh op at
+    // the end, and the journal is authoritative for what is owed.
+    for item in &manifest.items {
+        loop {
+            let staged = progress.get(&item.item_id).copied().unwrap_or(0);
+            if staged >= item.bytes {
+                break;
+            }
+            let want = (item.bytes - staged).min(manifest.chunk_size);
+            if issued == MAX_COLLECT_OPS_PER_PASS {
+                return Ok(false);
+            }
+            let mut payload = deadline_payload(fields, now_unix_seconds);
+            payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
+            payload["transfer"] = json!({
+                "phase": "chunk",
+                "transfer_id": manifest.transfer_id,
+                "collection_id": manifest.collection_id,
+                "item_id": item.item_id,
+                "offset": staged,
+                "bytes": want,
+            });
+            issued += 1;
+            let Some(receipt) = mint_collect_leg(
+                store,
+                transport,
+                fields,
+                request,
+                &mut series,
+                &payload,
+                now_unix_seconds,
+            )?
+            else {
+                faulted(report, "transport fault issuing collect chunk".into())?;
+                return Ok(false);
+            };
+            let status = receipt
+                .result
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("unknown");
+            if status != "pending" {
+                return collect_transfer_refusal(
+                    store,
+                    config,
+                    request,
+                    invocation,
+                    fields,
+                    terminal,
+                    &prior,
+                    policy,
+                    max_faults,
+                    &receipt,
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            // The served header is authoritative: it must name the
+            // slice this leg requested — any other answer is the
+            // wire's unproven outcome, bounded like a fault.
+            let chunk = receipt
+                .result
+                .get("chunk")
+                .and_then(|c| serde_json::to_vec(c).ok())
+                .and_then(|raw| ExecutorChunkV1::parse(&raw).ok());
+            let body = receipt
+                .result
+                .get("data_b64")
+                .and_then(|d| d.as_str())
+                .and_then(|s| base64_decode(s).ok());
+            let (Some(chunk), Some(body)) = (chunk, body) else {
+                faulted(
+                    report,
+                    "chunk receipt carries no parseable header or body".into(),
+                )?;
+                return Ok(false);
+            };
+            if chunk.item_id != item.item_id || chunk.offset != staged {
+                faulted(
+                    report,
+                    format!(
+                        "chunk receipt serves {:?}@{}, requested {:?}@{staged}",
+                        chunk.item_id, chunk.offset, item.item_id
+                    ),
+                )?;
+                return Ok(false);
+            }
+            match transfers.accept_chunk(&manifest, &bound, &chunk, &body) {
+                Ok(crate::remote_transfer::ChunkOutcome::Accepted { next_offset })
+                | Ok(crate::remote_transfer::ChunkOutcome::Replayed { next_offset }) => {
+                    progress.insert(chunk.item_id.clone(), next_offset);
+                }
+                Err(crate::remote_transfer::TransferError::OutOfOrder { next_offset }) => {
+                    progress.insert(chunk.item_id.clone(), next_offset);
+                }
+                Err(crate::remote_transfer::TransferError::ConflictingReplay { detail }) => {
+                    emit_fence(
+                        store,
+                        config,
+                        &request_id,
+                        RemoteFenceClass::ConflictingReplay,
+                        &format!("collection chunk conflicts: {detail}"),
+                        now_unix_seconds,
+                        report,
+                    )?;
+                    return Ok(false);
+                }
+                Err(e) => {
+                    // A served slice violating its own declared
+                    // manifest (LimitExceeded), a body failing its
+                    // declared digest, or any other store refusal is
+                    // the wire's unproven outcome — bounded like a
+                    // fault, never a terminal verdict.
+                    faulted(report, format!("collection chunk refused: {e}"))?;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    // --- finalize ---------------------------------------------------
+    // Local verification runs before the sealing op: every declared
+    // item must be whole and re-digest to the manifest — a staged set
+    // that fails its declared digest can never become the durable
+    // collection, so it seals `invalid`, never `collected`.
+    match transfers.finalize(&manifest) {
+        Ok(_) => {}
+        Err(crate::remote_transfer::TransferError::ConflictingReplay { detail }) => {
+            emit_fence(
+                store,
+                config,
+                &request_id,
+                RemoteFenceClass::ConflictingReplay,
+                &format!("collection transfer finalize conflicts: {detail}"),
+                now_unix_seconds,
+                report,
+            )?;
+            return Ok(false);
+        }
+        Err(crate::remote_transfer::TransferError::DigestMismatch { detail }) => {
+            record_terminal_collection(
+                store,
+                fields,
+                &request_id,
+                invocation,
+                terminal,
+                "collection_invalid",
+                now_unix_seconds,
+            )?;
+            emit_remote_report(
+                store,
+                config,
+                request,
+                invocation,
+                ReportClassification::Invalid {
+                    reasons: vec!["collection_invalid".into()],
+                },
+                None,
+                // The finalize's digest-mismatch detail is adapter
+                // diagnostic that otherwise survives nowhere.
+                crate::report_v2::bounded_detail_text(&detail),
+                None,
+                None,
+                vec![],
+                vec![],
+                now_unix_seconds,
+            )?;
+            return Ok(true);
+        }
+        Err(e) => {
+            faulted(report, format!("collection transfer finalize: {e}"))?;
+            return Ok(false);
+        }
+    }
+    if issued == MAX_COLLECT_OPS_PER_PASS {
+        return Ok(false);
+    }
+    let manifest_json = serde_json::to_value(&manifest)
+        .map_err(|e| ExecError::Fault(format!("transfer manifest cannot serialize: {e}")))?;
+    let mut payload = deadline_payload(fields, now_unix_seconds);
+    payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
+    payload["transfer"] = json!({
+        "phase": "finalize",
+        "manifest": manifest_json,
+    });
+    let Some(receipt) = mint_collect_leg(
+        store,
+        transport,
+        fields,
+        request,
+        &mut series,
+        &payload,
+        now_unix_seconds,
+    )?
+    else {
+        faulted(report, "transport fault issuing collect finalize".into())?;
+        return Ok(false);
+    };
+    let status = receipt
+        .result
+        .get("status")
+        .and_then(|s| s.as_str())
+        .unwrap_or("unknown");
+    match status {
+        "collected" => collect_items(
+            store,
+            config,
+            transport,
+            env,
+            fields,
+            &receipt,
+            request,
+            invocation,
+            terminal,
+            policy,
+            max_faults,
+            now_unix_seconds,
+            report,
+        ),
+        _ => collect_transfer_refusal(
+            store,
+            config,
+            request,
+            invocation,
+            fields,
+            terminal,
+            &prior,
+            policy,
+            max_faults,
+            &receipt,
+            now_unix_seconds,
+            report,
+        ),
+    }
+}
+
 /// The `collected` branch: materialize the receipt's inline items
 /// into the canonical transfer layout, run the durable collection
 /// commit, emit the `WorkerReport` fact, then drive `acknowledge`.
@@ -1331,6 +3173,16 @@ fn collect_items(
     report: &mut ReconcileReport,
 ) -> Result<bool, ExecError> {
     let request_id = &fields.request_id;
+    {
+        let remote: &dyn RemoteStore = store;
+        crate::remote_reconcile::record_receipt_lifecycle(
+            remote,
+            request,
+            &fields.invocation_id,
+            receipt,
+            now_unix_seconds,
+        );
+    }
     let wire = store
         .transact(|tx| tx.worker_request_body(request_id))?
         .and_then(|b| WorkerRequestV2::parse(&b.canonical_body).ok())
@@ -1340,54 +3192,75 @@ fn collect_items(
         .scratch_root
         .join("remote-collect")
         .join(crate::isolation::sanitize_key(request_id));
-    let materialized =
-        match materialize_receipt_items(&transfer_dir, &fields.limits, request_id, receipt) {
-            Ok(m) => m,
-            Err(MaterializeRefusal::Invalid(reason)) => {
-                record_terminal_collection(
-                    store,
-                    fields,
-                    request_id,
-                    invocation,
-                    terminal,
-                    reason,
-                    now_unix_seconds,
-                )?;
-                emit_remote_report(
-                    store,
-                    config,
-                    request,
-                    invocation,
-                    ReportClassification::Invalid {
-                        reasons: vec![reason.to_string()],
-                    },
-                    None,
-                    None,
-                    now_unix_seconds,
-                )?;
-                return Ok(true);
-            }
-            // A staging io fault or a failed local digest is
-            // coordinator-side infrastructure — the same bounded
-            // retryable fault a `collect_remote` fault counts —
-            // never durable terminal evidence an honest retry would
-            // have to overwrite.
-            Err(MaterializeRefusal::Fault(detail)) => {
-                count_fault(
-                    store,
-                    config,
-                    request_id,
-                    &store.transact(|tx| tx.executor_reconcile(request_id))?,
-                    policy,
-                    max_faults,
-                    RemoteFenceClass::Unanswerable,
-                    &format!("collection materialization failed: {detail}"),
-                    now_unix_seconds,
-                    report,
-                )?;
-                return Ok(false);
-            }
-        };
+    // A `collected` receipt whose items carry no inline bodies is the
+    // chunked-pull path's `finalize` seal (#650) — the bodies live in
+    // the coordinator's transfer store, materialized under the same
+    // canonical layout the inline arm stages.
+    let transfer_store_root = env
+        .scratch_root
+        .join("remote-collect-transfer")
+        .join(crate::isolation::sanitize_key(request_id));
+    let materialized = match if receipt_is_transfer(receipt) {
+        materialize_transfer_items(
+            &transfer_dir,
+            &transfer_store_root,
+            &fields.limits,
+            request_id,
+            receipt,
+        )
+    } else {
+        materialize_receipt_items(&transfer_dir, &fields.limits, request_id, receipt)
+    } {
+        Ok(m) => m,
+        Err(MaterializeRefusal::Invalid(reason)) => {
+            record_terminal_collection(
+                store,
+                fields,
+                request_id,
+                invocation,
+                terminal,
+                reason,
+                now_unix_seconds,
+            )?;
+            emit_remote_report(
+                store,
+                config,
+                request,
+                invocation,
+                ReportClassification::Invalid {
+                    reasons: vec![reason.to_string()],
+                },
+                None,
+                crate::report_v2::bounded_detail_text(reason),
+                None,
+                None,
+                vec![],
+                vec![],
+                now_unix_seconds,
+            )?;
+            return Ok(true);
+        }
+        // A staging io fault or a failed local digest is
+        // coordinator-side infrastructure — the same bounded
+        // retryable fault a `collect_remote` fault counts —
+        // never durable terminal evidence an honest retry would
+        // have to overwrite.
+        Err(MaterializeRefusal::Fault(detail)) => {
+            count_fault(
+                store,
+                config,
+                request_id,
+                &store.transact(|tx| tx.executor_reconcile(request_id))?,
+                policy,
+                max_faults,
+                RemoteFenceClass::Unanswerable,
+                &format!("collection materialization failed: {detail}"),
+                now_unix_seconds,
+                report,
+            )?;
+            return Ok(false);
+        }
+    };
 
     let Some(bodies) = env.bodies else {
         count_fault(
@@ -1461,12 +3334,18 @@ fn collect_items(
     // never rides in as Present evidence over a row the contract
     // calls terminal-invalid.
     if collected.collection.state == ExecutorCollectionState::Invalid {
+        let member_dir = crate::remote_transfer::TransferStore::new(transfer_store_root)
+            .completed(&output_transfer_id(request_id));
         emit_terminal_collection_report(
             store,
             config,
             request,
             invocation,
             &collected.collection,
+            &wire,
+            Some(bodies),
+            Some(receipt),
+            member_dir.as_deref(),
             now_unix_seconds,
             report,
         )?;
@@ -1499,16 +3378,23 @@ fn collect_items(
     // replayed durable row still carries the receipt bytes for the
     // dedup check.
     if let Some(report_body) = materialized.item_body("report") {
-        let classified = classify_report(
+        // The shared collection classify: envelope first, the
+        // approved set only for judgment statuses — a set fault
+        // records `report.unverifiable`, never an abort that wedges
+        // the remote binding's collection behind a CAS fault.
+        let mut classified = crate::assessment_v2::classify_collected_report(
+            store,
+            bodies,
+            &wire,
+            &invocation.id.0,
             report_body,
-            &ReportBinding {
-                request_id,
-                invocation_id: &invocation.id.0,
-                request_digest: &wire.request_digest,
-                role: wire.role,
-            },
-            wire.budget.max_report_bytes,
-        );
+        )?;
+        let (violated_ids, inconclusive_ids) = crate::assessment_v2::adjudicate_collected_report(
+            store,
+            bodies,
+            &wire,
+            &mut classified,
+        )?;
         let catalog = store.body_catalog();
         let truncated = report_body.len() as u64 > wire.budget.max_report_bytes;
         let kept = &report_body[..(wire.budget.max_report_bytes as usize).min(report_body.len())];
@@ -1533,14 +3419,38 @@ fn collect_items(
                 )
             })
             .transpose()?;
+        let reason_code = classified
+            .report
+            .as_ref()
+            .map(|report| report.reason.code.clone());
+        // A non-clean class carries the bounded tail of the retained
+        // log body — the endpoint's own error prose — as its
+        // diagnostic, matching the local collector (#320).
+        let detail = if crate::report_v2::classification_wants_detail(&classified.classification) {
+            materialized.item_body("log").and_then(|body| {
+                let tail = &body[body
+                    .len()
+                    .saturating_sub(crate::report_v2::DETAIL_TAIL_BYTES as usize)..];
+                crate::report_v2::bounded_detail_text(&String::from_utf8_lossy(tail))
+            })
+        } else {
+            None
+        };
+        // Member claims persist only on the verdict that adopts
+        // them — a report judged `unavailable`/`failure`/`invalid`
+        // never contributed a durable claim set (#772 review).
         emit_remote_report(
             store,
             config,
             request,
             invocation,
             classified.classification,
+            reason_code,
+            detail,
             report_evidence,
             log_evidence,
+            violated_ids,
+            inconclusive_ids,
             now_unix_seconds,
         )?;
     }
@@ -1575,7 +3485,7 @@ fn drive_acknowledge(
     fields: &ExecutorBindingFields,
     ops: &[ExecutorOperation],
     collection: &ExecutorCollection,
-    _request: &InvocationRequest,
+    request: &InvocationRequest,
     policy: &workloop_core::domain::WorkPolicy,
     max_faults: u32,
     now_unix_seconds: i64,
@@ -1624,6 +3534,16 @@ fn drive_acknowledge(
         )?;
         return Ok(false);
     };
+    {
+        let remote: &dyn RemoteStore = store;
+        crate::remote_reconcile::record_receipt_lifecycle(
+            remote,
+            request,
+            &fields.invocation_id,
+            &receipt,
+            now_unix_seconds,
+        );
+    }
     let status = receipt
         .result
         .get("status")
@@ -1745,8 +3665,12 @@ fn emit_remote_report(
     request: &InvocationRequest,
     invocation: &Invocation,
     classification: ReportClassification,
+    reason_code: Option<String>,
+    detail: Option<String>,
     report_evidence: Option<WorkerReportEvidence>,
     log_evidence: Option<WorkerReportEvidence>,
+    violated_ids: Vec<String>,
+    inconclusive_ids: Vec<String>,
     now_unix_seconds: i64,
 ) -> Result<(), ExecError> {
     let prior = store.transact(|tx| {
@@ -1771,7 +3695,12 @@ fn emit_remote_report(
         else {
             unreachable!("filtered to WorkerReport facts")
         };
-        if accepted == report_evidence && accepted_classification == classification {
+        if crate::report_v2::report_replay_matches(
+            &accepted,
+            &report_evidence,
+            &accepted_classification,
+            &classification,
+        ) {
             return Ok(());
         }
         return report_fact(
@@ -1800,8 +3729,12 @@ fn emit_remote_report(
             invocation_id: invocation.id.clone(),
             request_id: request.request_id.clone(),
             classification,
+            reason_code,
+            detail,
             report: report_evidence,
             log: log_evidence,
+            violated_ids,
+            inconclusive_ids,
         },
         format!("rec:{}:report:{}", request.request_id, marker),
         now_unix_seconds,
@@ -1848,26 +3781,52 @@ fn fence_corrupt_collection(
             reasons: vec!["collection_invalid".to_string()],
         },
         None,
+        // The fence detail is the coordinator's own diagnostic for
+        // the corrupt record — the class record keeps it bounded.
+        crate::report_v2::bounded_detail_text(detail),
         None,
+        None,
+        vec![],
+        vec![],
         now_unix_seconds,
     )
 }
 
 /// Emit the terminal `WorkerReport` classification a durable
-/// `invalid` collection resolves to — derived from the sealed row
-/// alone so the committing pass and every later repair pass emit the
+/// `invalid` collection resolves to — derived from durable state so
+/// the committing pass and every later repair pass emit the
 /// identical fact and `emit_remote_report`'s dedup replays it
-/// silently. A `collection_incomplete` row whose declared entries
-/// carried no report member is `Absent`; every other invalid reason
-/// names the closed token the row recorded. An invalid collection is
-/// never acknowledged and never produces `Present` evidence
+/// silently. A report member the sealed row declares is evidence in
+/// its own right: its bytes re-derive from the recorded `collect`
+/// receipt's verbatim items, re-verify against the entry's content
+/// digest, and must be what `collect_remote` actually retained — the
+/// catalogue row for the bounded prefix's content id marks the member
+/// evidence, so a reason sealed before any item read
+/// (`limit_exceeded`) keeps its closed class instead of classifying
+/// refused wire bytes — then classify under the request's recorded
+/// binding exactly as `collect_items` classifies a `Collected` row's.
+/// Only a worker's `failed`/`unavailable` report records its own
+/// class over the sealed row (#641); a `success`/`negative` claim can
+/// never upgrade produce the contract refused to adopt, so it falls
+/// back to the collection's closed reason.
+/// A `collection_incomplete` row that carried no report member is
+/// `Absent`; a member whose bytes cannot be re-derived or were never
+/// retained — no recorded receipt, a decoded body that fails the
+/// sealed digest, no `present` catalogue row — keeps the collection's
+/// closed reason. An invalid collection is never acknowledged and
+/// never produces `Present` evidence
 /// (`ExecutorCollectionState::Invalid`, contract §6).
+#[allow(clippy::too_many_arguments)]
 fn emit_terminal_collection_report(
     store: &impl Store,
     config: &WorkloopConfig,
     request: &InvocationRequest,
     invocation: &Invocation,
     collection: &ExecutorCollection,
+    wire: &WorkerRequestV2,
+    bodies: Option<&crate::bodies::BodyStore>,
+    receipt: Option<&ExecutorReceiptV1>,
+    member_dir: Option<&Path>,
     now_unix_seconds: i64,
     report: &mut ReconcileReport,
 ) -> Result<(), ExecError> {
@@ -1889,25 +3848,172 @@ fn emit_terminal_collection_report(
         .invalid_reason
         .clone()
         .unwrap_or_else(|| "collection_invalid".to_string());
-    let has_report = record
+    // One collection member's retained evidence re-derived from the
+    // recorded receipt — returned only when the decoded body
+    // re-verifies against the sealed entry's declared digest AND the
+    // bounded prefix the fact would reference is what `collect_remote`
+    // actually retained in the catalogue. A reason the collection
+    // sealed before any item body was read (`limit_exceeded`) retained
+    // nothing, so the receipt's bytes are refused wire data — never a
+    // classifiable claim, and a `body_id` that was never registered
+    // would dangle as reclaimed evidence for every downstream read.
+    let catalog = store.body_catalog();
+    let member_bytes = |member: &str,
+                        bound: u64|
+     -> Result<Option<(Vec<u8>, WorkerReportEvidence)>, ExecError> {
+        let Some(entry) = record
+            .entries
+            .iter()
+            .find(|e| canonical_item_id(&e.item_id) == member)
+        else {
+            return Ok(None);
+        };
+        // The body re-derives from the receipt's inline member, or —
+        // on the chunked-pull path whose receipts carry descriptors
+        // only — from the finalized transfer dir's staged body
+        // (#650): same digest verification below either way.
+        let receipt_body = receipt
+            .and_then(|r| r.result.get("items"))
+            .and_then(|items| items.as_array())
+            .and_then(|items| {
+                items.iter().find(|i| {
+                    i.get("item_id")
+                        .and_then(|v| v.as_str())
+                        .map(canonical_item_id)
+                        == Some(member)
+                })
+            })
+            .and_then(|item| item.get("data_b64"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| base64_decode(s).ok());
+        let Some(body) = receipt_body.or_else(|| {
+            member_dir.and_then(|dir| {
+                std::fs::read(crate::remote_transfer::item_path(dir, &entry.item_id)).ok()
+            })
+        }) else {
+            return Ok(None);
+        };
+        if body.len() as u64 != entry.bytes || item_content_digest(&body) != entry.content_digest {
+            return Ok(None);
+        }
+        // The retention shape `collect_remote` committed: the bounded
+        // prefix under its CAS content id, honestly flagged.
+        let kept = (bound as usize).min(body.len());
+        let evidence = WorkerReportEvidence {
+            body_id: crate::bodies::content_id(&body[..kept]),
+            bytes: kept as u64,
+            truncated: body.len() as u64 > bound,
+        };
+        let retained = catalog
+            .body_entry(&evidence.body_id)?
+            .is_some_and(|row| row.state == "present" && row.bytes == evidence.bytes);
+        Ok(retained.then_some((body, evidence)))
+    };
+    // The sealed row's `invalid_reason` is the endpoint's own
+    // collection diagnostic — the adapter error prose this fact
+    // keeps bounded, whether or not the class already names it.
+    let detail = crate::report_v2::bounded_detail_text(&reason);
+    let report_entry = record
         .entries
         .iter()
-        .any(|e| canonical_item_id(&e.item_id) == "report");
-    let classification = if reason == "collection_incomplete" && !has_report {
-        ReportClassification::Absent
-    } else {
-        ReportClassification::Invalid {
-            reasons: vec![reason],
-        }
-    };
+        .find(|e| canonical_item_id(&e.item_id) == "report");
+    let report_member = member_bytes("report", wire.budget.max_report_bytes)?;
+    let (classification, reason_code, report_evidence, violated_ids, inconclusive_ids) =
+        match (report_entry, report_member) {
+            (Some(_entry), Some((bytes, evidence))) => {
+                // The shared collection classify — identical to the live
+                // receipt path's call, so a repaired emit derives the same
+                // class a fresh pass would.
+                let mut classified = match bodies {
+                    Some(bodies) => crate::assessment_v2::classify_collected_report(
+                        store,
+                        bodies,
+                        wire,
+                        &invocation.id.0,
+                        &bytes,
+                    )?,
+                    None => classify_report(
+                        &bytes,
+                        &ReportBinding {
+                            request_id: &request.request_id,
+                            invocation_id: &invocation.id.0,
+                            request_digest: &wire.request_digest,
+                            role: wire.role.clone(),
+                            invariant_set: None,
+                        },
+                        wire.budget.max_report_bytes,
+                    ),
+                };
+                // Only the report's terminal classes may ride over the
+                // collection's sealed verdict (#641): a `success`/
+                // `negative` claim over an invalid collection is a rosy
+                // claim against produce the contract never adopted, so it
+                // falls back to the row's closed reason — while a
+                // malformed report keeps its own `invalid` diagnosis.
+                classified.classification = match classified.classification {
+                    failure @ ReportClassification::Failure { .. } => failure,
+                    ReportClassification::Unavailable => ReportClassification::Unavailable,
+                    ReportClassification::Invalid { reasons } => {
+                        ReportClassification::Invalid { reasons }
+                    }
+                    _ => ReportClassification::Invalid {
+                        reasons: vec![reason],
+                    },
+                };
+                // The terminal override above leaves only `Failure`,
+                // `Unavailable`, or `Invalid`, so no member claim set
+                // ever persists from a repaired collection (#641/#871).
+                let reason_code = classified
+                    .report
+                    .as_ref()
+                    .map(|report| report.reason.code.clone());
+                (
+                    classified.classification,
+                    reason_code,
+                    Some(evidence),
+                    vec![],
+                    vec![],
+                )
+            }
+            (Some(_entry), None) => (
+                ReportClassification::Invalid {
+                    reasons: vec![reason],
+                },
+                None,
+                None,
+                vec![],
+                vec![],
+            ),
+            (None, _) if reason == "collection_incomplete" => {
+                (ReportClassification::Absent, None, None, vec![], vec![])
+            }
+            (None, _) => (
+                ReportClassification::Invalid {
+                    reasons: vec![reason],
+                },
+                None,
+                None,
+                vec![],
+                vec![],
+            ),
+        };
+    let log_evidence = member_bytes("log", wire.budget.max_log_bytes)?.map(|(_, e)| e);
+    // The report's member claims persist only when its own verdict
+    // survived — this emit adopts the collection's closed `Invalid`
+    // reason over any success/negative/unproven claim, so the claims
+    // a refused report parsed are never durable (#772 review).
     emit_remote_report(
         store,
         config,
         request,
         invocation,
         classification,
-        None,
-        None,
+        reason_code,
+        detail,
+        report_evidence,
+        log_evidence,
+        violated_ids,
+        inconclusive_ids,
         now_unix_seconds,
     )
 }
@@ -1951,6 +4057,7 @@ fn canonical_item_id(endpoint_id: &str) -> &str {
         "runtime.log" | "log" => "log",
         "handoff.json" | "handoff" => "handoff",
         "checkpoint.json" | "checkpoint" => "checkpoint",
+        "artifact.json" | "artifact" => "artifact",
         "objects.bundle" | "export-bundle" => "export-bundle",
         other => other,
     }
@@ -2083,6 +4190,159 @@ fn materialize_receipt_items(
     })
 }
 
+/// True when a `collected` receipt carries item descriptors only —
+/// the chunked-pull `finalize` seal (#650), whose bodies live in the
+/// coordinator's transfer store rather than inline `data_b64`.
+fn receipt_is_transfer(receipt: &ExecutorReceiptV1) -> bool {
+    receipt
+        .result
+        .get("items")
+        .and_then(|i| i.as_array())
+        .is_some_and(|items| items.iter().any(|i| i.get("data_b64").is_none()))
+}
+
+/// The finalized transfer dir a request's pulled collection staged
+/// under — `None` when no collect transfer ever completed locally
+/// (the inline path leaves none).
+fn transfer_member_dir(env: &RemoteSweepEnv<'_>, request_id: &str) -> Option<PathBuf> {
+    crate::remote_transfer::TransferStore::new(
+        env.scratch_root
+            .join("remote-collect-transfer")
+            .join(crate::isolation::sanitize_key(request_id)),
+    )
+    .completed(&output_transfer_id(request_id))
+}
+
+/// Materialize a `collected` finalize receipt's items out of the
+/// coordinator's finalized transfer store — the pull direction's
+/// counterpart to `materialize_receipt_items` (#650). The declared
+/// manifest and its per-item digests are the endpoint's own
+/// commitment; the staged bodies already passed per-chunk and
+/// whole-item verification, and each is re-digested here against the
+/// receipt's verbatim descriptors before the canonical manifest
+/// re-declares it under the normalized ids `collect_remote` reads.
+fn materialize_transfer_items(
+    transfer_dir: &Path,
+    store_root: &Path,
+    limits: &workloop_core::executor::ExecutorLimits,
+    request_id: &str,
+    receipt: &ExecutorReceiptV1,
+) -> Result<MaterializedCollection, MaterializeRefusal> {
+    let transfers = crate::remote_transfer::TransferStore::new(store_root.to_path_buf());
+    let staged_manifest = transfers
+        .manifest(&output_transfer_id(request_id))
+        .map_err(|e| MaterializeRefusal::Fault(format!("collection transfer manifest: {e}")))?;
+    let dir = transfers
+        .finalize(&staged_manifest)
+        .map_err(|e| MaterializeRefusal::Fault(format!("collection transfer finalize: {e}")))?;
+    let items = receipt
+        .result
+        .get("items")
+        .and_then(|i| i.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if items.len() as u64 > limits.max_item_count {
+        return Err(MaterializeRefusal::Invalid("limit_exceeded"));
+    }
+    let collection_id = receipt
+        .result
+        .get("collection_id")
+        .and_then(|c| c.as_str())
+        .unwrap_or(request_id)
+        .to_string();
+    let mut bodies: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut declared: Vec<TransferItemV1> = Vec::new();
+    let mut entries: Vec<workloop_core::executor::CollectionEntry> = Vec::new();
+    let mut total = 0u64;
+    for item in &items {
+        let endpoint_id = item
+            .get("item_id")
+            .and_then(|i| i.as_str())
+            .ok_or(MaterializeRefusal::Invalid("collection_invalid"))?;
+        // The staged body is bound twice: the declared manifest's
+        // item digest the endpoint committed, then the receipt's own
+        // descriptor — both must name the same bytes.
+        let Some(declared_item) = staged_manifest.item(endpoint_id) else {
+            return Err(MaterializeRefusal::Invalid("collection_invalid"));
+        };
+        let body =
+            std::fs::read(crate::remote_transfer::item_path(&dir, endpoint_id)).map_err(|e| {
+                MaterializeRefusal::Fault(format!("staged collection body {endpoint_id:?}: {e}"))
+            })?;
+        total = total.saturating_add(body.len() as u64);
+        if total > limits.max_output_bytes {
+            return Err(MaterializeRefusal::Invalid("limit_exceeded"));
+        }
+        let digest = item_content_digest(&body);
+        if body.len() as u64 != declared_item.bytes || digest != declared_item.digest {
+            return Err(MaterializeRefusal::Invalid("collection_invalid"));
+        }
+        if item
+            .get("content_digest")
+            .and_then(|d| d.as_str())
+            .is_some_and(|d| d != digest)
+        {
+            return Err(MaterializeRefusal::Invalid("collection_invalid"));
+        }
+        entries.push(workloop_core::executor::CollectionEntry {
+            item_id: endpoint_id.to_string(),
+            bytes: body.len() as u64,
+            content_digest: digest.clone(),
+            source: item
+                .get("source")
+                .and_then(|s| s.as_str())
+                .unwrap_or("worker")
+                .to_string(),
+        });
+        let item_id = canonical_item_id(endpoint_id);
+        declared.push(TransferItemV1 {
+            item_id: item_id.to_string(),
+            path: endpoint_id.to_string(),
+            bytes: body.len() as u64,
+            digest,
+        });
+        bodies.push((item_id.to_string(), body));
+    }
+    let computed_digest = collection_digest(&entries)
+        .map_err(|e| MaterializeRefusal::Fault(format!("collection digest: {e}")))?;
+    let collection_digest = receipt
+        .result
+        .get("collection_digest")
+        .and_then(|c| c.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if collection_digest != computed_digest {
+        return Err(MaterializeRefusal::Invalid("collection_invalid"));
+    }
+    // Stage the bodies where `collect_remote`'s `verified_item`
+    // reads them — `items/<item_file_name(canonical id)>` per item,
+    // the same layout the inline arm writes.
+    let items_dir = transfer_dir.join("items");
+    std::fs::create_dir_all(&items_dir)
+        .map_err(|e| MaterializeRefusal::Fault(format!("collection staging: {e}")))?;
+    for (item_id, body) in &bodies {
+        std::fs::write(
+            crate::remote_transfer::item_path(transfer_dir, item_id),
+            body,
+        )
+        .map_err(|e| MaterializeRefusal::Fault(format!("collection staging: {e}")))?;
+    }
+    let manifest = ExecutorTransferV1::declared(
+        output_transfer_id(request_id),
+        &collection_id,
+        PREPARE_CHUNK_BYTES,
+        declared,
+    )
+    .map_err(|_| MaterializeRefusal::Invalid("collection_invalid"))?;
+    Ok(MaterializedCollection {
+        manifest,
+        collection_id,
+        collection_digest,
+        entries,
+        bodies,
+    })
+}
+
 // ---------------------------------------------------------------------
 // Base64 (URL-safe, no padding) — the wire body encoding. Kept local:
 // workloop-executor's `auth` helpers are a different crate's
@@ -2148,6 +4408,107 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
 mod tests {
     use super::*;
 
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+    use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
+    use workloop_core::domain::*;
+    use workloop_core::executor::{
+        EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields, ExecutorCommandV1,
+        ExecutorIdentity, ExecutorLimits, ExecutorReceiptV1, collection_digest,
+    };
+    use workloop_core::identity::*;
+    use workloop_core::lifecycle_evidence::{
+        CollectionEvidence, InvocationLifecycle, LifecycleMilestoneKind, LifecycleObserver,
+        LifecyclePhase,
+    };
+    use workloop_core::observation::{DeliveryId, DeliveryScope};
+    use workloop_core::work::HostTemplate;
+    use workloop_store::sqlite::SqliteStore;
+
+    fn test_config() -> WorkloopConfig {
+        let repository = RepositoryRef {
+            host: HostInstanceId::trusted("fixture"),
+            repository: RepositoryId::trusted("repo"),
+        };
+        WorkloopConfig {
+            host: HostTemplate {
+                adapter: AdapterId::trusted("fixture"),
+                repository,
+                contract_version: 1,
+                actors: vec![RoleBinding {
+                    role: ActorRole::Publication,
+                    actor: HostActorRef {
+                        host: HostInstanceId::trusted("fixture"),
+                        actor: HostActorId::trusted("pub"),
+                    },
+                    credential_ref: CredentialRef::trusted("cred"),
+                }],
+            },
+            declared_capabilities: BTreeSet::from([
+                HostCapability::RepositoryRead,
+                HostCapability::PushRef,
+                HostCapability::ChangeRequestCreate,
+                HostCapability::ChangeRequestRead,
+                HostCapability::ChecksRead,
+                HostCapability::ReviewFindingsRead,
+            ]),
+            placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+            reviewer: workloop_core::stage::Reviewer::Both,
+            review_arm_revisit_seconds: 3600,
+            review_arm_debounce_seconds: 300,
+            lanes: LanePolicy::default(),
+            required_checks: vec![],
+            invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
+            allowed_effects: AllowedEffects {
+                workspace_write: true,
+                host_write: false,
+                network: false,
+            },
+            budget: ExecutionBudget::default(),
+            policy: WorkPolicy::default(),
+        }
+    }
+
+    fn submit_execution(
+        store: &SqliteStore,
+        config: &WorkloopConfig,
+        key: &str,
+        now: i64,
+    ) -> (WorkId, ExecutionId) {
+        let decision = workloop_core::work::handle_command(
+            store,
+            config,
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin(key.into()),
+                idempotency_key: key.into(),
+                body: CommandBody::Submit {
+                    intent: "remote work".into(),
+                    sources: vec![],
+                    constraints: vec![],
+                    verification_argv: vec![],
+                    verification_writable_paths: vec![],
+                },
+            },
+            now,
+        )
+        .unwrap();
+        match decision {
+            CommandDecision::Accepted {
+                work_id: Some(work_id),
+                effect: CommandEffect::WorkCreated { execution_id },
+                ..
+            } => (work_id, execution_id),
+            other => panic!("expected accepted submit, got {other:?}"),
+        }
+    }
+
     #[test]
     fn base64_round_trips() {
         for case in [
@@ -2161,5 +4522,306 @@ mod tests {
         }
         assert!(base64_decode("a").is_err());
         assert!(base64_decode("a=a!").is_err());
+    }
+
+    /// #888 shadow: dispatch's consume commit must not fault when
+    /// reconcile already persisted the same digest-derived lifecycle
+    /// observation; the commit lands and the duplicate is ignored.
+    #[test]
+    fn dispatch_consume_commit_survives_prelanded_duplicate_lifecycle_observation() {
+        let now = 1_700_000_000;
+        let store = SqliteStore::in_memory(1).unwrap();
+        let config = test_config();
+        let (work_id, execution_id) = submit_execution(&store, &config, "dispatch-dedupe", now);
+        let request_id = format!("{}:inv:0", execution_id.0);
+        let invocation_id = "inv-dispatch-dedupe".to_string();
+        let lifecycle = workloop_core::lifecycle_evidence::InvocationLifecycle::prepared(
+            workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+                endpoint_id: "executor-a".into(),
+                incarnation_id: "boot-1".into(),
+            },
+            request_id.clone(),
+            invocation_id.clone(),
+            Some(execution_id.0.clone()),
+            Some(work_id.0.clone()),
+            Some(InvocationRole::Coding),
+            "worker",
+            Some("boot-1".into()),
+            true,
+            now,
+        );
+        let observation = Observation {
+            delivery: Some(DeliveryId {
+                scope: DeliveryScope::Local,
+                source: "remote_lifecycle".into(),
+                event_id: format!("rec:{}:lifecycle:{}", request_id, lifecycle.digest()),
+            }),
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(execution_id.clone()),
+            fact: ObservationFact::InvocationLifecycle {
+                evidence: Box::new(lifecycle),
+            },
+            observed_unix_seconds: now,
+        };
+        workloop_core::store::Store::transact(&store, |tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: observation.clone(),
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+        let invocation = Invocation {
+            id: InvocationId(invocation_id.clone()),
+            request_id: request_id.clone(),
+            execution_id: execution_id.clone(),
+            role: InvocationRole::Coding,
+            state: InvocationState::Prepared,
+            process_identity: None,
+            descendants: vec![],
+            required_artifacts: vec![],
+            evidence_refs: vec![],
+        };
+        commit_consumed_invocation(&store, &invocation, &request_id, Some(&observation)).unwrap();
+
+        let invocations = workloop_core::store::Store::transact(&store, |tx| {
+            tx.invocations_for_execution(&execution_id)
+        })
+        .unwrap();
+        assert_eq!(invocations.len(), 1);
+        assert_eq!(invocations[0].id.0, invocation_id);
+        assert_eq!(invocations[0].state, InvocationState::Prepared);
+        assert!(
+            workloop_core::store::Store::transact(&store, |tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .all(|request| request.request_id != request_id),
+            "the consume mark lands despite the duplicate lifecycle snapshot"
+        );
+        let lifecycles = workloop_core::store::Store::transact(&store, |tx| {
+            tx.observations_for_execution(&execution_id)
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+        assert_eq!(
+            lifecycles, 1,
+            "the pre-landed identical lifecycle snapshot dedupes to one observation"
+        );
+    }
+
+    struct AckTransport {
+        incarnation: String,
+        result: Value,
+    }
+
+    impl RemoteTransport for AckTransport {
+        fn session_incarnation(&self) -> &str {
+            &self.incarnation
+        }
+
+        fn protocol_version(&self) -> &str {
+            EXECUTOR_PROTOCOL_V1
+        }
+
+        fn capabilities(&self) -> &[String] {
+            &[]
+        }
+
+        fn issue_recorded(
+            &mut self,
+            command: &ExecutorCommandV1,
+        ) -> Result<ExecutorReceiptV1, TransportError> {
+            ExecutorReceiptV1::new(
+                ExecutorIdentity {
+                    installation_id: command.installation_id.clone(),
+                    endpoint_id: command.endpoint_id.clone(),
+                    endpoint_identity_digest: command.endpoint_identity_digest.clone(),
+                    bound_incarnation_id: command.bound_incarnation_id.clone(),
+                    request_id: command.request_id.clone(),
+                    invocation_id: command.invocation_id.clone(),
+                    request_digest: command.request_digest.clone(),
+                },
+                self.incarnation.clone(),
+                command.operation_id.clone(),
+                command.operation_kind,
+                command.payload_digest.clone(),
+                command.command_digest.clone(),
+                self.result.clone(),
+            )
+            .map_err(|e| TransportError {
+                detail: format!("ack receipt cannot seal: {e}"),
+            })
+        }
+
+        fn deliver_credential(
+            &mut self,
+            _request_id: &str,
+            _invocation_id: &str,
+            _launch_config_digest: &str,
+            _secret: &[u8],
+        ) -> Result<CredentialDeliveryOutcome, TransportError> {
+            Ok(CredentialDeliveryOutcome::Staged)
+        }
+    }
+
+    /// #888 shadow: the acknowledge receipt carries the endpoint's
+    /// final lifecycle snapshot; the drive must persist it as a
+    /// coordinator observation before the collection row settles.
+    #[test]
+    fn acknowledge_receipt_records_its_lifecycle_snapshot() {
+        let now = 1_700_000_000;
+        let store = SqliteStore::in_memory(1).unwrap();
+        let config = test_config();
+        let (work_id, execution_id) = submit_execution(&store, &config, "ack-lifecycle", now);
+        let request_id = format!("{}:inv:0", execution_id.0);
+        let invocation_id = "inv-ack-lifecycle".to_string();
+        let request_digest = "a".repeat(64);
+        let fields = ExecutorBindingFields {
+            installation_id: "install-a".into(),
+            endpoint_id: "executor-a".into(),
+            endpoint_identity_digest: "e".repeat(64),
+            bound_incarnation_id: "boot-1".into(),
+            protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+            capabilities_digest: "c".repeat(64),
+            launch_config_digest: "d".repeat(64),
+            request_id: request_id.clone(),
+            invocation_id: invocation_id.clone(),
+            request_digest,
+            deadline_unix_ms: (now + 3600) * 1000,
+            limits: ExecutorLimits::default(),
+        };
+        let binding = ExecutorBinding::new(fields.clone()).unwrap();
+        let request = InvocationRequest {
+            resume_note: None,
+            placement: None,
+            request_id: request_id.clone(),
+            work_id: work_id.clone(),
+            execution_id: execution_id.clone(),
+            role: InvocationRole::Coding,
+            spec_revision: 1,
+            payload: json!({}),
+            adapter_binding: None,
+        };
+        let invocation = Invocation {
+            id: InvocationId(invocation_id.clone()),
+            request_id: request_id.clone(),
+            execution_id: execution_id.clone(),
+            role: InvocationRole::Coding,
+            state: InvocationState::Prepared,
+            process_identity: None,
+            descendants: vec![],
+            required_artifacts: vec![],
+            evidence_refs: vec![],
+        };
+        let entries = vec![];
+        let digest = collection_digest(&entries).unwrap();
+        let record = ExecutorCollectionRecord {
+            request_id: request_id.clone(),
+            invocation_id: invocation_id.clone(),
+            collection_id: "col-1".into(),
+            collection_digest: digest.clone(),
+            stop_proof: "p".repeat(64),
+            entries,
+            artifact_ids: vec![],
+            report_truncated: false,
+            log_truncated: false,
+        };
+        let collection =
+            ExecutorCollection::new(record, ExecutorCollectionState::Collected, None, 0).unwrap();
+        let mut lifecycle = InvocationLifecycle::prepared(
+            LifecycleObserver::Executor {
+                endpoint_id: "executor-a".into(),
+                incarnation_id: "boot-1".into(),
+            },
+            request_id.clone(),
+            invocation_id.clone(),
+            Some(execution_id.0.clone()),
+            Some(work_id.0.clone()),
+            Some(InvocationRole::Coding),
+            "worker",
+            Some("boot-1".into()),
+            true,
+            now,
+        );
+        lifecycle.set_phase(LifecyclePhase::Acknowledged);
+        lifecycle.collection = CollectionEvidence::Acknowledged {
+            collection_id: "col-1".into(),
+            collection_digest: digest.clone(),
+        };
+        lifecycle.record_milestone(LifecycleMilestoneKind::CollectionAcknowledged, now, None);
+        workloop_core::store::Store::transact(&store, |tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: request.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding { binding })?;
+            tx.apply(&Effect::UpsertExecutorCollection {
+                collection: collection.clone(),
+                expected_seq: 0,
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+        let mut transport = AckTransport {
+            incarnation: "boot-1".into(),
+            result: json!({
+                "status": "acknowledged",
+                "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+            }),
+        };
+        let mut report = ReconcileReport::default();
+        drive_acknowledge(
+            &store,
+            &config,
+            &mut transport,
+            &fields,
+            &[],
+            &collection,
+            &request,
+            &WorkPolicy::default(),
+            3,
+            now,
+            &mut report,
+            &request_id,
+        )
+        .unwrap();
+        let observations = workloop_core::store::Store::transact(&store, |tx| {
+            tx.observations_for_execution(&execution_id)
+        })
+        .unwrap();
+        let lifecycles: Vec<_> = observations
+            .into_iter()
+            .filter_map(|o| match o.fact {
+                ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lifecycles.len(),
+            1,
+            "the acknowledge receipt's lifecycle snapshot is persisted"
+        );
+        assert_eq!(lifecycles[0].phase, LifecyclePhase::Acknowledged);
+        assert!(matches!(
+            lifecycles[0].collection,
+            CollectionEvidence::Acknowledged { .. }
+        ));
     }
 }

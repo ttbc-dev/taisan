@@ -32,6 +32,16 @@ pub const WORKER_DECLARATION_V1_FORMAT: &str = "taisan.worker.declaration/1";
 /// grow the diagnostic without bound, and never echoes control bytes.
 pub const RESUME_UNSUPPORTED_CAPABILITY: &str = "resume:unsupported";
 
+/// The capability a worker declares to consume `InvariantSetBody` items
+/// in their full grammar — bare-string ids AND `{"id","proof"}`
+/// object members (#602 Stage B, D-3). A dispatch whose stamped set
+/// carries any `proof` member requires it at negotiation, so an
+/// unamended worker is refused *before* the new grammar ever ships —
+/// never discovered by a post-run failure. Workers declaring it must
+/// evaluate only semantic items: `proof`-bound items are machine-owned
+/// and any claim on them carries no authority.
+pub const INVARIANT_SET_PROOF_ITEMS_CAPABILITY: &str = "invariant_set_proof_items";
+
 /// Digest domain tags (`docs/v0.3.md` §3.1 / OD-3).
 const REQUEST_DIGEST_TAG: &str = "worker-request-v2";
 const REPORT_DIGEST_TAG: &str = "worker-report-v2";
@@ -300,6 +310,14 @@ pub struct RequiredCapabilities {
     pub capabilities: Vec<String>,
     pub resume: String,
     pub verification_egress_hosts: Vec<String>,
+    /// The approved spec's declared writable output areas for
+    /// verification (#672) — the Work-declared half of the §14.5
+    /// verify environment, bound by the request digest like
+    /// `verification_egress_hosts`. Absent/empty keeps the recorded
+    /// read-only behavior; the member is omitted so a pre-#672 body
+    /// re-serializes to the bytes its digest was taken over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_writable_paths: Vec<String>,
 }
 
 /// A retained body the new attempt continues from — never a runtime
@@ -384,8 +402,11 @@ pub const ISSUE_SNAPSHOT_FORMAT: &str = "taisan.issue-snapshot/1";
 /// The wire-digest domain tag for [`IssueSnapshotBody`] bytes.
 const ISSUE_SNAPSHOT_DIGEST_TAG: &str = "issue-snapshot-v1";
 /// The catalogue path prefix every issue snapshot retains under; the
-/// lookup suffix is derived from the spec-bound identity only, so
-/// dispatch resolves a snapshot without scanning the catalogue.
+/// lookup suffix is derived from the bound `(issue, source_revision,
+/// content_digest)` identity only, so dispatch resolves a snapshot
+/// without scanning the catalogue. The bound revision is the freshest
+/// recorded read whose digest equals the spec's — the effective read —
+/// not necessarily the spec-recorded token (#703).
 pub const ISSUE_SNAPSHOT_PATH_PREFIX: &str = "bodies/issue-snapshot/";
 
 /// The immutable snapshot of one source issue's authoritative read —
@@ -538,11 +559,16 @@ pub struct InvariantSetBody {
     pub revision: u64,
     /// The invariant identities the check must assess, in declared
     /// order — order is significant and readers never sort it.
-    pub items: Vec<String>,
+    pub items: Vec<InvariantItem>,
 }
 
+// `InvariantItem`/`InvariantItemBody`/`InvariantProof` live in
+// `domain` — the spec payload stamps the same item shape — and are
+// re-exported here so the wire surface's public paths stay stable.
+pub use crate::domain::{InvariantItem, InvariantItemBody, InvariantProof};
+
 impl InvariantSetBody {
-    pub fn new(id: impl Into<String>, revision: u64, items: Vec<String>) -> Self {
+    pub fn new(id: impl Into<String>, revision: u64, items: Vec<InvariantItem>) -> Self {
         Self {
             format: INVARIANT_SET_FORMAT.into(),
             id: id.into(),
@@ -703,14 +729,17 @@ pub struct FailedEvidenceBody {
     pub artifact_id: String,
     /// The durable evidence identity (`FailedEvidence.evidence_id`).
     pub evidence_id: String,
-    /// The evidence kind — `verification` today.
+    /// The evidence kind — `verification` for a recorded
+    /// `VerificationResult` row, `invariant` for a judged violation
+    /// item the fix is scoped to repair (#772).
     pub kind: String,
     /// The declared requirement the run was bound to.
     pub requirement: String,
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`fail`, `inconclusive`, ...).
+    /// The recorded outcome token (`fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`, ...).
     pub result: String,
     /// The bounded captured output tail, verbatim.
     pub output: String,
@@ -769,7 +798,8 @@ pub struct VerificationEvidenceBody {
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`pass`, `fail`, `inconclusive`).
+    /// The recorded outcome token (`pass`, `fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`; #854).
     pub result: String,
     /// A bounded tail of the recorded output — the captured tail is
     /// itself bounded, and the end is where a run's verdict summary
@@ -854,8 +884,9 @@ pub enum DispatchRefusal {
     /// file cannot be read — including a body the retention sweep
     /// already reclaimed.
     SnapshotMissing { detail: String },
-    /// The retained body's recomputed source digest or recorded
-    /// revision disagrees with the approved spec snapshot.
+    /// The retained body's recomputed source digest disagrees with the
+    /// approved spec's, or its recorded revision disagrees with the
+    /// effective read the request bound.
     SnapshotStale { detail: String },
     /// The request's base object is not present in the source
     /// repository or is not the workspace's recorded start.
@@ -872,6 +903,9 @@ pub enum DispatchRefusal {
     EvidenceStale { detail: String },
     /// The review/fix target head is not the current accepted head.
     HeadStale { detail: String },
+    /// The target-branch head has not been observed yet, so a Review
+    /// dispatch cannot bind an exact target revision.
+    TargetUnobserved { detail: String },
     /// A selected finding occurrence does not belong to the sealed
     /// judgment snapshot.
     FindingMissing { detail: String },
@@ -904,11 +938,18 @@ pub enum DispatchRefusal {
     /// this `request_id` (#379): an unavailable endpoint is never a
     /// silent local re-dispatch under the same request identity.
     PlacementUnavailable { detail: String },
+    /// The reviewer identity's required permission set could not be
+    /// confirmed on the bound repository before a Review launch
+    /// (#321): the bound credential lacks a grant the review lane
+    /// needs, or the probe could not prove it. `capability` names the
+    /// first unconfirmed permission; the launch never happens.
+    ReviewerPermissionUnavailable { capability: String },
 }
 
 impl DispatchRefusal {
-    /// The `request.*` reason code the `dispatch_refused` fact and any
-    /// retained diagnostic carry.
+    /// The reason code the `dispatch_refused` fact and any retained
+    /// diagnostic carry — `request.*` for request-integrity refusals,
+    /// the named lane class for identity/permission refusals (#321).
     pub fn code(&self) -> &'static str {
         match self {
             Self::SnapshotMissing { .. } => "request.snapshot_missing",
@@ -919,6 +960,7 @@ impl DispatchRefusal {
             Self::EvidenceMissing { .. } => "request.evidence_missing",
             Self::EvidenceStale { .. } => "request.evidence_stale",
             Self::HeadStale { .. } => "request.head_stale",
+            Self::TargetUnobserved { .. } => "request.target_unobserved",
             Self::FindingMissing { .. } => "request.finding_missing",
             Self::JudgmentStale { .. } => "request.judgment_stale",
             Self::InvariantSetMissing { .. } => "request.invariant_set_missing",
@@ -930,11 +972,12 @@ impl DispatchRefusal {
             Self::BodyCorrupt { .. } => "request.body_corrupt",
             Self::RequestInvalid { .. } => "request.invalid",
             Self::PlacementUnavailable { .. } => "request.placement_unavailable",
+            Self::ReviewerPermissionUnavailable { .. } => "reviewer_permission_unavailable",
         }
     }
 
     /// The detail half of the refusal — provider/store prose that
-    /// never enters the closed `request.*` code.
+    /// never enters the typed refusal code.
     pub fn detail(&self) -> &str {
         match self {
             Self::SnapshotMissing { detail }
@@ -945,6 +988,7 @@ impl DispatchRefusal {
             | Self::EvidenceMissing { detail }
             | Self::EvidenceStale { detail }
             | Self::HeadStale { detail }
+            | Self::TargetUnobserved { detail }
             | Self::FindingMissing { detail }
             | Self::JudgmentStale { detail }
             | Self::InvariantSetMissing { detail }
@@ -956,6 +1000,7 @@ impl DispatchRefusal {
             | Self::BodyCorrupt { detail }
             | Self::RequestInvalid { detail }
             | Self::PlacementUnavailable { detail } => detail.as_str(),
+            Self::ReviewerPermissionUnavailable { capability } => capability.as_str(),
         }
     }
 }
@@ -1489,11 +1534,21 @@ impl WorkerDeclarationV1 {
 }
 
 /// The Worker-authored report status — the closed set of §6.2.
+/// `Inconclusive` (#660) is the completed-but-unproven class: the
+/// assessment pass ran under contract and honestly judged every
+/// approved item, but at least one is unproven. It is defined only
+/// for the `invariant_check` role — a positive claim it is not
+/// (`success` would let a gate read unproven items as proven), and a
+/// processing failure it is not either (`failed`/`internal_error`
+/// would conflate it with a pass that never ran). A peer that does
+/// not know the status fails closed on the unknown variant — never
+/// publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerReportStatus {
     Success,
     Negative,
+    Inconclusive,
     Unavailable,
     Refused,
     LimitReached,
@@ -1506,6 +1561,7 @@ impl WorkerReportStatus {
         let allowed: &[&str] = match self {
             Self::Success => &["completed"],
             Self::Negative => &["checks_failed", "invariant_violated", "findings_reported"],
+            Self::Inconclusive => &["completed"],
             Self::Unavailable => &[
                 "provider_unavailable",
                 "auth_unavailable",
@@ -1517,18 +1573,62 @@ impl WorkerReportStatus {
                 "max_turns_reached",
                 "output_limit_reached",
             ],
-            Self::Failed => &["invalid_request", "unsupported_role", "internal_error"],
+            Self::Failed => &[
+                "invalid_request",
+                "unsupported_role",
+                "internal_error",
+                "commit_screen_refused",
+            ],
         };
         allowed.contains(&code)
     }
 }
 
 /// The report's typed failure reason — provider prose stays in the
-/// bounded `runtime.log`, never here.
+/// bounded `runtime.log`, never here. `refusal` is the structured
+/// evidence a `commit_screen_refused` verdict carries (#780,
+/// coding-worker #560): it is optional, and every member is optional
+/// too — a worker may refuse with no attributable coordinates at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportReason {
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<ReportRefusal>,
+}
+
+/// The bounded evidence under `reason.refusal` on a
+/// `commit_screen_refused` report. Every member is Worker-claimed
+/// metadata about the custody screen's refusal: the closed
+/// `pattern_class` labels that fired — never the matched bytes — the
+/// flagged introduced-line coordinates, and the marked sentinel shape
+/// the literals rename to (`sentinel_form` absent when no rename can
+/// fix the flagged bytes, e.g. a binary blob). The supervisor forwards
+/// this — bounded, coordinates and classes only — into the retried
+/// producing request's context (§6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportRefusal {
+    #[serde(default)]
+    pub pattern_classes: Vec<String>,
+    #[serde(default)]
+    pub locations: Vec<RefusalLocation>,
+    #[serde(default)]
+    pub sentinel_form: Option<String>,
+}
+
+/// One flagged introduced line: the closed `pattern_class` that fired
+/// and the workspace coordinate it fired on. `file`/`line` are absent
+/// where the match is unattributed; `line` is absent for a binary
+/// blob that has no line coordinate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefusalLocation {
+    pub pattern_class: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: Option<u64>,
 }
 
 /// One declared check the Worker claims to have run. A claim only — a
@@ -1616,6 +1716,78 @@ pub struct ReportBinding<'a> {
     pub invocation_id: &'a str,
     pub request_digest: &'a str,
     pub role: InvocationRole,
+    /// The approved invariant set's member ids when the caller
+    /// resolved them (`invariant_check` only): every judgment status
+    /// claims the pass judged that exact set, so coverage is part of
+    /// the claim the classification verifies. `None` means the set
+    /// did not resolve — a non-check role or an unresolvable body —
+    /// and no judgment status can certify at this boundary.
+    pub invariant_set: Option<&'a [String]>,
+}
+
+/// The member-claim verification an `invariant_check` report's
+/// judgment statuses must pass: the `invariant_items` claims verified
+/// against the approved set the request bound. The classifier and the
+/// assessment binder share this one predicate so a report cannot be
+/// `success` at ingestion and incomplete at bind (#660).
+pub enum InvariantClaimVerification {
+    /// Members parse under the closed grammar and coverage is exact —
+    /// each approved id claimed exactly once, no unknown ids, no
+    /// duplicates. The member-derived verdict decides the class.
+    Verified { violates: bool, unproven: bool },
+    /// A member the closed grammar rejects or the member bound —
+    /// never coverage-verifiable.
+    Malformed,
+    /// Well-formed members whose claimed ids do not exactly cover the
+    /// approved set.
+    Incomplete,
+}
+
+/// Parse the closed `invariant_items` member grammar; `None` when any
+/// member is malformed or the member bound is exceeded.
+pub fn parse_invariant_members(members: &[serde_json::Value]) -> Option<Vec<ReportInvariantItem>> {
+    if members.len() > MAX_REPORT_MEMBERS {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(members.len());
+    for member in members {
+        match ReportInvariantItem::parse_member(member) {
+            Ok(item) => parsed.push(item),
+            Err(_) => return None,
+        }
+    }
+    Some(parsed)
+}
+
+/// Exact coverage of the approved set: each approved id claimed
+/// exactly once and every claimed id approved — a set carrying
+/// duplicate entries still asks for one claim per id.
+pub fn invariant_coverage_exact(parsed: &[ReportInvariantItem], set: &[String]) -> bool {
+    set.iter()
+        .all(|id| parsed.iter().filter(|item| &item.id == id).count() == 1)
+        && parsed.iter().all(|item| set.contains(&item.id))
+}
+
+/// Verify a report's `invariant_items` against the approved set —
+/// the pure predicate behind judgment-status classification.
+pub fn verify_invariant_claims(
+    members: &[serde_json::Value],
+    set: &[String],
+) -> InvariantClaimVerification {
+    let Some(parsed) = parse_invariant_members(members) else {
+        return InvariantClaimVerification::Malformed;
+    };
+    if !invariant_coverage_exact(&parsed, set) {
+        return InvariantClaimVerification::Incomplete;
+    }
+    InvariantClaimVerification::Verified {
+        violates: parsed
+            .iter()
+            .any(|item| item.verdict == ReportItemVerdict::Violates),
+        unproven: parsed
+            .iter()
+            .any(|item| item.verdict == ReportItemVerdict::Inconclusive),
+    }
 }
 
 /// The supervisor-owned report classification (§6.1): what the
@@ -1632,11 +1804,22 @@ pub enum ReportClassification {
     /// A valid negative result (failed checks, invariant violations,
     /// findings) — never success and never a publication.
     Negative,
+    /// A valid completed-but-unproven assessment (`status:
+    /// inconclusive`, `invariant_check` only): the pass ran and judged
+    /// the full approved set, and at least one item is honestly
+    /// unproven. Settled evidence — never a positive claim and never
+    /// a processing failure the lane could recheck into a different
+    /// verdict on the same bound revision.
+    Unproven,
     /// The Worker or a required input was unavailable — distinct from
     /// a negative result and from absence of findings.
     Unavailable,
     /// A typed Worker failure (`refused`, `limit_reached`, `failed`):
-    /// no automatic outer retry is authorized by the report.
+    /// no automatic outer retry is authorized by the report itself —
+    /// a bounded re-drive runs only under an explicit Work-wide
+    /// policy account (the #320 review taxonomy spends
+    /// `recovery.unavailable_retries`), never from the report's own
+    /// authority.
     Failure { code: String },
     /// The report exists but is malformed, oversized, wrong
     /// version/identity/role/digest, or carries unknown
@@ -1657,6 +1840,14 @@ pub struct ClassifiedReport {
     pub classification: ReportClassification,
     pub report: Option<WorkerReportV2>,
 }
+
+/// The `report.unverifiable` reason [`classify_report`] emits when an
+/// `invariant_check` judgment status cannot certify because the
+/// approved set did not resolve. Collection surfaces resolve the set
+/// only for judgment statuses — this reason is the signal that the
+/// report claims one (#660 M06).
+pub const REPORT_UNVERIFIABLE_SET_UNRESOLVED: &str =
+    "report.unverifiable: the approved invariant set did not resolve";
 
 /// Read a report body against the binding of the exact request it
 /// answers. `max_bytes` applies before parsing — an oversize body is
@@ -1713,6 +1904,11 @@ pub fn classify_report(
     // claim arrays share the one reported-member bound.
     if report.findings.len() > MAX_REPORT_MEMBERS
         || report.invariant_items.len() > MAX_REPORT_MEMBERS
+        || report
+            .reason
+            .refusal
+            .as_ref()
+            .is_some_and(|r| r.locations.len() > MAX_REPORT_MEMBERS)
     {
         return invalid(vec!["report.oversize".into()]);
     }
@@ -1738,10 +1934,84 @@ pub fn classify_report(
             report.reason.code, report.status
         ));
     }
+    // `inconclusive` is role-scoped (#660): only `invariant_check`
+    // defines a completed-but-unproven verdict. Any other role
+    // reporting it is malformed — the status carries no meaning
+    // outside the approved-set verdict it was minted for.
+    if report.status == WorkerReportStatus::Inconclusive
+        && binding.role != InvocationRole::InvariantCheck
+    {
+        reasons.push(format!(
+            "report.malformed: status inconclusive is only defined for role invariant_check, not {:?}",
+            binding.role
+        ));
+    }
     if !reasons.is_empty() {
         return invalid(reasons);
     }
     let classification = match report.status {
+        // Judgment statuses on the check role certify nothing on the
+        // envelope's word (#660): the member claims must verify
+        // against the approved set the request bound — the same pure
+        // predicate the assessment binder applies — and the
+        // member-derived verdict must not contradict a status that
+        // claims more than the verified members show. Member-aware
+        // classification keeps the pre-publication and
+        // post-publication dispositions of one report identical.
+        WorkerReportStatus::Success
+        | WorkerReportStatus::Negative
+        | WorkerReportStatus::Inconclusive
+            if binding.role == InvocationRole::InvariantCheck =>
+        {
+            // The approved set must resolve for any judgment status
+            // to certify: an unresolvable set makes coverage — hence
+            // the judgment itself — unverifiable, never a certified
+            // claim.
+            let Some(set) = binding.invariant_set else {
+                return invalid(vec![REPORT_UNVERIFIABLE_SET_UNRESOLVED.into()]);
+            };
+            let (violates, unproven) = match verify_invariant_claims(&report.invariant_items, set) {
+                InvariantClaimVerification::Verified { violates, unproven } => (violates, unproven),
+                _ => {
+                    return invalid(vec![
+                        "report.unverifiable: invariant_items do not exactly cover the \
+                             approved set"
+                            .into(),
+                    ]);
+                }
+            };
+            // The member-derived verdict may demote an over-claiming
+            // status — a `violates` member under `status: success` is
+            // `negative`, an `inconclusive` member is `unproven` —
+            // but never promote an under-claiming one: a `negative`
+            // status whose members verify no violation, or an
+            // `inconclusive` status with nothing unproven, is a
+            // contradictory report, not a certified judgment.
+            let derived = if violates {
+                2
+            } else if unproven {
+                1
+            } else {
+                0
+            };
+            let claimed = match report.status {
+                WorkerReportStatus::Success => 0,
+                WorkerReportStatus::Inconclusive => 1,
+                _ => 2,
+            };
+            if derived < claimed {
+                return invalid(vec![
+                    "report.contradictory: the status claims more than the verified \
+                     invariant_items show"
+                        .into(),
+                ]);
+            }
+            match derived {
+                2 => ReportClassification::Negative,
+                1 => ReportClassification::Unproven,
+                _ => ReportClassification::Success,
+            }
+        }
         WorkerReportStatus::Success => ReportClassification::Success,
         WorkerReportStatus::Negative => ReportClassification::Negative,
         WorkerReportStatus::Unavailable => ReportClassification::Unavailable,
@@ -1750,6 +2020,9 @@ pub fn classify_report(
         | WorkerReportStatus::Failed => ReportClassification::Failure {
             code: report.reason.code.clone(),
         },
+        WorkerReportStatus::Inconclusive => {
+            unreachable!("inconclusive is rejected as malformed for non-check roles")
+        }
     };
     ClassifiedReport {
         classification,
@@ -1783,6 +2056,93 @@ pub const MAX_MEMBER_TAG: usize = 256;
 /// Upper bound on `refs` entries one invariant item may cite.
 pub const MAX_MEMBER_REFS: usize = 16;
 
+/// The marked `constraints` entry a retried producing request carries
+/// after a `commit_screen_refused` report (#780): the request-side
+/// carrier the worker contract's "a subsequent Invocation carrying
+/// this evidence as context" names. It rides `constraints` — the same
+/// member the operator resume note uses — because the task member
+/// sets are closed and the entry renders into the retained goal body,
+/// so every worker that already renders constraints receives it with
+/// no schema amendment.
+pub const REFUSAL_CONSTRAINT_PREFIX: &str = "commit-screen-refusal:";
+/// Locations the forwarded entry enumerates before collapsing to a
+/// `+N more` tail — the issue's "cap locations" bound.
+pub const MAX_REFUSAL_FORWARDED_LOCATIONS: usize = 16;
+/// Pattern-class labels the forwarded entry enumerates.
+pub const MAX_REFUSAL_FORWARDED_CLASSES: usize = 16;
+/// Hard byte bound on the whole rendered entry — a defense-in-depth
+/// cap behind the per-member and per-location bounds.
+pub const MAX_REFUSAL_CONSTRAINT_BYTES: usize = 2048;
+
+impl ReportRefusal {
+    /// Render the bounded `constraints` evidence a retrying request
+    /// carries. Coordinates and closed class labels only — the
+    /// contract never carries matched bytes. Strings are capped per
+    /// member, locations and classes at the forward bounds, and the
+    /// assembled entry at [`MAX_REFUSAL_CONSTRAINT_BYTES`].
+    pub fn constraint_entry(&self) -> String {
+        let bounded = |s: &str| -> String { s.chars().take(MAX_MEMBER_KEY).collect() };
+        let mut entry = format!(
+            "{REFUSAL_CONSTRAINT_PREFIX} the previous attempt's managed commit was refused — \
+             the staged diff carried credential-shaped literals."
+        );
+        match &self.sentinel_form {
+            Some(form) => entry.push_str(&format!(
+                " rename each flagged literal to its sentinel form `{}` before re-committing.",
+                bounded(form)
+            )),
+            None => entry.push_str(
+                " no sentinel rename applies; the flagged bytes must be removed or rewritten \
+                 before re-committing.",
+            ),
+        }
+        if !self.pattern_classes.is_empty() {
+            let classes: Vec<String> = self
+                .pattern_classes
+                .iter()
+                .take(MAX_REFUSAL_FORWARDED_CLASSES)
+                .map(|c| bounded(c))
+                .collect();
+            entry.push_str(&format!(" pattern classes: {}", classes.join(", ")));
+            let extra = self.pattern_classes.len() - classes.len();
+            if extra > 0 {
+                entry.push_str(&format!(" (+{extra} more)"));
+            }
+            entry.push('.');
+        }
+        if !self.locations.is_empty() {
+            let rendered: Vec<String> = self
+                .locations
+                .iter()
+                .take(MAX_REFUSAL_FORWARDED_LOCATIONS)
+                .map(|l| match (&l.file, l.line) {
+                    (Some(file), Some(line)) => {
+                        format!("{}@{}:{line}", bounded(&l.pattern_class), bounded(file))
+                    }
+                    (Some(file), None) => {
+                        format!("{}@{}", bounded(&l.pattern_class), bounded(file))
+                    }
+                    (None, _) => format!("{} (unattributed)", bounded(&l.pattern_class)),
+                })
+                .collect();
+            entry.push_str(&format!(" flagged: {}", rendered.join(", ")));
+            let extra = self.locations.len() - rendered.len();
+            if extra > 0 {
+                entry.push_str(&format!(" (+{extra} more)"));
+            }
+            entry.push('.');
+        }
+        if entry.len() > MAX_REFUSAL_CONSTRAINT_BYTES {
+            let mut cut = MAX_REFUSAL_CONSTRAINT_BYTES;
+            while !entry.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            entry.truncate(cut);
+        }
+        entry
+    }
+}
+
 /// One `findings[]` member — a review-finding claim bound to the exact
 /// review source the request materialized. `key` is the source-stable
 /// identity the sealed round's `source_key` carries; `summary` is the
@@ -1799,6 +2159,14 @@ pub struct ReportFinding {
     pub position: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// The producer's own decidability claim (#787): `finding` marks the
+    /// member producer-confirmed actionable, `inconclusive` reserves it
+    /// for human judgment. Absent is a non-claim — the closed enum
+    /// refuses any other spelling at member parse. The member is omitted
+    /// on serialization so `member_claim_digest` keeps pre-#787 digests
+    /// for members that carry no claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<crate::domain::FindingDecidability>,
 }
 
 impl ReportFinding {
@@ -1837,9 +2205,12 @@ pub enum ReportItemVerdict {
 }
 
 /// One `invariant_items[]` member — the Work's verdict claim for
-/// exactly one approved invariant id. `refs` optionally cites evidence
-/// (artifact or log digests); it is retained verbatim as claim
-/// evidence and never resolves authority by itself.
+/// exactly one approved invariant id. `refs` optionally cites retained
+/// evidence (`artifact:`, `verification_result:`, `verification_evidence:`,
+/// or `invariant_set:`). Non-empty refs are validated per evidence type
+/// and bound to the reviewed revision (#871): unresolvable refs
+/// adjudicate the member `inconclusive`, and an invalid `conforms` ref
+/// invalidates the whole report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportInvariantItem {
@@ -1907,6 +2278,7 @@ mod tests {
             invocation_id: "inv-41",
             request_digest: "f6b30b3d524d1d883b46ae87ecf575965077695ad296a4ef9fbc9146974bc489",
             role: InvocationRole::Coding,
+            invariant_set: None,
         }
     }
 
@@ -2272,6 +2644,71 @@ mod tests {
         );
     }
 
+    /// A set retained before proof bindings existed — bare string
+    /// items — parses and re-serializes to identical canonical bytes,
+    /// so its recorded wire digest still verifies (#602).
+    #[test]
+    fn an_invariant_set_without_proofs_keeps_its_wire_digest() {
+        let legacy = serde_json::json!({
+            "format": "taisan.invariant-set/1",
+            "id": "invariants-1",
+            "revision": 3,
+            "items": ["no-todo", "tests-pass"],
+        });
+        let bytes = canonical_json(&legacy);
+        let set = InvariantSetBody::parse(&bytes).expect("legacy set parses");
+        assert!(
+            set.items.iter().all(|item| item.proof().is_none()),
+            "bare strings are ids without bindings"
+        );
+        assert_eq!(
+            set.canonical_bytes(),
+            bytes,
+            "a bare-id item re-serializes to the same string"
+        );
+    }
+
+    /// An item may declare `proof: mechanical(…)` — the object member
+    /// round-trips, and an object missing `proof` is not a bare id:
+    /// the closed member shape refuses it.
+    #[test]
+    fn an_invariant_set_item_may_declare_a_mechanical_proof() {
+        let set = InvariantSetBody::new(
+            "invariants-1",
+            4,
+            vec![
+                InvariantItem::Id("no-todo".into()),
+                InvariantItem::Bound(InvariantItemBody {
+                    id: "tests-pass".into(),
+                    proof: InvariantProof {
+                        mechanical: vec!["verification_argv[0]".into()],
+                    },
+                }),
+            ],
+        );
+        let parsed = InvariantSetBody::parse(&set.canonical_bytes()).expect("set parses");
+        assert_eq!(parsed, set);
+        assert_eq!(parsed.items[1].id(), "tests-pass");
+        assert_eq!(
+            parsed.items[1]
+                .proof()
+                .expect("binding declared")
+                .mechanical,
+            vec!["verification_argv[0]".to_string()]
+        );
+
+        let malformed = serde_json::json!({
+            "format": "taisan.invariant-set/1",
+            "id": "invariants-1",
+            "revision": 1,
+            "items": [{"id": "tests-pass"}],
+        });
+        assert!(
+            InvariantSetBody::parse(&canonical_json(&malformed)).is_err(),
+            "an object member without `proof` is refused"
+        );
+    }
+
     /// A passing run never wears the failed-evidence tag: the evidence
     /// reader refuses any other declared format.
     #[test]
@@ -2611,6 +3048,202 @@ mod tests {
         assert!(classified.report.is_none());
     }
 
+    /// An `inconclusive`/`completed` report on the `invariant_check`
+    /// role is the completed-but-unproven class (#660): the pass ran
+    /// under contract and judged the full set — settled evidence,
+    /// never the `failure` class and never a positive claim. A set
+    /// that does not resolve is not a completed judgment:
+    /// `report.unverifiable`.
+    #[test]
+    fn an_inconclusive_invariant_report_classifies_unproven() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["role"] = serde_json::Value::String("invariant_check".into());
+        value["status"] = serde_json::Value::String("inconclusive".into());
+        value["reason"] = serde_json::json!({"code": "completed"});
+        value["invariant_items"] = serde_json::json!([
+            {"id": "no-todo", "verdict": "conforms", "refs": []},
+            {"id": "tests-pass", "verdict": "inconclusive", "refs": []},
+        ]);
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let binding = ReportBinding {
+            role: InvocationRole::InvariantCheck,
+            ..doc_binding()
+        };
+        let classified = classify_report(&raw, &binding, 1_048_576);
+        match classified.classification {
+            ReportClassification::Invalid { ref reasons } => assert!(
+                reasons.iter().any(|r| r.starts_with("report.unverifiable")),
+                "{reasons:?}"
+            ),
+            ref other => panic!("expected invalid, got {other:?}"),
+        }
+        assert!(classified.report.is_none());
+        // ...and classifies `unproven` once the approved set resolves
+        // and coverage verifies exactly.
+        let set = vec!["no-todo".to_string(), "tests-pass".to_string()];
+        let binding = ReportBinding {
+            invariant_set: Some(&set),
+            ..binding
+        };
+        let classified = classify_report(&raw, &binding, 1_048_576);
+        assert_eq!(classified.classification, ReportClassification::Unproven);
+    }
+
+    /// An `inconclusive` report whose members contradict the status
+    /// never classifies `unproven` (#660): a `violates` member
+    /// outranks the status's "no violation" implication — the carried
+    /// violation claim classifies `negative`; a member list backing
+    /// no well-formed `inconclusive` claim is `invalid`
+    /// (`report.contradictory`), and member claims failing exact
+    /// coverage of the resolved approved set are `invalid`
+    /// (`report.unverifiable`). One member-aware classification
+    /// keeps the pre-publication and post-publication dispositions of
+    /// the same report identical.
+    #[test]
+    fn a_contradictory_inconclusive_report_never_classifies_unproven() {
+        let set = vec!["no-todo".to_string(), "tests-pass".to_string()];
+        let binding = ReportBinding {
+            role: InvocationRole::InvariantCheck,
+            invariant_set: Some(&set),
+            ..doc_binding()
+        };
+        for (items, expected) in [
+            (
+                serde_json::json!([
+                    {"id": "no-todo", "verdict": "violates", "refs": []},
+                    {"id": "tests-pass", "verdict": "inconclusive", "refs": []},
+                ]),
+                "negative",
+            ),
+            (
+                serde_json::json!([
+                    {"id": "no-todo", "verdict": "conforms", "refs": []},
+                    {"id": "tests-pass", "verdict": "conforms", "refs": []},
+                ]),
+                "report.contradictory",
+            ),
+            // Partial coverage: `tests-pass` is never claimed.
+            (
+                serde_json::json!([
+                    {"id": "no-todo", "verdict": "inconclusive", "refs": []},
+                ]),
+                "report.unverifiable",
+            ),
+            // An unknown id is claimed beside the covered set.
+            (
+                serde_json::json!([
+                    {"id": "no-todo", "verdict": "conforms", "refs": []},
+                    {"id": "tests-pass", "verdict": "inconclusive", "refs": []},
+                    {"id": "bogus", "verdict": "inconclusive", "refs": []},
+                ]),
+                "report.unverifiable",
+            ),
+            (serde_json::json!([]), "report.unverifiable"),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+            value["role"] = serde_json::Value::String("invariant_check".into());
+            value["status"] = serde_json::Value::String("inconclusive".into());
+            value["reason"] = serde_json::json!({"code": "completed"});
+            value["invariant_items"] = items;
+            value["report_digest"] =
+                serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+            let raw = canonical_json(&value);
+            let classified = classify_report(&raw, &binding, 1_048_576);
+            if expected == "negative" {
+                assert_eq!(
+                    classified.classification,
+                    ReportClassification::Negative,
+                    "a carried violation claim classifies negative"
+                );
+            } else {
+                match classified.classification {
+                    ReportClassification::Invalid { ref reasons } => assert!(
+                        reasons.iter().any(|r| r.starts_with(expected)),
+                        "{reasons:?}"
+                    ),
+                    ref other => panic!("expected invalid, got {other:?}"),
+                }
+            }
+        }
+        // Coverage is the binder's `assess_items` predicate verbatim:
+        // an approved set the installation config permits to carry
+        // duplicate ids still asks for one claim per id and lets no
+        // unknown id satisfy a count — `[no-todo, bogus]` is never
+        // exact coverage of `[no-todo, tests-pass, tests-pass]`.
+        let dup_set = vec![
+            "no-todo".to_string(),
+            "tests-pass".to_string(),
+            "tests-pass".to_string(),
+        ];
+        let binding = ReportBinding {
+            role: InvocationRole::InvariantCheck,
+            invariant_set: Some(&dup_set),
+            ..doc_binding()
+        };
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["role"] = serde_json::Value::String("invariant_check".into());
+        value["status"] = serde_json::Value::String("inconclusive".into());
+        value["reason"] = serde_json::json!({"code": "completed"});
+        value["invariant_items"] = serde_json::json!([
+            {"id": "no-todo", "verdict": "conforms", "refs": []},
+            {"id": "bogus", "verdict": "inconclusive", "refs": []},
+        ]);
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        match classify_report(&raw, &binding, 1_048_576).classification {
+            ReportClassification::Invalid { ref reasons } => assert!(
+                reasons.iter().any(|r| r.starts_with("report.unverifiable")),
+                "{reasons:?}"
+            ),
+            ref other => panic!("expected invalid, got {other:?}"),
+        }
+    }
+
+    /// `inconclusive` admits only `completed`: any other reason code
+    /// is malformed, and the status itself is undefined outside the
+    /// `invariant_check` role — a coding report cannot declare a
+    /// completed-but-unproven verdict it has no grammar for.
+    #[test]
+    fn an_inconclusive_report_is_invalid_outside_its_contract() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["status"] = serde_json::Value::String("inconclusive".into());
+        // A wrong reason code is a malformed envelope...
+        value["reason"] = serde_json::json!({"code": "internal_error"});
+        value["role"] = serde_json::Value::String("invariant_check".into());
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let binding = ReportBinding {
+            role: InvocationRole::InvariantCheck,
+            ..doc_binding()
+        };
+        match classify_report(&raw, &binding, 1_048_576).classification {
+            ReportClassification::Invalid { reasons } => assert!(
+                reasons.iter().any(|r| r.contains("not allowed for status")),
+                "{reasons:?}"
+            ),
+            other => panic!("expected invalid, got {other:?}"),
+        }
+        // ...and the same status on a coding report is undefined.
+        value["reason"] = serde_json::json!({"code": "completed"});
+        value["role"] = serde_json::Value::String("coding".into());
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        match classify_report(&raw, &doc_binding(), 1_048_576).classification {
+            ReportClassification::Invalid { reasons } => assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.contains("only defined for role invariant_check")),
+                "{reasons:?}"
+            ),
+            other => panic!("expected invalid, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_wrong_request_is_reported_once() {
         let expected = vec![
@@ -2917,5 +3550,295 @@ mod tests {
             }
             other => panic!("expected invalid, got {other:?}"),
         }
+    }
+
+    /// #780: the managed-commit custody refusal is a `failed` report
+    /// carrying bounded `reason.refusal` evidence — closed
+    /// pattern-class labels, flagged introduced-line coordinates, and
+    /// the marked sentinel shape the literals rename to. The matched
+    /// bytes themselves never cross the wire.
+    #[test]
+    fn a_commit_screen_refused_report_classifies_failure_with_its_evidence() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["status"] = serde_json::Value::String("failed".into());
+        value["reason"] = serde_json::json!({
+            "code": "commit_screen_refused",
+            "refusal": {
+                "pattern_classes": ["private_key_block", "token_assignment"],
+                "locations": [
+                    {"pattern_class": "private_key_block", "file": "src/keys.rs", "line": 41},
+                    {"pattern_class": "token_assignment"}
+                ],
+                "sentinel_form": "sk-ant-sentinel-<label>"
+            }
+        });
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+        assert_eq!(
+            classified.classification,
+            ReportClassification::Failure {
+                code: "commit_screen_refused".into()
+            }
+        );
+        let refusal = classified
+            .report
+            .expect("the refused report parses")
+            .reason
+            .refusal
+            .expect("the refusal evidence parses");
+        assert_eq!(
+            refusal.pattern_classes,
+            ["private_key_block", "token_assignment"]
+        );
+        assert_eq!(refusal.locations.len(), 2);
+        assert_eq!(refusal.locations[0].file.as_deref(), Some("src/keys.rs"));
+        assert_eq!(refusal.locations[0].line, Some(41));
+        assert!(refusal.locations[1].file.is_none() && refusal.locations[1].line.is_none());
+        assert_eq!(
+            refusal.sentinel_form.as_deref(),
+            Some("sk-ant-sentinel-<label>")
+        );
+    }
+
+    /// Tolerant evidence parsing (#780): the refusal fires before any
+    /// coordinate attribution is owed — `reason.refusal` absent or
+    /// empty still classifies `Failure`, and the retry receives the
+    /// bare marker.
+    #[test]
+    fn a_commit_screen_refused_report_needs_no_refusal_evidence() {
+        for reason in [
+            serde_json::json!({"code": "commit_screen_refused"}),
+            serde_json::json!({"code": "commit_screen_refused", "refusal": {}}),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+            value["status"] = serde_json::Value::String("failed".into());
+            value["reason"] = reason;
+            value["report_digest"] =
+                serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+            let raw = canonical_json(&value);
+            let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+            assert_eq!(
+                classified.classification,
+                ReportClassification::Failure {
+                    code: "commit_screen_refused".into()
+                },
+                "{raw:?}"
+            );
+            let empty = classified
+                .report
+                .expect("the refused report parses")
+                .reason
+                .refusal
+                .is_none_or(|r| {
+                    r.pattern_classes.is_empty()
+                        && r.locations.is_empty()
+                        && r.sentinel_form.is_none()
+                });
+            assert!(empty, "no attributable coordinates carried: {raw:?}");
+        }
+    }
+
+    /// The evidence member set is closed like every other envelope
+    /// member: an unknown field inside `refusal` — or a member shaped
+    /// to smuggle the matched literal — rejects as an unknown field,
+    /// never a tolerated extra.
+    #[test]
+    fn a_refusal_with_an_unknown_member_is_invalid() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["status"] = serde_json::Value::String("failed".into());
+        value["reason"] = serde_json::json!({
+            "code": "commit_screen_refused",
+            "refusal": {"matched_bytes": "sk-ant-03AAA6YQFSIBZ2F6TEAA", "pattern_classes": []}
+        });
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+        match classified.classification {
+            ReportClassification::Invalid { reasons } => {
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|r| r.starts_with("report.unknown_field")),
+                    "{reasons:?}"
+                )
+            }
+            other => panic!("expected invalid, got {other:?}"),
+        }
+    }
+
+    /// The refusal code is a `failed`-status reason only — under any
+    /// other status the envelope is malformed, not a different
+    /// classification.
+    #[test]
+    fn commit_screen_refused_is_only_a_failed_reason() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["reason"] = serde_json::json!({"code": "commit_screen_refused"});
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+        match classified.classification {
+            ReportClassification::Invalid { reasons } => {
+                assert!(
+                    reasons.iter().any(|r| r.starts_with("report.malformed")),
+                    "{reasons:?}"
+                )
+            }
+            other => panic!("expected invalid, got {other:?}"),
+        }
+    }
+
+    /// A flagged-coordinate flood inside the byte budget hits the same
+    /// ingestion member ceiling as the claim arrays — `report.oversize`,
+    /// never the forward path.
+    #[test]
+    fn an_oversize_refusal_location_list_is_report_oversize() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["status"] = serde_json::Value::String("failed".into());
+        let locations: Vec<serde_json::Value> = (0..=MAX_REPORT_MEMBERS)
+            .map(|i| serde_json::json!({"pattern_class": "token_assignment", "file": format!("f{i}.rs")}))
+            .collect();
+        value["reason"] = serde_json::json!({
+            "code": "commit_screen_refused",
+            "refusal": {"locations": locations}
+        });
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+        assert_eq!(
+            classified.classification,
+            ReportClassification::Invalid {
+                reasons: vec!["report.oversize".into()]
+            }
+        );
+        assert!(classified.report.is_none());
+    }
+
+    /// The forwarded `constraints` entry stays bounded however large
+    /// the worker's evidence grows: locations and classes collapse to
+    /// a `+N more` tail past the forward caps, and the assembled entry
+    /// holds the hard byte bound.
+    #[test]
+    fn the_forwarded_refusal_entry_is_bounded() {
+        let refusal = ReportRefusal {
+            pattern_classes: (0..40).map(|i| format!("class-{i}")).collect(),
+            locations: (0..40)
+                .map(|i| RefusalLocation {
+                    pattern_class: format!("cls-{i}"),
+                    file: Some(format!("src/f{i}.rs")),
+                    line: Some(i as u64),
+                })
+                .collect(),
+            sentinel_form: Some("sk-ant-sentinel-<label>".into()),
+        };
+        let entry = refusal.constraint_entry();
+        assert!(entry.starts_with(REFUSAL_CONSTRAINT_PREFIX));
+        assert!(entry.len() <= MAX_REFUSAL_CONSTRAINT_BYTES);
+        assert!(
+            entry.contains("(+24 more)"),
+            "the flood collapses to the counted tail: {entry}"
+        );
+        assert!(entry.contains("sk-ant-sentinel-<label>"));
+    }
+
+    /// A refusal carrying no coordinates — a blob whose rename cannot
+    /// fix it — names the remove/rewrite path, never an invented
+    /// sentinel.
+    #[test]
+    fn a_refusal_without_coordinates_names_the_remove_path() {
+        let entry = ReportRefusal {
+            pattern_classes: vec![],
+            locations: vec![],
+            sentinel_form: None,
+        }
+        .constraint_entry();
+        assert!(entry.starts_with(REFUSAL_CONSTRAINT_PREFIX));
+        assert!(entry.contains("no sentinel rename applies"), "{entry}");
+        assert!(entry.len() <= MAX_REFUSAL_CONSTRAINT_BYTES);
+    }
+
+    /// #787: `disposition` is a closed enum — only `finding` /
+    /// `inconclusive` parse; any other spelling, case, or a
+    /// non-string value makes the member malformed evidence (the
+    /// round then seals `partial`, never `complete`). An absent claim
+    /// is a non-claim, not a refusal.
+    #[test]
+    fn finding_member_disposition_is_closed() {
+        let member = |disposition: serde_json::Value| {
+            serde_json::json!({
+                "key": "f1",
+                "summary": "a finding",
+                "disposition": disposition,
+            })
+        };
+        assert_eq!(
+            ReportFinding::parse_member(&member(serde_json::json!("finding")))
+                .unwrap()
+                .disposition,
+            Some(crate::domain::FindingDecidability::Finding)
+        );
+        assert_eq!(
+            ReportFinding::parse_member(&member(serde_json::json!("inconclusive")))
+                .unwrap()
+                .disposition,
+            Some(crate::domain::FindingDecidability::Inconclusive)
+        );
+        for bad in [
+            serde_json::json!("bogus"),
+            serde_json::json!("Finding"),
+            serde_json::json!("fix"),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["finding"]),
+        ] {
+            assert!(
+                ReportFinding::parse_member(&member(bad.clone())).is_err(),
+                "out-of-vocabulary disposition {bad} must fail member parse"
+            );
+        }
+        assert_eq!(
+            ReportFinding::parse_member(&serde_json::json!({
+                "key": "f1",
+                "summary": "a finding",
+            }))
+            .unwrap()
+            .disposition,
+            None,
+            "absent is a non-claim, not a refusal"
+        );
+    }
+
+    /// #787: an absent disposition must not serialize back as
+    /// `"disposition":null` — `member_claim_digest` hashes the
+    /// serialized member, so emitting the member would change the
+    /// recorded identity of every finding sealed before the field
+    /// existed.
+    #[test]
+    fn finding_member_absent_disposition_keeps_its_digest() {
+        let member = ReportFinding::parse_member(&serde_json::json!({
+            "key": "f1",
+            "summary": "a finding",
+        }))
+        .unwrap();
+        let value = serde_json::to_value(&member).unwrap();
+        assert!(
+            !value.as_object().unwrap().contains_key("disposition"),
+            "absent disposition must omit the member, got {value}"
+        );
+        let marked = ReportFinding::parse_member(&serde_json::json!({
+            "key": "f1",
+            "summary": "a finding",
+            "disposition": "finding",
+        }))
+        .unwrap();
+        assert_ne!(
+            member_claim_digest(&member),
+            member_claim_digest(&marked),
+            "a marked member must digest differently than an unmarked one"
+        );
     }
 }

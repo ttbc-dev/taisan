@@ -69,6 +69,7 @@ const MAX_GROUP_MEMBERS: usize = 32;
 const MAX_TOTAL_SOURCES: usize = 1_024;
 const MAX_CONSTRAINTS: usize = 64;
 const MAX_ARGV_ITEMS: usize = 64;
+const MAX_ADDITIONAL_VERIFICATION_COMMANDS: usize = 8;
 const MAX_PERMISSIONS: usize = 32;
 /// The only selector semantics version this fixture implements.
 const SELECTOR_VERSION_SUPPORTED: u32 = 1;
@@ -177,7 +178,7 @@ fn proposal_key(
     task: &TaskInput,
     required_permissions: &[String],
 ) -> String {
-    let payload = json!({
+    let mut payload = json!({
         "schema": PROPOSAL_TAG,
         "selector": selector,
         "selector_version": selector_version,
@@ -196,6 +197,16 @@ fn proposal_key(
         },
         "required_permissions": required_permissions,
     });
+    // #672: joins the digest only when declared — pre-#672 keys stay
+    // byte-identical.
+    // #855: joins the digest only when declared — pre-#855 keys stay
+    // byte-identical.
+    if !task.additional_verification_argv.is_empty() {
+        payload["task"]["additional_verification_argv"] = json!(task.additional_verification_argv);
+    }
+    if !task.verification_writable_paths.is_empty() {
+        payload["task"]["verification_writable_paths"] = json!(task.verification_writable_paths);
+    }
     let mut h = Sha256::new();
     h.update(PROPOSAL_TAG.as_bytes());
     h.update(b":");
@@ -298,6 +309,10 @@ struct TaskInput {
     intent: String,
     constraints: Vec<String>,
     verification_argv: Vec<String>,
+    /// #855: echoed verbatim from the request.
+    additional_verification_argv: Vec<Vec<String>>,
+    /// #672: echoed verbatim from the request.
+    verification_writable_paths: Vec<String>,
 }
 
 /// A validated request — the normalized fields selection and
@@ -314,6 +329,8 @@ struct ParsedRequest {
     deadline_unix_ms: i64,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    additional_verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
     required_permissions: Vec<String>,
 }
 
@@ -391,6 +408,12 @@ struct WireRequest {
     deadline_unix_ms: i64,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    /// #855: optional — pre-#855 requesters never emit it.
+    #[serde(default)]
+    additional_verification_argv: Vec<Vec<String>>,
+    /// #672: optional — pre-#672 requesters never emit it.
+    #[serde(default)]
+    verification_writable_paths: Vec<String>,
     required_permissions: Vec<String>,
 }
 
@@ -407,6 +430,20 @@ struct WireExcludedSource {
     repository: WireRepository,
     issue: String,
     display_number: Option<u64>,
+}
+
+/// Validate #855 additional verification commands with the same
+/// per-command bounds the primary argv takes.
+fn valid_additional_verification_argv(commands: &[Vec<String>]) -> bool {
+    commands.len() <= MAX_ADDITIONAL_VERIFICATION_COMMANDS
+        && commands.iter().all(|command| {
+            !command.is_empty()
+                && command.len() <= MAX_ARGV_ITEMS
+                && command
+                    .iter()
+                    .all(|a| is_wire_string(a, MAX_ARGV_ITEM_BYTES))
+                && command.iter().map(|a| a.len()).sum::<usize>() <= MAX_ARGV_TOTAL_BYTES
+        })
 }
 
 /// Parse and validate one request payload — the same rules, in the
@@ -527,6 +564,11 @@ fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, RequestViolation> {
     {
         return Err(RequestViolation::Other);
     }
+    if !valid_additional_verification_argv(&wire.additional_verification_argv)
+        || (!wire.additional_verification_argv.is_empty() && wire.verification_argv.is_empty())
+    {
+        return Err(RequestViolation::Other);
+    }
     if wire.required_permissions.len() > MAX_PERMISSIONS
         || !wire
             .required_permissions
@@ -547,6 +589,8 @@ fn parse_request(bytes: &[u8]) -> Result<ParsedRequest, RequestViolation> {
         deadline_unix_ms: wire.deadline_unix_ms,
         task_constraints: wire.task_constraints,
         verification_argv: wire.verification_argv,
+        additional_verification_argv: wire.additional_verification_argv,
+        verification_writable_paths: wire.verification_writable_paths,
         required_permissions: wire.required_permissions,
     })
 }
@@ -1043,6 +1087,8 @@ fn select(
                 intent,
                 constraints: request.task_constraints.clone(),
                 verification_argv: request.verification_argv.clone(),
+                additional_verification_argv: request.additional_verification_argv.clone(),
+                verification_writable_paths: request.verification_writable_paths.clone(),
             },
             rank,
             member_count: members.len(),
@@ -1062,6 +1108,8 @@ fn select(
                 intent: fact.title.clone(),
                 constraints: request.task_constraints.clone(),
                 verification_argv: request.verification_argv.clone(),
+                additional_verification_argv: request.additional_verification_argv.clone(),
+                verification_writable_paths: request.verification_writable_paths.clone(),
             },
             rank,
             member_count: 1,
@@ -1154,17 +1202,29 @@ fn success_response(
                 &candidate.task,
                 &request.required_permissions,
             );
+            // #672: emit the member only when the request declared
+            // paths — an adapter must not echo a member it never saw
+            // (coordinators deny unknown response fields).
+            let mut task = json!({
+                "intent": candidate.task.intent,
+                "constraints": candidate.task.constraints,
+                "verification_argv": candidate.task.verification_argv,
+            });
+            if !candidate.task.additional_verification_argv.is_empty() {
+                task["additional_verification_argv"] =
+                    json!(candidate.task.additional_verification_argv);
+            }
+            if !candidate.task.verification_writable_paths.is_empty() {
+                task["verification_writable_paths"] =
+                    json!(candidate.task.verification_writable_paths);
+            }
             json!({
                 "key": key,
                 "selector": request.selector,
                 "selector_version": request.selector_version,
                 "policy_revision": request.policy_revision,
                 "sources": sources,
-                "task": {
-                    "intent": candidate.task.intent,
-                    "constraints": candidate.task.constraints,
-                    "verification_argv": candidate.task.verification_argv,
-                },
+                "task": task,
                 "required_permissions": request.required_permissions,
                 "provenance": {
                     "snapshot_cursor": Value::Null,
@@ -1400,4 +1460,77 @@ fn main() {
         &request,
         fetched,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_stub() -> ParsedRequest {
+        ParsedRequest {
+            request_id: "req-1".into(),
+            selector: "fixture".into(),
+            selector_version: 1,
+            policy_revision: 0,
+            repositories: vec![],
+            excluded_sources: vec![],
+            max_candidates: 5,
+            deadline_unix_ms: 0,
+            task_constraints: vec![],
+            verification_argv: vec![],
+            additional_verification_argv: vec![],
+            verification_writable_paths: vec![],
+            required_permissions: vec![],
+        }
+    }
+
+    fn candidate_stub(writable_paths: &[&str]) -> Candidate {
+        Candidate {
+            sources: vec![SourceBinding {
+                issue: IssueRef {
+                    host: "github".into(),
+                    repository: "o/r".into(),
+                    issue: "1".into(),
+                    display_number: Some(1),
+                },
+                revision: "abc".into(),
+                content_digest: "d".into(),
+            }],
+            task: TaskInput {
+                intent: "intent".into(),
+                constraints: vec![],
+                verification_argv: vec![],
+                additional_verification_argv: vec![],
+                verification_writable_paths: writable_paths.iter().map(|s| s.to_string()).collect(),
+            },
+            rank: 0,
+            member_count: 1,
+        }
+    }
+
+    /// #672: the response emits `verification_writable_paths` only when
+    /// declared — an old coordinator whose WireTask denies unknown
+    /// fields must still parse an undeclared response.
+    #[test]
+    fn success_response_omits_writable_paths_when_undeclared() {
+        let request = request_stub();
+        let bytes = success_response("req-1", &[candidate_stub(&[])], &request, 0);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let task = &body["candidates"][0]["task"];
+        assert!(
+            task.get("verification_writable_paths").is_none(),
+            "undeclared member must stay absent: {task}"
+        );
+    }
+
+    #[test]
+    fn success_response_echoes_writable_paths_when_declared() {
+        let request = request_stub();
+        let bytes = success_response("req-1", &[candidate_stub(&["dist"])], &request, 0);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["candidates"][0]["task"]["verification_writable_paths"],
+            json!(["dist"])
+        );
+    }
 }

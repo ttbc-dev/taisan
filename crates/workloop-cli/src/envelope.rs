@@ -119,8 +119,12 @@ pub fn command_kind(body: &CommandBody) -> &'static str {
         CommandBody::ReleaseResources { .. } => "release_resources",
         CommandBody::Retry { .. } => "retry",
         CommandBody::Resume { .. } => "resume",
+        CommandBody::ExtendBudget { .. } => "extend_budget",
+        CommandBody::ExtendFixBudget { .. } => "extend_fix_budget",
+        CommandBody::ExtendTransportBudget { .. } => "extend_transport_budget",
         CommandBody::Cancel { .. } => "cancel",
         CommandBody::Acknowledge { .. } => "acknowledge",
+        CommandBody::AcknowledgeMany { .. } => "acknowledge_many",
         CommandBody::JudgeFindings { .. } => "judge_findings",
         CommandBody::ReleaseJudgment { .. } => "release_judgment",
     }
@@ -184,12 +188,13 @@ fn decision_envelope(req: &CommandRequest, decision: &CommandDecision) -> (Envel
             reason,
             current_work_id,
             evidence,
+            transient,
             ..
         } => {
-            // A capacity refusal persisted no decision: its allocated
+            // A transient refusal persisted no decision: its allocated
             // command id names no ledger row, so the envelope must not
             // present it as a recorded command identity.
-            if *reason != RejectionCode::CapacityExhausted {
+            if !*transient && *reason != RejectionCode::CapacityExhausted {
                 command.id = Some(command_id.0.clone());
             }
             let mut e = base("rejected");
@@ -436,6 +441,7 @@ mod tests {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         }
     }

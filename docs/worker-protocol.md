@@ -66,14 +66,14 @@ starts no namespace sandbox, writes no request file, and binds no out
 directory. The fixture and contract Workers are exercised
 through their test modes, not through this transport.
 
-`describe` is effect-free from the worker's perspective: it prints the adapter's `WorkerCapabilities` and runtime version, and is run at setup validation and before dispatch to bind the exact declaration into the Invocation request. It is still a spawned process, so it runs through the supervisor's process-control port in its own process group with a bounded wait; a wedged probe is killed with its group. `describe` is fail-closed: when the probe does not answer with a declaration — spawn refused, bound elapsed, non-zero exit, unparseable body, or no adapter identity — the adapter is not selectable and no synthetic declaration is compared or dispatched on. The request is refused as `adapter.declaration_unavailable`, a configuration repair that never masquerades as a version mismatch or an empty capability surface. A request whose Execution can no longer launch is never probed at all.
+`describe` is effect-free from the worker's perspective: it prints the adapter's `WorkerCapabilities` and runtime version, and is run at setup validation and before dispatch to bind the exact declaration into the Invocation request. It is still a spawned process, so it runs through the supervisor's process-control port in its own process group with a bounded wait; a wedged probe is killed with its group. `describe` is fail-closed: when the probe does not answer with a declaration — spawn refused, bound elapsed, non-zero exit, unparseable body, or no adapter identity — the adapter is not selectable and no synthetic declaration is compared or dispatched on. The request is refused as `adapter.declaration_unavailable`, a configuration repair that never masquerades as a version mismatch or an empty capability surface. The refusal distinguishes `probe_timeout` (a bound-elapsed probe sub-probe, transient environmental readiness that is retried with bounded backoff inside the single-source describe budget) from `declaration_failed` (a deterministic non-zero/parse/shape/spawn refusal); both stay fail-closed, and a timeout retry never turns into a reduced capability declaration or bypasses the stored-binding check (#810). A request whose Execution can no longer launch is never probed at all.
 
 | Path inside the sandbox | Owner and mode | Contents |
 | --- | --- | --- |
 | `/taisan/request.json` | Supervisor writes before spawn; read-only bind | Canonical `WorkerRequest`; its digest is stored with the request |
 | `/taisan/out/` | Fresh per-Invocation directory under the installation state root; read-write bind | `report.json`, `runtime.log` (bounded stream copy), optional `checkpoint.json`, and assessment scratch |
 | `/workspace` | The Execution's managed workspace; read-write bind for `coding`/`fix`, read-only bind for `invariant_check`/`review` | Git worktree on `work/<work_id>`; the only writable source tree for a writer |
-| `/taisan/runtime-auth` | Read-only bind of only the selected runtime credential file, if the credential reference resolves to a file | Never repository-host credentials |
+| `/taisan/runtime-auth` | Read-only bind of only the selected runtime credential file, if the credential reference resolves to a file; absent on `describe` probes, whose grant never stages or mounts it (#580) | Never repository-host credentials |
 | `/taisan/provider-config` | Supervisor-validated, read-only bind | Non-secret model/provider configuration as the `taisan.worker.bindings/1` contract document ([runtime-bindings.md](runtime-bindings.md): model identity, endpoint host, adapter-owned extensions); no credential value and no workspace override |
 
 Provider-config delivery, the runtime credential reference, the
@@ -182,10 +182,36 @@ A pre-publication correction binds the exact predecessor artifact, Work/specific
 | Role | Translation | Report contents |
 | --- | --- | --- |
 | Coding / Fix | Prompt built from goal, source snapshots or finding occurrences, constraints, and verification argv. Edits and local commits allowed in `/workspace`. Publication tools and outer loops are disabled by the shim's tool allowlist and by the absence of credentials | `claimed_head`, optional `claimed_checks`; the commit itself is handed off by the supervisor |
-| InvariantCheck | The supervisor prepares a read-only checkout of the exact artifact commit. Prompt lists every invariant ID of the approved set. Edits are not allowed (workspace bind is read-only for this role) | One `ReportedInvariantItem` per invariant; #51 decides coverage and validity |
+| InvariantCheck | The supervisor prepares a read-only checkout of the exact artifact commit. Prompt lists the approved set's invariant IDs that still owe a model verdict — every item whose declared mechanical proof the machine owns is named separately instead: *mechanically proven* (a bound `pass` verification record already satisfies it) or *machine-bound, unresolved* (its declared proof has not resolved a pass; only machine evidence can judge it). Neither carries a required verdict. Edits are not allowed (workspace bind is read-only for this role) | One `ReportedInvariantItem` per listed invariant; a member claim for any machine-owned item — proven or unresolved — is rejected coverage. #51 decides coverage and validity |
+
 | CodeReview | Read-only checkout of the exact `DiffTarget`. Prompt covers the immutable diff. `review_source` is a retained snapshot materialized by the supervisor before dispatch — the Worker never fetches remote review input itself; an absent, stale, or undeliverable source makes the request invalid and stops dispatch | `findings` for this single requested source; #51 seals the snapshot |
 
-The shim runs `claude -p` with `--output-format stream-json`, a bounded `--max-turns`, an explicit tool allowlist and permission mode, and `--strict-mcp-config` with an empty MCP config. Flags are hygiene and translation, not enforcement. Exact flags and the stream schema are pinned to the runtime version recorded in `WorkerCapabilities`. A runtime version that differs from the declaration is a configuration repair, not a silent upgrade.
+### Invariant-set item grammar (worker implementors, #602)
+
+`invariant-set.json` items come in two shapes, mixed freely within
+one set: a **legacy string** — the bare invariant id — and a
+**bound object** — `{"id": "…", "proof": {"mechanical":
+["verification_argv[N]"]}}`. The set's body, identity, and digest
+cover both forms identically; Core never rewrites a semantic subset
+into a second body.
+
+Worker rules:
+
+- Parse both shapes. A `proof` object names **machine-owned** items:
+  the Worker must not emit member verdicts for them — a claim is
+  rejected coverage, proven or not. Only non-proof items carry
+  required verdicts.
+- A dispatched request whose stamped set contains any bound item
+  lists `invariant_set_proof_items` in
+  `required_capabilities.capabilities`. Declaring it is honest only
+  when the adapter actually parses both shapes — the declaration
+  probe is bound into the request, and negotiation refuses the
+  launch with `capability_missing` when the capability is absent,
+  so the object grammar never reaches a string-only parser. A
+  string-only set never triggers the requirement, keeping old
+  workers compatible.
+
+The shim runs `claude -p` with `--output-format stream-json`, a bounded `--max-turns`, an explicit tool allowlist and permission mode, and `--strict-mcp-config` with an empty MCP config. Flags are hygiene and translation, not enforcement. Exact flags and the stream schema are pinned to the runtime version recorded in `WorkerCapabilities`. A runtime version that differs from the declaration is a configuration repair, not a silent upgrade. This claude-specific surface is one implementation of the neutral shim↔runtime boundary in [runtime-adapter-contract.md](runtime-adapter-contract.md): the flag spelling, credential environment mapping, and output dialect are adapter-owned, selected by `--adapter` on `worker_argv`, and `claude` is the default adapter.
 
 ### start, observe, stop
 
@@ -211,35 +237,93 @@ manifest is separate transfer metadata in a per-Invocation out
 directory. See [handoff manifest custody](handoff-manifest-custody.md)
 for its identity, collection, and acknowledgement rules.
 
-The remote endpoint marks every Worker it launches with
-`TAISAN_REMOTE_INVOCATION=1` in the scrubbed launch environment; only
-under that marker does the remote custody contract apply. The shim
-then sweeps the workspace `artifact.json` manifest and whatever the
-runtime left behind into one produced commit, and rewrites the
+Managed custody is marked by `TAISAN_REMOTE_INVOCATION=1` in the
+scrubbed launch environment. The remote endpoint marks every Worker
+it launches; the local supervisor marks every *contained* launch —
+the custody sandbox carries no toolchain, so the declared
+`verification_argv` defers to the supervisor verification stage on
+either side rather than running inside the worker. Only under the
+marker does the custody contract apply. The shim
+then sweeps whatever the runtime left behind into one produced
+commit — the one member never swept in is the reserved manifest
+slot, which the shim writes to the workspace but strips from the
+index, and rides the collection channel as `out/artifact.json`
+instead (#788): a produced commit destined for publication carries
+no orchestrator evidence. The shim rewrites the
 report's `claimed_head` and `continuation.workspace_commit` to that
 commit — the report's head claim names the commit collection
 promotes, so the claim check compares like-for-like, while the
 manifest's embedded `claimed_head` stays the runtime's own head.
 Beside `report.json` the shim writes `out/handoff.json`, the
 `taisan.remote.handoff/1` manifest naming the produced commit and the
-descriptor set the produced tree carries. A local launch never sees
-the marker and keeps the workspace-manifest evidence path; a
-read-only grant sweeps no commit and writes no handoff manifest.
+descriptor set the collection carries — the `artifact.json`
+descriptor's bytes and digest bind the collected member. An
+uncontained local launch
+never sees the marker and keeps the workspace-manifest evidence path;
+a read-only grant sweeps no commit and writes no handoff manifest.
 
-Because the produced commit carries the manifest, a successor run's
-checkout holds the predecessor's bound manifest as tracked content.
-Under the remote marker the shim treats a tracked `artifact.json`
-whose bytes parse as `taisan.worker.artifact/1` as superseded shim
-evidence — the new produced commit carries the current invocation's
-own bound manifest — while any other tracked bytes remain repository
-content it never rewrites (the local `Unfulfillable` collision
-applies unchanged). A produced commit whose only delta over the
-run's expected head is that manifest slot — its add or its
-supersede, still carrying the invocation's own bound manifest — is
-the remote `nothing_produced`, matching the local
-`produced == branch_start` verdict on an empty run; a slot write
-leaving any other bytes is real work the per-artifact verdicts
-judge.
+A chain staged before the manifest moved to the collection channel
+may still hold a predecessor's bound manifest as tracked content.
+Under the remote marker the shim treats an `artifact.json` whose
+regular-file entry in the *pre-run* HEAD tree — the tree the
+invocation started from, captured before the runtime ran — parses
+as `taisan.worker.artifact/1`
+as superseded shim evidence — the workspace write supersedes it and
+the produced sweep drops the slot from the index — while any other
+pre-run entry remains repository content it never rewrites: a
+non-manifest payload, a body beyond the probe bound, or a non-file
+entry such as a symlink, whose blob body is link-target text and
+never manifest evidence (the supervisor's
+local finish/recovery classification in `artifact_fact` applies
+unchanged to non-manifest bytes as `Unfulfillable`, while a tracked
+manifest-shaped entry there classifies as supersede-able
+`ManifestDebris` — the collection-side evidence-binding check keeps
+`Unfulfillable` for any non-`Bound` blob, #826). The slot's class is
+decided by the pre-run HEAD tree, never the runtime-writable
+workspace file, the index, or post-run HEAD: the runtime controls
+all three, and letting any of them classify the slot would let an
+untrusted runtime launder tracked repository content into the
+debris class — by staging the overwrite, or by committing it — so
+an overwrite with manifest-shaped bytes stays in the produced commit
+as the runtime's own `M`, and an honest `git rm` rides the delta as
+`D` either way. Only remote custody has a debris class: an
+uncontained local launch commits no manifest, so a tracked slot
+there is repository content, never superseded evidence. The
+coordinator holds the same line on
+the collection side: when the channel carries the member, a produced
+commit that still holds any entry at the slot — manifest-shaped or
+repository content, file or not — is refused `Unfulfillable`, so a
+produced entry can never be excused by the member's own bytes. A produced commit that never moved
+past the run's expected head is the remote `nothing_produced`,
+matching the local `produced == branch_start` verdict on an empty
+run; the legacy manifest-only delta — a commit-carried bound
+manifest add or supersede and nothing else — classifies the same
+way for collections produced under the old contract, and the
+sweep's own slot-drop does too: a produced delta of nothing but
+the deletion of a tracked manifest-shaped slot removes superseded
+shim evidence, never runtime work. A deletion of tracked
+non-manifest content stays real work.
+
+The custody screen is the one refusal inside managed custody (#780):
+before the managed commit is written it checks the staged diff for
+credential-shaped literals — a private-key block, a token-shaped
+assignment, the sentinels the screen itself mints — and refuses the
+commit when any fire. The Worker then reports `status: failed` with
+`reason.code: commit_screen_refused` and an optional `reason.refusal`
+member carrying bounded evidence: the closed pattern-class labels,
+the flagged `file:line` coordinates, and the marked sentinel shape
+the literals rename to — never the matched bytes. The refusal leaves
+the branch unmoved, so the produce reads `nothing_produced` and the
+verdict is orchestrator-retryable rather than terminal: the
+empty-produce requeue re-drives the producing role under the ordinary
+admission seam, and the retried request carries the bounded evidence
+as a marked `commit-screen-refusal:` `constraints` entry ([v0.3
+contract](v0.3.md) §4, §6.2). An `absent` successor left no report
+and consumed no verdict, so the evidence falls back to the newest
+report-bearing producing Invocation within a bounded lookback (#879).
+A `commit_screen_refused` under any other status is a malformed
+report, and any other `failed` reason keeps the terminal
+`worker_report_failure` settle.
 
 ### Ownership
 
@@ -255,7 +339,7 @@ The workspace's own git config, hooks, and attributes are never executed by trus
 
 ### Fetch direction and trust boundary
 
-The export-transport decision rejects a direct fetch **only for exporting objects out of the runtime-controlled worker workspace**. `build_staging` (workspace materialization) reads the opposite direction, and both of its sources are inside the installation's trust boundary: `RepositorySource.path` is the operator-configured local mirror (the dispatch profile's `source_path`), never the worker workspace, and the handoff repository is installation-owned and contains only verified imported objects. A local-path fetch does spawn `git-upload-pack` inside the source and that server reads its repository's own `.git/config`. Git strips the client's `-c` parameters (`GIT_CONFIG_PARAMETERS`) and environment-scope config (`GIT_CONFIG_COUNT`) from the spawned server's environment before it execs, so the workspace's `-c` hardening — including the `core.alternateRefsCommand=/bin/false` override in `GIT_CONFIG_ARGS` — governs only the staging repository's own git invocations and cannot unset the spawned server's repo-local keys. R317 is still satisfied because neither source is an untrusted revision's repository: the untrusted workspace is only ever exported from as plain bundle data, never trusted as a fetch source.
+  The export-transport decision rejects a direct fetch **only for exporting objects out of the runtime-controlled worker workspace**. `build_staging` (workspace materialization) reads the opposite direction, and both of its sources are inside the installation's trust boundary: `RepositorySource.path` is the operator-configured local mirror (the dispatch profile's `source_path`), never the worker workspace, and the handoff repository is installation-owned and contains only verified imported objects. A local-path fetch does spawn `git-upload-pack` inside the source and that server reads its repository's own `.git/config`. Git strips the client's `-c` parameters (`GIT_CONFIG_PARAMETERS`) and environment-scope config (`GIT_CONFIG_COUNT`) from the spawned server's environment before it execs, so the workspace's `-c` hardening — including the `core.alternateRefsCommand=/bin/false` override in `GIT_CONFIG_ARGS` — governs only the staging repository's own git invocations and cannot unset the spawned server's repo-local keys. R317 is still satisfied because neither source is an untrusted revision's repository: the untrusted workspace is only ever exported from as plain bundle data, never trusted as a fetch source. When a bound base, produced commit, or conflict target is absent from the mirror, workspace preparation may run one bounded refresh pass against that operator-owned mirror's own `origin` remote (#848): an advertised-ref fetch plus a raw-object fetch for each missing bound object, sharing one 30 s fetch ceiling, bounded by a 160 s per-mirror lock wait (an in-process mutex plus an exclusive `flock` on a lock file in the mirror's resolved common git dir, resolving a gitfile checkout's `gitdir:` target and its `commondir` pointer, and covering the 30 s fetch ceiling plus each timed-out invocation's two 2 s teardown drain waits) and a 5 s ceiling per local git check, run coordinator-side with hooks and fsmonitor disabled, the operator's `gh auth git-credential` helper pinned, and only the https and file transports admitted; the Worker never sees the mirror, its remote URL, or the helper's credentials. A Work's first Coding request additionally resolves its immutable base from the mirror's refreshed target ref (#869); a later Coding request for the same Work (retry, resume, or empty-produce re-drive) reuses the base already frozen in its newest prior Coding request body instead of re-resolving a moved target (a bodyless legacy v1 Coding history reuses the live `ws-<work>` receipt base when present, otherwise the newest acknowledged handoff base; when neither records a base and a non-empty or unreadable managed workspace exists it refuses `request.base_unavailable`, and only with no recorded base plus absent/empty workspace content or an unavailable workspace root does the first v2 base resolve fresh). For the first resolution: the request deadline and the closed-envelope validation run before any external base resolution, so an already-expired or invalid request refuses `request.invalid` without fetching or mutating the mirror. With an `origin` remote configured, one bounded fetch of `refs/heads/*:refs/remotes/origin/*` runs under the same hardened configuration and per-mirror lock, the target branch is named by the Work's adopted change binding — an unusable recorded target-branch hint refuses rather than falling back to another branch — the mirror's `origin/HEAD`, its checked-out branch when a matching remote ref exists, or its declared branches (preferring `main`, else requiring exactly one); git-valid branch components carrying characters such as `+`, `@`, or `refs/…`-looking names are accepted after the literal ref prefix is added. The resolved commit is advanced into and verified against the mirror's `HEAD` and frozen into the durable request body. A configured-but-unusable origin (a non-zero probe, an empty/missing URL, or an exit-2 probe with `remote.origin.*` keys present) refuses `request.base_unavailable` as a failed origin probe rather than reading as no remote; only a truly unconfigured remote skips the fetch. A fetch, resolution, or update failure refuses `request.base_unavailable` with a bounded diagnostic — never a silent fallback to an older cached ref or the mirror `HEAD`. Later target movement never rewrites an existing Work's recorded base, and workspace staging verifies `refs/heads/taisan-base` equals the pinned base. Mirror `HEAD`/branch updates compare-and-swap against the HEAD observed under the lock before the refresh/resolution window so an external advancement refuses rather than regressing `HEAD`; an unborn detached HEAD that cannot supply a comparable old object refuses alignment rather than issuing an unguarded update. A failed or skipped refresh is reported as a bounded, single-line diagnostic naming the stage and a credential-free detail — a bounded git error excerpt or timeout reason for a failed fetch, or the bounded skip reason (lock contention, unconfigured origin) — with URL/userinfo-shaped tokens and the mirror's own origin URL and path redacted, in the durable `LaunchRefused` observation and the refusal detail (#867); the mirror is not periodically refreshed — on-demand refresh at preparation is the only bound-object correctness requirement.
 
 What the spawned server does read is the trusted source's repository-local configuration. Most of it is non-executable (`uploadpack.allowFilter`, `uploadpack.allowTipSHA1InWant`, and similar), but exec-capable keys such as `core.alternateRefsCommand` can also be honored when the source configures alternates. That is acceptable because both sources are installation-controlled — the operator's mirror and the installation-owned handoff repository — so their configuration sits inside the same trust boundary as the objects fetched from them and is not attacker-controlled input. Git also ignores `uploadpack.packObjectsHook` from a repository's own `.git/config` on every release that provides the hook, but the direct fetch is safe because of the trust boundary, not because of a minimum git version; this is stated in a comment at both fetch arms. The fetch transport itself is unchanged: `build_staging` keeps the direct `git fetch` and does not rewrite it as bundle-as-data.
 
@@ -283,6 +367,79 @@ Durable acknowledgement means the store row is `acknowledged` **and** the ref re
 
 Each recovery attempt counts against the existing artifact-recovery bound (3 attempts / 30 min by default), not `max_invocations`. A writer that may still be alive blocks export entirely.
 
+### Durable invocation lifecycle evidence (#888)
+
+Abnormal termination must leave more than the final report and artifact. The
+supervisor and a remote executor endpoint therefore persist one bounded,
+credential-free `taisan.invocation.lifecycle/1` record per Invocation,
+incrementally at meaningful transitions (prepared, start intent, process
+spawned, running progress, report/log/handoff observed, stop requested,
+deadline enforced, exit observed, stop proof, collection, acknowledgement,
+executor restart). The record carries the Invocation identity, role and task
+kind, process identity, observed start time, lifecycle phase, bounded
+milestone history (last meaningful progress), explicit exit-status / signal /
+timeout states (`unknown` when unobtainable), interruption evidence, report
+and log presence, artifact custody state, and collection/recovery state.
+
+The endpoint writes the sealed record under its request directory
+(`lifecycle.json`) before an effect-bearing transition is treated as settled,
+retains it as durable metadata through acknowledgement/body reclamation and
+retention (#336), and attaches the bounded snapshot to worker operation
+receipts. The coordinator persists the snapshot as an observation when it
+reconciles receipts only after validating every bounded schema field and
+checking that the embedded request, invocation, execution, work, role, task
+kind, bound incarnation, and observer endpoint/incarnation identity match the
+receipt, request, and recorded executor-binding invocation identity (a pending
+dispatch receipt persists without an Invocation row; dispatch's consume commit
+later dedupes the same snapshot by digest); identical snapshots dedupe by digest.
+Lifecycle snapshots carried by dispatch inline and chunked prepare receipts,
+start receipts before the consume commit, chunked collect transfer leg receipts
+(declare, chunk, and finalize), acknowledge receipts, and non-adopted
+different-incarnation observe probes are persisted the same way. Coordinator
+lifecycle persistence is diagnostic-only on every receipt path: a failed
+lifecycle observation insert degrades to missing evidence and never aborts
+reconcile receipt handling, stop-proof adoption, collection, or
+acknowledgement. A durable stop proof is terminal lifecycle authority; replay
+and executor restart repair nonterminal lifecycle evidence to Stopped before
+any restart-observation update. Leader exit with surviving recorded
+descendants is not final exit: output absence and artifact custody stay open
+until every recorded identity stops, and a later present handoff repairs a
+prior Missing custody state once. The endpoint omits the supplemental lifecycle
+member when attaching it would overflow `MAX_RECEIPT_BYTES`, so a near-bound
+valid result keeps its original verdict. A
+worker-planted `out/objects.bundle` is never collected or reported as object
+bundle custody; only the executor-owned request-directory bundle named by the
+actual collection item set is observed. The local supervisor writes the same
+snapshot shape directly to the observation log and aggregates artifact
+custody across the complete required-artifact set; a lifecycle read or write
+failure degrades to missing evidence and never aborts launch, stop, or finish
+processing. Terminal local lifecycle evidence commits before the terminal
+process observation, is idempotent across a finish retry, and the child is
+reaped immediately once the terminal process observation commits. While a worker runs, each
+output member records only its first observed state (presence or unsafe
+class); final exit settles the full inventory, so worker-controlled byte
+growth or file-type churn cannot append lifecycle evidence on every poll. An
+observe landing during stop escalation or after settlement never regresses
+the lifecycle phase back to `running`; a terminal launch-refused record is
+never mutated by later stop proof, collection, acknowledgement, or reclamation
+outcomes, an acknowledged collection's recorded identity and digest are
+settled evidence that a late retention reclamation never overwrites, and a
+transition back to `running`
+clears stale start-outcome or prior-exit termination evidence to the pending
+state while retaining earlier milestones in bounded history. Deadline enforcement preserves an
+existing ExecutorRestart interruption class while recording explicit timeout
+evidence and the DeadlineEnforced milestone, keeping the restart class through
+settlement.
+Report/log content, credentials, argv, and workspace bytes never enter the
+record — only bounded identities, closed tokens, timestamps, sizes, and
+durations.
+
+Lifecycle evidence is diagnostic evidence only. It never satisfies a gate,
+never replaces writer-stop proof, never binds an artifact, and never relaxes
+artifact-recovery or retention bounds. Missing lifecycle evidence is never
+read as success; a corrupt sealed record fails closed rather than reading as
+absent.
+
 ### Evidence validity
 
 | Evidence | Absent | Valid for the exact schema/identity/revision | Invalid (retain record and reason) |
@@ -294,7 +451,7 @@ Each recovery attempt counts against the existing artifact-recovery bound (3 att
 | Workspace commit | Branch unchanged: `nothing_produced` for Coding/Fix | Descends from `base`, on the managed branch | Not a descendant, different branch, or history rewrite below `base`: invalid artifact |
 | Export bundle | Absent: re-export within bounds | `bundle verify` passes and contains `produced` | Corrupt or contains unexpected refs: discard and re-export; repeated corruption becomes invalid |
 | Handoff ref / acknowledgement | Absent: no publication, no verification | Ref equals `produced`; manifest digest matches the row | Ref differs, digest differs, or connectivity fails: invalid, never published |
-| `VerificationResult` | Not yet run: requirement pending | Argv, environment profile, artifact, and commit exact; completed | Different artifact/argv/profile, or runner killed: `Inconclusive` or invalid, never passing |
+| `VerificationResult` | Not yet run: requirement pending | Argv, environment profile, artifact, and commit exact; completed (`Pass`/`Fail`, or typed-contract `Insufficient`/`InfrastructureError`) | Different artifact/argv/profile, or runner killed: `Inconclusive` or invalid, never passing; `Insufficient`/`InfrastructureError` are never a violation and never proof |
 | Capability declaration | `describe` fails: adapter not selectable (`adapter.declaration_unavailable`, fail-closed — no synthetic declaration is compared) | Fresh `describe` of the bound argv matches the request's stored binding field-for-field | Per-field mismatch with the stored request binding: configuration repair, no start, terminal for that binding (abandon and re-issue under a new request) |
 | Isolation preflight | Not run: dispatch refused | All probes pass for this profile | Any probe fails: dispatch refused with repair prerequisite |
 | Stop proof | Not established: `uncertain` | Every recorded identity stopped, namespace init gone | Contradictory inspection: `uncertain`, Attention after threshold |
@@ -311,6 +468,7 @@ The reference adapter declares `checkpoints: WorkspaceCommits`: WIP that the run
 2. Run that argv in the recorded verification sandbox profile. Tracked source inputs are read-only. Build outputs and temporary files use separate per-command writable directories that cannot shadow tracked inputs. The out directory is per-command, there are no runtime credentials, and the same PID namespace stop rules apply. A command requiring source mutation is incompatible with this profile and needs an explicit validated profile decision; its result cannot silently certify the original commit.
 3. Egress: denied by default. The effective allowlist for a command is the installation-level verification allowlist plus the egress hosts the Work declared in `required_capabilities` at admission — enforced through the same CONNECT-proxy mechanism, CONNECT-only on port 443 with DNS resolved by the proxy, TLS uninspected. The allowlist never contains model-API hosts, and its digest is part of the recorded environment identity. A command needing an undeclared host fails; a Work that needs hosts it did not declare is an admission gap, never a reason to open the network silently.
 4. Record `VerificationResult{requirement, artifact, commit, argv, environment: profile digest, result, output}` with bounded output. A timeout or a killed runner is `Inconclusive`, never `Failed` with an invented exit code and never `Passed`.
+5. **Exit-code contract (#854).** A declared argv whose exact first element is the reserved marker `taisan-verify-exit-contract=v1` opts into the typed exit-code contract. The marker is stripped before execution on both the local and the endpoint runner; the declared argv (marker included) stays verbatim in `verification_argv[N]`, command-set/argv digests, proof binding, `VerifyTaskV1.argv`, and recorded evidence. Exit codes then map as: `0` → `Pass`, `1` → `Fail`, `2` → `Insufficient` (verification input/target insufficiency), `3` → `InfrastructureError` (verifier infrastructure failure), any other nonzero exit → `Inconclusive` (outside the declared contract); signal/timeout/spawn failure/typed refusal stay `Inconclusive`. Every argv without the exact leading marker keeps the legacy contract (`0` → `Pass`, any nonzero → `Fail`). Only `Pass` satisfies `proof.mechanical`; `Insufficient` and `InfrastructureError` are typed non-verdicts that record distinct repair dispositions, never an invariant violation and never a pass, and hold no finality over their binding — the slot stays re-runnable so a post-repair re-verification's verdict supersedes them. A marker with no following command is a `verify_task.invalid` wire refusal (and a local `Inconclusive`). The endpoint `VerifyCommandEvidence.outcome` closed set adds `insufficient` and `infrastructure_error`; the collector records them under the parsed resolved environment digest, while `unavailable` keeps the operational bound marker. Existing commands without the marker are unaffected; see [mechanical-proof-decision.md §8m](mechanical-proof-decision.md#8m-typed-exit-code-contract-854) for deployment ordering and rollback.
 
 The runner is a supervised effect of the CLI loop, not a Worker Invocation; it is bounded by its own per-command timeout and the Execution deadline.
 
@@ -338,7 +496,7 @@ The runner is a supervised effect of the CLI loop, not a Worker Invocation; it i
 - **Filesystem.** Read-only binds of the system directories the runtime and toolchain need; tmpfs for `HOME`, `/tmp`, and `/run`; read-write binds only for `/workspace` (read-only for InvariantCheck and CodeReview) and `/taisan/out`; read-only bind of `/taisan/request.json`, the supervisor-validated `/taisan/provider-config` contract document, and, if needed, the single runtime credential file. The profile also declares the CA trust-store locations a TLS runtime needs — bundle files and hashed directories at their conventional distribution paths — and each that exists on the host is bound read-only at its own path; a declared path absent on the host is skipped, never relocated, and `/etc` is never mounted wholesale. The owner's home directory, other workspaces, the state store, the handoff repository, and installation config are not mounted.
 - **Credentials.** The environment is constructed from an allowlist, not inherited. Runtime credentials come from a credential reference resolved by the supervisor and passed as an environment variable or a read-only file; their values never appear in argv, request files, logs, or evidence. No repository-host credential, git credential helper, SSH agent socket, or keyring socket enters the sandbox. Git inside the sandbox pins its rules through the environment, because repository-local `.git/config` outranks `GIT_CONFIG_GLOBAL`: `GIT_ALLOW_PROTOCOL=file` denies every transport except the local one regardless of any `protocol.<name>` a workspace plants, and an empty `credential.helper` at `GIT_CONFIG_COUNT` command scope clears every helper a lower scope accumulated. The generated `GIT_CONFIG_GLOBAL` config carries the same rules (`credential.helper=` and `protocol.allow=never` except `file`) as a second layer. The profile's declared commit identity arrives through the same environment as `GIT_AUTHOR_*`/`GIT_COMMITTER_*` — the sandbox has no `/etc/passwd` and git config is sealed, so without it the runtime's local `git commit` fails outright — and the first existing declared trust-store file and directory are exposed as `SSL_CERT_FILE`/`SSL_CERT_DIR` for runtimes whose TLS defaults differ from the bound locations.
 - **Network (N1, mandatory).** `--unshare-net` leaves only loopback. A taisan-owned CONNECT proxy outside the sandbox listens on a Unix socket bound into the sandbox and exposed to the runtime as `HTTPS_PROXY` through an in-sandbox relay. The proxy allows CONNECT only to the configured model-API host names and port 443, resolves DNS itself, logs allowed and denied destinations as bounded evidence, and denies everything else. TLS is not inspected. Coding, Fix, InvariantCheck, and CodeReview Invocations all get the same model-API-only proxy. Read-only assessment roles need model access too. The supervisor verification runner gets no proxy or runtime credentials.
-- **Process.** `--unshare-pid` makes bwrap's child the PID-namespace init; `--die-with-parent` and `--new-session` prevent survival after the supervisor-spawned leader and terminal injection.
+- **Process.** `--unshare-pid` makes bwrap's child the PID-namespace init; `--die-with-parent` and `--new-session` prevent survival after the supervisor-spawned leader and terminal injection. The parent-death signal is thread-scoped: every supervised spawn forks on a single process-lifetime launcher thread, so the flag binds the sandbox to the supervising *process*'s death — never to the op thread that dispatched the launch.
 
 ### Process descendants and stop proof
 

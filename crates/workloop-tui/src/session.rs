@@ -311,12 +311,17 @@ impl<'a, S: Store> TuiSession<'a, S> {
                     .ok_or("no current execution to retry")?,
             },
             Action::Resume => CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 work_id,
                 expected_work_version,
                 execution_id: detail
                     .current_execution_id
                     .clone()
                     .ok_or("no current execution to resume")?,
+                // The TUI resume carries no operator note; `--note` is
+                // a CLI flag only (#704).
+                note: None,
             },
             Action::Cancel => CommandBody::Cancel {
                 work_id,

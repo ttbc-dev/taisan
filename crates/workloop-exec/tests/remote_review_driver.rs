@@ -142,6 +142,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -179,6 +182,8 @@ fn bound_endpoint() -> BoundEndpoint {
         endpoint_credential_ref: "env:EXECUTOR_CRED".into(),
         coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
         allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+        limits: limits(),
+        max_concurrent_invocations: 1,
     }
 }
 
@@ -283,6 +288,7 @@ fn remote_supervisor_bounded(
         remote_verify: None,
     })
     .with_v2_dispatch(V2Dispatch {
+        workspace_root: None,
         bodies: rig.bodies.clone(),
         sources: vec![RepositorySource {
             repository: repo(),
@@ -298,7 +304,6 @@ fn remote_supervisor_bounded(
         verification_egress_hosts: vec![],
     })
     .with_remote_dispatch(driver)
-    .with_remote_limits(limits())
 }
 
 // ---------------------------------------------------------------------
@@ -636,6 +641,7 @@ fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -866,6 +872,7 @@ fn seed_remote_review(rig: &Rig, tag: &str) -> Seeded {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: Some(remote_placement()),
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -2621,6 +2628,21 @@ fn an_over_bound_collection_records_limit_exceeded() {
         "a produced-but-undeliverable report is Invalid evidence, never Absent"
     );
 
+    // #670: the sealed refusal is permanent under the bound — the
+    // Execution settles `failed` naming it rather than parking on a
+    // round that can never land.
+    let execution = rig
+        .store
+        .transact(|tx| tx.execution(&seeded.execution_id))
+        .unwrap()
+        .expect("execution row");
+    assert_eq!(execution.state, ExecutionState::Failed);
+    assert_eq!(
+        execution.terminal_code.as_deref(),
+        Some("collection_limit_exceeded"),
+        "the terminal code names the durable refusal"
+    );
+
     // The durable verdict replays: another pass collects nothing.
     drive_remote(
         &rig.store,
@@ -3068,6 +3090,7 @@ fn a_lost_fence_fact_is_re_reported() {
                     fenced_class: Some("record_corrupt".into()),
                     next_attempt_unix_ms: 0,
                     updated_seq: 1,
+                    settled: false,
                 },
                 expected_seq: 0,
             })

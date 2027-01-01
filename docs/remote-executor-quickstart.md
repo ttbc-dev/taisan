@@ -89,7 +89,7 @@ mid-bootstrap abort.
 
 | Check | Command / condition |
 | --- | --- |
-| Coordinator: `taisan` built or installed | `taisan --version` |
+| Coordinator: `taisan` built or installed | `"$TAISAN" --help` (`TAISAN` set in §4.2) exits 0 and prints usage; record the version with `"$TAISAN" --version` |
 | Coordinator: ssh client | `ssh -V` (OpenSSH; `BatchMode` required) |
 | Coordinator: python3 (digest derivation) | `python3 --version` |
 | macOS coordinator: Lima installed | `limactl --version` (`brew install lima`) |
@@ -137,6 +137,15 @@ cargo build --release -p workloop-cli --bin taisan
 cargo build --release -p workloop-fixture-worker
 # real recipe only:
 cargo build --release -p taisan-worker-claude
+```
+
+Pin the freshly-built coordinator binary for the rest of this run —
+later commands must exercise *this* revision, not whatever `taisan`
+may already sit on `PATH` (e.g. a package-manager install):
+
+```bash
+export TAISAN="$PWD/target/release/taisan"
+"$TAISAN" --help    # preflight: usage prints, exit 0
 ```
 
 Endpoint binaries — build for the endpoint's architecture
@@ -271,7 +280,8 @@ remote-bound role without it refuses `placement_unavailable`.
     "expected_identity_digest": "<digest from §4.5>",
     "endpoint_credential_ref": "file:/home/operator/.config/taisan/executor/endpoint.cred",
     "coordinator_credential_ref": "file:/home/operator/.config/taisan/executor/coordinator.cred",
-    "allowed_protocols": ["taisan.executor/1"]
+    "allowed_protocols": ["taisan.executor/1"],
+    "limits": { "max_output_bytes": 67108864 }
   },
   "roles": { "coding": "remote" }
 }
@@ -292,6 +302,27 @@ record (fixture adapter — no model, no GitHub). Notes:
 - Unknown keys anywhere in `placement` are refused at the dispatch
   boundary with a bounded config error — a misspelled role never
   silently degrades the policy.
+- `endpoint.limits` is optional (#670): `max_input_bytes`,
+  `max_output_bytes`, `max_item_count`, `operation_timeout_ms`, each
+  nonzero when present and each defaulting to the documented values
+  (64 MiB input, 16 MiB output, 4096 items, 120 s operation timeout)
+  when absent — leave the table out to keep the defaults; the example
+  raises only the output bound. The resolved limits seal into every
+  binding the endpoint mints: raising the bound later affects only
+  requests admitted (or formally retried) after the change. The
+  endpoint itself also refuses at prepare when staged input plus the
+  declared output bound exceeds its `max_state_bytes`, so an
+  impossible combination fails before the run it would have paid for.
+  A permanently-refused collection settles the Execution `failed`
+  (`collection_limit_exceeded`) — recovery is a bound change plus
+  `retry`, not an in-place repair.
+- `endpoint.max_concurrent_invocations` is optional (#696): the
+  execution-slot count the endpoint admits across live Worker and
+  `verify-task/1` invocations at once — `1` when absent (the pre-#696
+  single-slot semantics), `0` refused at the boundary. The endpoint's
+  own `endpoint.toml` `max_concurrent_invocations` should match: the
+  sealed binding's bound drives the coordinator's slot probe, while
+  the endpoint enforces its configured count on every start.
 - The `selector` section in the example enables deterministic
   `propose --snapshot` admission (§6); omit it to refuse selector
   admission.
@@ -322,7 +353,7 @@ the incarnation. There is no standalone ping — the real check is the
 first remote dispatch's handshake, which surfaces typed refusals on
 failure (`endpoint_mismatch`, `configuration_mismatch`, …).
 
-**Check** (coordinator side): `taisan --db <db> --config <record>
+**Check** (coordinator side): `"$TAISAN" --db <db> --config <record>
 work-list` validates the record parses; the first `run` pass exercises
 the session.
 
@@ -346,17 +377,22 @@ containment primitive is needed.
    (`roles.coding = "remote"`).
 2. Endpoint: `endpoint.toml` as shipped — fixture `worker_argv`,
    `taisan-reference-v0.1`.
-3. `git init /abs/path/to/local-checkout && git -C <it> commit
-   --allow-empty -m init` — `source_path` must resolve a base
-   revision, or dispatch refuses `request.base_unavailable` before any
-   session is attempted.
-4. `taisan --db smoke.db --config workloop.config.json submit
+3. `git init /abs/path/to/local-checkout` then give the scratch repo a
+   committer identity *inside that repo* and commit:
+   `git -C <it> config user.name smoke && git -C <it> config
+   user.email smoke@localhost && git -C <it> commit --allow-empty
+   -m init` — `source_path` must resolve a base revision, or dispatch
+   refuses `request.base_unavailable` before any session is attempted.
+   The repo-local `git config` calls are required on a clean machine:
+   `git commit` fails without an identity and you should not rely on a
+   global one existing.
+4. `"$TAISAN" --db smoke.db --config workloop.config.json submit
    --intent "remote smoke"` → a `work_id`.
-5. `taisan --db smoke.db --config workloop.config.json run --ticks 4
+5. `"$TAISAN" --db smoke.db --config workloop.config.json run --ticks 4
    --interval 5` — one pass dispatches remote Coding (session open →
    `prepare` → `start`), later passes collect the report and artifacts
    (`observe`/`collect`/`acknowledge`).
-6. Observe: `taisan ... work-detail --work <id>` shows the request's
+6. Observe: `"$TAISAN" ... work-detail --work <id>` shows the request's
    `executor`, endpoint binding, and liveness — `refused` rows carry
    the typed refusal class (coordinator-side `request.*` classes, or
    the endpoint's typed reason such as `configuration_mismatch` /
@@ -375,7 +411,7 @@ rows to probe deliberately:
 - stop `serve` or point `host` at nothing → `placement_unavailable`
   (session open fails before any operation).
 
-Selector composition, deterministic: `taisan ... propose --snapshot
+Selector composition, deterministic: `"$TAISAN" ... propose --snapshot
 docs/examples/v0.4/selector-snapshot.json` admits the snapshot's
 proposal through the same `submit` path (the `selector` section must be
 present). The admitted Work then waits on the fixture adapter's
@@ -387,6 +423,92 @@ containment — pair `workloop.config-all-remote.json` with
 `endpoint.toml`'s `[verification]` section uncommented. Review and
 InvariantCheck launch read-only under real containment, still
 deterministic (the fixture Worker emits its report, no model call).
+
+### 6.1 A second smoke: fresh-db placement rules
+
+Two operational rules apply whenever a new coordinator database runs
+against an installation or endpoint that already served a run. Both
+were hit live during the v0.4 acceptance runs; neither is a defect,
+but the published procedure must name them.
+
+**One database per directory (the custody root is the db's parent).**
+The coordinator's store-backed state root — workspaces, artifact
+custody, collected bodies — always resolves to the db file's parent
+directory. `--state-dir` does not relocate it; it steers only
+intake/init/check path resolution. Placing a second `--db` beside an
+earlier one (e.g. `--db /tmp/p1.db` next to `/tmp/acc-b.db`) makes the
+two runs share custody: the second run's first artifact collection
+fails `invalid/ref_conflict` because the produced artifact ref is
+already claimed. Keep every smoke db inside its own directory:
+
+```bash
+mkdir -p /tmp/smoke-2
+"$TAISAN" --db /tmp/smoke-2/smoke.db --config workloop.config.json run
+```
+
+**Archive endpoint request records between fresh databases.** A fresh
+coordinator db re-mints request ids from `e-1:inv:0`. The endpoint's
+durable `requests/` records from earlier runs survive, so the first
+remote `prepare` is refused `conflicting_replay` and the execution
+parks `paused` on `request.placement_unavailable` pending an operator
+decision. Move the stale records aside on the endpoint, then resume:
+
+```bash
+# on the endpoint host — records are sealed evidence, archive, don't delete
+mkdir -p ~/taisan/state/requests-archived-$(date +%Y%m%d)
+mv ~/taisan/state/requests/* ~/taisan/state/requests-archived-$(date +%Y%m%d)/
+
+# on the coordinator
+"$TAISAN" --db <db> --config <config> resume \
+  --work <w> --execution <e> --expected-version <v>
+```
+
+Only archive records whose owning runs have settled — every record in
+`requests/` is an acknowledged/terminal leftover from a finished
+coordinator db. Never move a record that could still be in flight
+(uncollected work, a live `--interval` run on another db): archiving an
+in-flight record orphans its durable receipt and the collection replay
+loses its binding. When in doubt, leave it — a stale record only costs
+one `conflicting_replay` pause.
+
+The same collision fires between two *live* databases dispatching to
+one endpoint — a second concurrent coordinator re-mints the same
+request ids. Run concurrent live arcs against separate endpoints, or
+accept the `conflicting_replay` pause and resume after archiving.
+
+**Related operational notes** (also observed live; `resume` recovers
+each):
+
+- A remote `start` can be refused `input_invalid` or `limit_exceeded`
+  on first dispatch — the endpoint's describe-probe is bounded by the
+  shared describe budget (10 s per-attempt inner sub-probe budget plus
+  bounded timeout retries, teardown, and spawn margin;
+  `workloop-core::describe_budget`, #862/#810)
+  and the endpoint holds a bounded execution-slot pool (one slot by
+  default; `max_concurrent_invocations`, #696) whose release can lag
+  the collection acknowledgement. `resume` redispatches cleanly.
+- The coordinator's local git mirror must observe a produced head
+  before review mints; a `placement_unavailable`/`stale` pause on the
+  review mint is cured by `git -C <mirror> fetch origin` + `resume`.
+  Local writer workspace preparation refreshes a missing base,
+  produced commit, or conflict target from the mirror's `origin`
+  automatically (one bounded refresh pass: 30 s fetch ceiling, 160 s
+  per-mirror lock wait, 5 s per local check, #848), so conflict-repair
+  Fix launches no longer need that manual fetch; a failed or skipped
+  refresh now surfaces its stage and a bounded credential-free detail
+  (a git error excerpt or timeout reason when a fetch fails, or the
+  bounded skip reason for lock contention/unconfigured origin) in the
+  launch refusal (#867).
+  A Work's first Coding
+  request resolves its immutable base from the refreshed target ref and
+  moves the mirror `HEAD` to that commit (#869), and later Coding
+  requests for that Work reuse the recorded base, so a stale detached
+  mirror no longer pins new works to an old commit; the remote
+  export/review mint path still requires the mirror to already carry
+  the produced head.
+- On Endpoint A (the Lima guest) the executor is a manual process —
+  restart `taisan-executor serve` on the staged binary before any
+  guest-bound dispatch and note the fresh incarnation id.
 
 ## 7. Placement profiles
 
@@ -523,7 +645,7 @@ in its own `state_root`.
 Never destroy the endpoint while it might hold uncollected work. The
 order is load-bearing:
 
-1. **Drain the coordinator**: run `taisan ... run` passes until
+1. **Drain the coordinator**: run `"$TAISAN" ... run` passes until
    `work-list`/`attention` show no remote-bound Work pending
    collection, and `work-detail` shows remote executor rows at
    terminal state (collected + acknowledged). Acknowledgement tombstones
@@ -546,8 +668,9 @@ order is load-bearing:
 
 ## 11. Non-claims
 
-- One endpoint, one coordinator, one execution slot — no multi-tenancy,
-  pooling, provisioning, or discovery. Additional endpoints are separate
+- One endpoint, one coordinator, one bounded execution-slot pool
+  (a single slot by default) — no multi-tenancy, pooling,
+  provisioning, or discovery. Additional endpoints are separate
   installations, not this contract.
 - The vz/Lima recipe is measured on one arm64 Mac only; Intel-Mac and
   Linux-host numbers are unverified absences, not claims.

@@ -151,6 +151,9 @@ fn config_full(
         declared_capabilities: declared_set(adapter_id),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -455,6 +458,7 @@ fn submit(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, E
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,

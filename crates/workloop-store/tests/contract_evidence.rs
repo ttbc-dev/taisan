@@ -70,8 +70,10 @@ fn spec(work_id: &str, revision: u64) -> SpecSnapshot {
             sources: vec![],
             constraints: vec!["no network".into()],
             verification_argv: vec![vec!["cargo".into(), "test".into()]],
+            verification_writable_paths: None,
             required_checks: vec![],
             lanes: LanePolicy::default(),
+            invariant_set: None,
         },
         digest: "d".repeat(64),
         approved_by: actor(),
@@ -92,6 +94,8 @@ fn insert_work(work_id: &str) -> Effect {
             provenance: WorkProvenance::Lane,
             created_seq: 0,
             change_binding: None,
+            terminal_intent: None,
+            terminal_intent_seq: None,
         },
         spec: spec(work_id, 1),
         issue_refs: vec![],
@@ -108,6 +112,7 @@ fn execution(exec_id: &str, work_id: &str, state: ExecutionState) -> Execution {
         state,
         waiting_reason: None,
         desired_action: None,
+        stop_cause: None,
         terminal_code: None,
         pause_reason: None,
         repair_prerequisites: vec![],
@@ -133,13 +138,17 @@ fn execution(exec_id: &str, work_id: &str, state: ExecutionState) -> Execution {
         recovery_deadline_unix_seconds: None,
         uncertain_since_unix_seconds: None,
         paused_since_unix_seconds: None,
+        paused_seconds_total: 0,
         next_role: None,
+        resume_note: None,
+        paused_waiting_reason: None,
     }
 }
 
 fn request(req_id: &str, work_id: &str, exec_id: &str, role: InvocationRole) -> Effect {
     Effect::InsertRequest {
         request: InvocationRequest {
+            resume_note: None,
             placement: None,
             request_id: req_id.into(),
             work_id: WorkId(work_id.into()),
@@ -233,6 +242,7 @@ fn round(round_id: &str, work_id: &str, head: &str, occurrences: &[&str]) -> Eff
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             })
             .collect(),
     }

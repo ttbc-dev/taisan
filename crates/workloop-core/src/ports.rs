@@ -100,8 +100,22 @@ pub enum StopReceipt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeOutcome {
     /// The probe exited inside the bound; `success` is the exit status
-    /// and `stdout` its captured output.
-    Exited { stdout: Vec<u8>, success: bool },
+    /// and `stdout` its captured output. `exit_code` is the proven
+    /// normal-exit status — `None` on a signal death or an unproven
+    /// status, which is never invented. `stderr` is the bounded
+    /// diagnostic capture the port retained (a fixed prefix, drained
+    /// to EOF past the cap so a chatty probe can neither grow memory
+    /// nor block on a full pipe); it is diagnostic detail only and
+    /// never part of the declared payload. `stderr_truncated` marks a
+    /// clipped or otherwise incomplete capture — an incomplete
+    /// capture is never reported as a clean empty one.
+    Exited {
+        stdout: Vec<u8>,
+        success: bool,
+        exit_code: Option<i32>,
+        stderr: Vec<u8>,
+        stderr_truncated: bool,
+    },
     /// The bound elapsed: the probe's process group and leader were
     /// signalled to stop and the leader was reaped. No partial output
     /// is trusted.
@@ -133,6 +147,12 @@ pub struct IdentityRead {
     pub host_instance: String,
     /// Repository stable id the observation is pinned to, from config.
     pub repository: String,
+    /// The role binding's credential slot reference (`kind:name`), when
+    /// the binding names one. A reference, never a value: the probe
+    /// resolves it against its own providers so the read authenticates
+    /// under the same credential the publish path will. `None` and the
+    /// `default` slot both mean the transport's ambient identity (#321).
+    pub credential_ref: Option<String>,
 }
 
 /// What a remote identity read observed for one bound actor: the actor
@@ -214,6 +234,11 @@ pub struct CapabilityRead {
     pub host_instance: String,
     /// Repository stable id the read is pinned to, from config.
     pub repository: String,
+    /// The role binding's credential slot reference (`kind:name`), when
+    /// the binding names one — resolved by the probe so the grant axis
+    /// reads the same credential the publish path will. `None` and the
+    /// `default` slot both mean the transport's ambient identity (#321).
+    pub credential_ref: Option<String>,
     /// Required capability names for this role; the answer must carry
     /// one status per name.
     pub capabilities: Vec<String>,

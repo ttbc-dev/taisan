@@ -1,6 +1,6 @@
--- workloop v24 store: current-state tables enforcing structural
+-- workloop v47 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 24` marks the format; a stamped older file with
+-- `PRAGMA user_version = 47` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -34,7 +34,79 @@
 -- docs/review-arming.md §6); v25 reshapes review_arms into the
 -- producer-liveness gate's arm ledger, replaces review_arm_events with
 -- the append-only review_arm_decisions log, adds the change_bindings
--- durable change→Work mapping, and adds works.provenance (#311).
+-- durable change→Work mapping, and adds works.provenance (#311); v26
+-- adds the verification_baselines base-revision failure record (#693):
+-- each work's declared argv set run once on the unmodified base tree,
+-- keyed by (repository, base, environment, command set), so a later
+-- work-verify failure can split introduced-by-change failures from
+-- ones the base already exhibited — and the artifact_verify_envs
+-- environment pin that joins an artifact's own verify environment to
+-- the one baseline row allowed to classify its failures; v27 widens
+-- review_coverage.class for the `declined` coverage class (#694); v28
+-- drops the `REFERENCES artifact_handoffs` fence from
+-- verification_results and verification_runs so an adopted_artifacts
+-- row is a durable verification subject — the union cannot be a schema
+-- foreign key, so the write path enforces it — and adds the
+-- adopted_artifacts.verification_placement pin (#664,
+-- docs/existing-pr-adoption.md); v29 adds the observations_fact_kind,
+-- observations_change, and observations_work expression/column indexes
+-- so per-pass scoped reads stop full-scanning the append-only log, and
+-- the executor_reconcile.settled flag marking a terminal-adopted
+-- request whose operation ledger a later pass never re-reads (#733);
+-- v30 adds executions.paused_seconds_total, the durable per-Execution
+-- pause accumulation the active-time runtime bound subtracts (#710);
+-- v31 adds the executions.resume_note and
+-- invocation_requests.resume_note operator-instruction columns (#704);
+-- v32 adds work_usage.last_dispatch_unix_seconds, the durable stamp
+-- anchoring the no-progress clock at the latest dispatch commit (#748);
+-- v33 widens change_bindings.provenance for the `cli_adopted` tag (#599):
+-- the CLI `adopt` acceptance commit's re-bind names its own write path
+-- instead of sharing `adopted` with the review-arm gate's D2 adoption;
+-- v34 releases parked live-marker `ineligible` refusals (issue claim
+-- or change binding) persisted before the `transient` flag existed —
+-- the ledger rows delete and their linked intake candidates repair to
+-- `capacity_deferred` (#326); v35 adds the intake_pin_releases
+-- append-only operator pin-release record (#789,
+-- docs/intake-identity-storage.md); v36 adds the finding_decisions
+-- append-only per-occurrence decision log review-finding
+-- auto-disposition records on, and finding_occurrences.disposition —
+-- the producer's recorded decidability claim (#787); v37 adds
+-- work_usage.source_refresh_services, the bounded per-source service
+-- cursor the source-refresh queue's least-recently-serviced ordering
+-- reads (#809); v38 adds executions.stop_cause, the typed cause
+-- recorded with a `fail` stop intent so writer-stop settlement names
+-- the reason — not the mechanism — as the terminal code (#816); v39
+-- adds the review_publications durable verdict-publication ledger and
+-- the review_publication_decisions append-only log (#312,
+-- docs/review-publication.md); v40 adds the review_signals durable
+-- head-signal ledger and the review_signal_decisions append-only log
+-- (#334, docs/review-signals.md); v41 adds
+-- work_usage.change_poll_services and work_usage.poll_enqueues, the
+-- bounded per-pair change-poll service cursor and never-serviced
+-- arrival positions (#852); v42 adds
+-- work_usage.human_wait_open_since_unix_seconds, the open anchor of
+-- the execution-less wait a Work holds once its last nonterminal
+-- Execution settled with no open arm able to mint a successor, and
+-- work_usage.human_wait_seconds_at_first_dispatch, the recorded
+-- human-wait baseline at the first-dispatch anchor (#831); v43 adds
+-- executions.paused_waiting_reason, the Waiting lane reason a
+-- source-gate repair pause interrupted so requeue admission restores
+-- the pending verification/publication lane instead of minting a
+-- default Coding Invocation (#892); v44 adds the review_publications
+-- summary-body metadata columns (verdict_sha256, snapshot_id,
+-- snapshot_sha256, category_counts, reconciled_counts) so the hermes
+-- shadow-review summary body is derived from durable obligation fields
+-- (#900); v45 adds work_usage.advisory_transport_retries_used, the
+-- separate cumulative account for definite no-effect failures of
+-- advisory/review-delivery host effects so they can never exhaust the
+-- publication-gating transport retry bound (#911); v46 adds
+-- works.terminal_intent, the durable Work-level operator terminal
+-- intent so cancellation cannot be inferred away by a later-created
+-- Execution, and works.terminal_intent_seq, the committed Command
+-- sequence that recorded that intent — the durable `work_terminal`
+-- Attention boundary (#910); v47 adds review_publications.inline_comments,
+-- the JSON-rendered inline PR review comments for anchored verdict
+-- findings (#904).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -48,7 +120,10 @@ CREATE TABLE IF NOT EXISTS id_counters (
 
 -- Append-only; seq is the global EventSequence (queue order, snapshot
 -- as_of, resume position). alloc_seq inserts a 'tick' row; each applied
--- effect appends a row too, so positions interleave but stay monotonic.
+-- effect appends a row too, so positions interleave but stay monotonic —
+-- except release_slot and the transition-bound claim_free_slot, which
+-- are recorded exactly when they mutate the table (the log records the
+-- mutation, not the attempt).
 CREATE TABLE IF NOT EXISTS event_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -70,7 +145,14 @@ CREATE TABLE IF NOT EXISTS works (
     created_seq INTEGER NOT NULL,
     -- The immutable adoption record (#382): JSON ChangeBinding set only
     -- by `adopt`, null on every submitted Work and on pre-v23 rows.
-    change_binding TEXT
+    change_binding TEXT,
+    -- Durable Work-level terminal intent (`cancelled`); null until an
+    -- operator cancel or a migrated cancelled Work. A later Execution
+    -- row can never clear it (#910).
+    terminal_intent TEXT,
+    -- The committed Command sequence that recorded `terminal_intent`
+    -- (the Work's `work_terminal` Attention boundary, #910).
+    terminal_intent_seq INTEGER
 );
 
 -- Immutable spec snapshots; existing rows are never mutated.
@@ -104,14 +186,46 @@ CREATE TABLE IF NOT EXISTS work_usage (
     work_id TEXT PRIMARY KEY REFERENCES works(id),
     fix_invocations_used INTEGER NOT NULL DEFAULT 0,
     transport_retries_used INTEGER NOT NULL DEFAULT 0,
+    advisory_transport_retries_used INTEGER NOT NULL DEFAULT 0,
     equivalent_failure_streak INTEGER NOT NULL DEFAULT 0,
     equivalent_signature TEXT,
+    -- Retired slot (#817): consumed automatic seconds are derived at
+    -- read time from first_dispatch/human_wait below — nothing reads
+    -- or writes this column. Kept so existing stores stay format-
+    -- compatible; reads must use the derivation, never this value.
+    -- Dropping the column outright is a store-format decision needing
+    -- its own user_version consideration, not an additive change.
     automatic_seconds_used INTEGER NOT NULL DEFAULT 0,
     first_dispatch_unix_seconds INTEGER,
+    -- The latest invocation-request admission; the no-progress clock
+    -- re-anchors at each mint (#748). Null on rows written before the
+    -- column existed — the derivation then anchors as it did before.
+    last_dispatch_unix_seconds INTEGER,
     last_progress_unix_seconds INTEGER,
     human_wait_seconds_total INTEGER NOT NULL DEFAULT 0,
+    -- The open execution-less wait's anchor (#831): set while the Work
+    -- holds no nonterminal Execution and no open arm could mint one —
+    -- the span is human-decision waiting the automatic-time derivation
+    -- charges, folded into human_wait_seconds_total at the next mint.
+    -- Null on rows written before the column existed.
+    human_wait_open_since_unix_seconds INTEGER,
+    -- human_wait_seconds_total at the first-dispatch anchor (#831):
+    -- the automatic window starts at dispatch, so waiting recorded
+    -- before it is never subtracted from it. Null on rows written
+    -- before the column existed — the baseline then reads 0 and the
+    -- pre-#831 derivation is preserved (no retroactive correction).
+    human_wait_seconds_at_first_dispatch INTEGER,
     last_progress_basis TEXT,
-    merge_check_services TEXT
+    merge_check_services TEXT,
+    -- Bounded per-source "last serviced" records ordering the
+    -- source-refresh queue least-recently-serviced (#809) — the same
+    -- shape merge_check_services gives the merge-detection queues.
+    source_refresh_services TEXT,
+    -- Bounded per-pair "last serviced" records ordering the
+    -- change-pair queue least-recently-serviced (#852).
+    change_poll_services TEXT,
+    -- Arrival positions for never-serviced poll targets (#852).
+    poll_enqueues TEXT
 );
 
 CREATE TABLE IF NOT EXISTS executions (
@@ -121,6 +235,11 @@ CREATE TABLE IF NOT EXISTS executions (
     state TEXT NOT NULL,
     waiting_reason TEXT,
     desired_action TEXT,
+    -- The typed cause recorded with a `fail` stop intent (#816),
+    -- carried through writer-stop settlement to the terminal code;
+    -- null on rows written before the column existed and on intents
+    -- recorded without a named cause — their settle keeps `stopped`.
+    stop_cause TEXT,
     terminal_code TEXT,
     pause_reason TEXT,
     repair_prerequisites TEXT NOT NULL DEFAULT '[]',
@@ -137,7 +256,18 @@ CREATE TABLE IF NOT EXISTS executions (
     recovery_deadline_unix_seconds INTEGER,
     uncertain_since_unix_seconds INTEGER,
     paused_since_unix_seconds INTEGER,
+    -- Completed pause spans folded in at each paused->queued exit; the
+    -- active-time runtime bound subtracts this plus the open span (#710).
+    paused_seconds_total INTEGER NOT NULL DEFAULT 0,
     next_role TEXT,
+    -- The operator `resume --note` instruction recorded on this
+    -- Execution (#704), consumed one-shot by the next Coding/Fix
+    -- request mint; null on rows written before the field existed.
+    resume_note TEXT,
+    -- The Waiting lane reason a source-gate repair pause interrupted
+    -- (#892), restored on requeue instead of minting a default Coding
+    -- Invocation; null outside that continuation.
+    paused_waiting_reason TEXT,
     UNIQUE (work_id, ordinal)
 );
 
@@ -180,6 +310,10 @@ CREATE TABLE IF NOT EXISTS invocation_requests (
     -- The immutable executor-placement binding recorded at admission
     -- (#379); null only on rows written before placement existed.
     placement_binding TEXT,
+    -- The operator resume note this mint consumed (#704); the wire
+    -- body builder appends it to task.constraints as the trailing
+    -- marked entry. Null on rows written before the field existed.
+    resume_note TEXT,
     consumed INTEGER NOT NULL DEFAULT 0
 );
 
@@ -236,6 +370,41 @@ CREATE UNIQUE INDEX IF NOT EXISTS observations_dedupe
 CREATE INDEX IF NOT EXISTS observations_execution
     ON observations (subject_execution_id);
 
+-- The Work-scoped half of `observations_for_work` (#733): without a
+-- key on `subject_work_id` the OR-ed read degrades to a full-log scan
+-- inside per-item pass loops.
+CREATE INDEX IF NOT EXISTS observations_work
+    ON observations (subject_work_id);
+
+-- Kind-scoped reads (capability reports, host reads, branch states)
+-- filter the serialized `$.kind` tag; key the tag so they read only
+-- matching rows in durable order instead of deserializing the whole
+-- log (#733).
+CREATE INDEX IF NOT EXISTS observations_fact_kind
+    ON observations (json_extract(fact,'$.kind'), id);
+
+-- Change-scoped reads bind on the recorded (repository,
+-- change_request) in whichever slot the fact carries it — `$.change`
+-- (change_head, check, merge_check, change_merged, change_closed),
+-- `$.subject.change` (a host_read of a pr/check/review subject), or
+-- `$.target.change` (mergeability, review, assessment). An applied
+-- host_action_result carries it inside `$.effects[].change` instead
+-- and is matched through observations_fact_kind (json_each cannot be
+-- an expression-index key). The host half stays out of the key: rows
+-- written before host-instance unification carry raw endpoint
+-- spellings only the canonicalized Rust comparison can match (#733).
+CREATE INDEX IF NOT EXISTS observations_change
+    ON observations (
+        COALESCE(
+            json_extract(fact,'$.change.repository.repository'),
+            json_extract(fact,'$.subject.change.repository.repository'),
+            json_extract(fact,'$.target.change.repository.repository')),
+        COALESCE(
+            json_extract(fact,'$.change.change_request'),
+            json_extract(fact,'$.subject.change.change_request'),
+            json_extract(fact,'$.target.change.change_request')),
+        id);
+
 -- Why each held pending outbox intent stayed unattempted in the pass
 -- that last recorded it (skipped / credential_blocked / deferred),
 -- keyed by intent: `since_seq` marks the first recorded hold and
@@ -291,7 +460,10 @@ CREATE TABLE IF NOT EXISTS finding_occurrences (
     severity TEXT,
     position TEXT,
     thread_id TEXT,
-    summary TEXT
+    summary TEXT,
+    -- The producer's recorded decidability claim (#787):
+    -- 'finding'|'inconclusive', or NULL for sources that never mark one.
+    disposition TEXT
 );
 
 -- One immutable exact-set judgment per sealed round.
@@ -302,6 +474,21 @@ CREATE TABLE IF NOT EXISTS round_judgments (
     set_digest TEXT NOT NULL,
     decisions TEXT NOT NULL,
     actor_id TEXT NOT NULL,
+    seq INTEGER NOT NULL
+);
+
+-- Append-only per-occurrence decision records for a sealed round
+-- (#787): the lane's machine-disposition of a producer-decidable
+-- occurrence and every decision a `judge-findings` submission records.
+-- A re-decision appends a newer row — the latest row per occurrence
+-- resolves the effective disposition.
+CREATE TABLE IF NOT EXISTS finding_decisions (
+    id TEXT PRIMARY KEY,
+    round_id TEXT NOT NULL REFERENCES review_rounds(id),
+    occurrence_id TEXT NOT NULL REFERENCES finding_occurrences(id),
+    choice TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    rationale TEXT,
     seq INTEGER NOT NULL
 );
 
@@ -338,23 +525,30 @@ CREATE TABLE IF NOT EXISTS artifact_handoffs (
 -- artifact_handoffs row, which an externally produced head can never
 -- carry. One row per observed head, minted inside the dispatch
 -- transaction; `artifact_id` is `adopted/<work_id>/<produced>` so it can
--- never collide with a real handoff id, and verification_results — keyed
--- by handoff ids — can never name it.
+-- never collide with a real handoff id. Since #664 the row is also the
+-- durable verification subject: `verification_results` and
+-- `verification_runs` name it, and `verification_placement` carries the
+-- same immutable placement pin the handoff row's column carries.
 CREATE TABLE IF NOT EXISTS adopted_artifacts (
     artifact_id TEXT PRIMARY KEY,
     work_id TEXT NOT NULL REFERENCES works(id),
     produced TEXT NOT NULL,
     base TEXT NOT NULL,
     manifest_digest TEXT NOT NULL,
+    -- The verification placement pinned on the first verification pass:
+    -- target plus bound executor, JSON-encoded. Null while unpinned.
+    verification_placement TEXT,
     recorded_seq INTEGER NOT NULL
 );
 
--- One bounded result per declared verification argv on a handed-off
+-- One bounded result per declared verification argv on a verified
 -- artifact; each argv runs on an independent clean worktree of the
--- exact produced commit.
+-- exact produced commit. `artifact_id` names an `artifact_handoffs`
+-- row or an `adopted_artifacts` row (#664) — the union cannot be a
+-- schema foreign key, so the write path enforces it instead.
 CREATE TABLE IF NOT EXISTS verification_results (
     id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES artifact_handoffs(artifact_id),
+    artifact_id TEXT NOT NULL,
     requirement TEXT NOT NULL,
     argv TEXT NOT NULL,
     produced TEXT NOT NULL,
@@ -571,7 +765,12 @@ CREATE TABLE IF NOT EXISTS executor_reconcile (
     consecutive_faults INTEGER NOT NULL,
     fenced_class TEXT,
     next_attempt_unix_ms INTEGER NOT NULL,
-    updated_seq INTEGER NOT NULL
+    updated_seq INTEGER NOT NULL,
+    -- #733: a bound-incarnation terminal proof was adopted while the
+    -- Invocation stood resolved — the reconcile pass skips this
+    -- request's `executor_operations` rows entirely. A fence write
+    -- clears it (the RemoteFence fact owes at-least-once repair).
+    settled INTEGER NOT NULL DEFAULT 0
 );
 
 -- The durable supervisor-authorized remote-verification record
@@ -584,10 +783,12 @@ CREATE TABLE IF NOT EXISTS executor_reconcile (
 -- re-issued commands, so the row stores only the milestone state a
 -- crashed drive resumes from — never a second request under a
 -- different identity. `updated_seq` is the compare-and-set cursor
--- `UpsertVerificationRun` guards.
+-- `UpsertVerificationRun` guards. `artifact_id` names an
+-- `artifact_handoffs` row or an `adopted_artifacts` row (#664); the
+-- write path enforces the union.
 CREATE TABLE IF NOT EXISTS verification_runs (
     verification_id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES artifact_handoffs(artifact_id),
+    artifact_id TEXT NOT NULL,
     endpoint_id TEXT NOT NULL,
     bound_incarnation_id TEXT NOT NULL,
     endpoint_identity_digest TEXT NOT NULL,
@@ -723,6 +924,33 @@ CREATE TABLE IF NOT EXISTS intake_settings (
     recorded_seq INTEGER NOT NULL
 );
 
+-- One operator release of a proposal replay pin (#789,
+-- docs/intake-identity-storage.md): append-only and immutable. The
+-- released pin's commands row is never deleted; the release advances
+-- the family's effective replay key to `base_key#r<generation>`,
+-- which the next identical proposal submits under and is decided
+-- fresh. `base_key` never carries `#` — the release suffix is the
+-- only `#` a proposal family's derived keys ever gain.
+CREATE TABLE IF NOT EXISTS intake_pin_releases (
+    release_id TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    actor_kind TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    base_key TEXT NOT NULL,
+    released_key TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    released_command_id TEXT NOT NULL REFERENCES commands(command_id),
+    released_work_id TEXT REFERENCES works(id),
+    recorded_seq INTEGER NOT NULL,
+    recorded_unix_seconds INTEGER NOT NULL
+);
+
+-- One release per family generation — the durable half of the
+-- single-generation-at-a-time guard the effect's apply-time check
+-- makes transactional.
+CREATE UNIQUE INDEX IF NOT EXISTS intake_pin_releases_family
+    ON intake_pin_releases (origin, actor_kind, actor_id, base_key, generation);
+
 -- ---------------------------------------------------------------------------
 -- Review-arming gate (#311, docs/review-arming.md)
 -- ---------------------------------------------------------------------------
@@ -741,7 +969,7 @@ CREATE TABLE IF NOT EXISTS change_bindings (
     -- revision the review diff/target_revision bind (JSON CommitRevision).
     base TEXT,
     target_revision TEXT,
-    provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted')),
+    provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted','cli_adopted')),
     recorded_seq INTEGER NOT NULL,
     PRIMARY KEY (repository, change_request)
 );
@@ -819,7 +1047,8 @@ CREATE TABLE IF NOT EXISTS review_coverage (
     "change" TEXT NOT NULL,
     head TEXT NOT NULL,
     class TEXT NOT NULL CHECK (class IN
-        ('covered', 'never_run', 'in_flight', 'failed', 'incomplete')),
+        ('covered', 'never_run', 'in_flight', 'failed', 'incomplete',
+         'declined')),
     decision TEXT NOT NULL,
     work_id TEXT,
     arm_id TEXT,
@@ -839,3 +1068,170 @@ CREATE TABLE IF NOT EXISTS review_repository_service (
     repository TEXT PRIMARY KEY,
     recorded_seq INTEGER NOT NULL
 );
+
+-- The review-verdict publication ledger (#312,
+-- docs/review-publication.md): one durable obligation per
+-- (repository, change_request, head, verdict), committed in the same
+-- transaction as the terminal verdict itself. The row outlives the
+-- outbox intent it names — `action_id` is only the current delivery
+-- vehicle, retried under the next live Execution until the artifact
+-- lands (`delivered`), a newer head's verdict or a head move retires
+-- it (`superseded`), or the bounded re-issue budget exhausts
+-- (`pending` with an `exhausted` decision). `recorded_seq` doubles as
+-- the row's optimistic version, the same contract review_arms
+-- follows.
+CREATE TABLE IF NOT EXISTS review_publications (
+    publication_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES works(id),
+    repository TEXT NOT NULL,
+    change_request TEXT NOT NULL,
+    -- The full ChangeRequestRef the artifact targets (JSON).
+    "change" TEXT NOT NULL,
+    -- The head the verdict examined; JSON CommitRevision.
+    head TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK (verdict IN ('pass','findings','inconclusive')),
+    findings_count INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT NOT NULL,
+    round_id TEXT,
+    marker TEXT NOT NULL,
+    body TEXT NOT NULL,
+    action_id TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending','delivered','superseded')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_failure TEXT,
+    recorded_seq INTEGER NOT NULL,
+    delivered_seq INTEGER,
+    -- Hermes shadow-review summary-body metadata (#900): the verdict
+    -- content digest, reviewed snapshot identity/digest, rendered
+    -- category buckets (JSON), and reconciliation recap counts (JSON).
+    verdict_sha256 TEXT NOT NULL DEFAULT '',
+    snapshot_id TEXT NOT NULL DEFAULT '',
+    snapshot_sha256 TEXT NOT NULL DEFAULT '',
+    category_counts TEXT NOT NULL DEFAULT '[]',
+    reconciled_counts TEXT NOT NULL DEFAULT '{}',
+    -- Anchored finding inline review comments (JSON) posted with the
+    -- review vehicle (#904); the summary body carries only unanchored
+    -- findings.
+    inline_comments TEXT NOT NULL DEFAULT '[]'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_publication_per_verdict
+    ON review_publications (repository, change_request, head, verdict, findings_count);
+CREATE INDEX IF NOT EXISTS review_publications_work
+    ON review_publications (work_id);
+CREATE INDEX IF NOT EXISTS review_publications_pending
+    ON review_publications (state) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS review_publications_action
+    ON review_publications (action_id) WHERE action_id IS NOT NULL;
+
+-- Append-only publication decision log: every verdict commit,
+-- vehicle mint, receipt mark, supersede, re-issue, and bound hit.
+CREATE TABLE IF NOT EXISTS review_publication_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    publication_id TEXT NOT NULL REFERENCES review_publications(publication_id),
+    seq INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT
+);
+CREATE INDEX IF NOT EXISTS review_publication_decisions_pub
+    ON review_publication_decisions (publication_id);
+
+-- Base-revision verification baseline (#693): every declared
+-- verification argv run once on the unmodified base commit, before
+-- the first work's verify under that (repository, base, environment,
+-- command set) needs it. `known_base_failures` names the requirement
+-- slots (`verification_argv[i]`) that failed on base; `state`
+-- distinguishes a recorded baseline from a `degraded` one (the
+-- baseline itself could not run — declaration refused or the base
+-- commit unresolvable — `detail` carries the reason). No artifact FK:
+-- a baseline exists independent of any work's handoff.
+CREATE TABLE IF NOT EXISTS verification_baselines (
+    id TEXT PRIMARY KEY,
+    repository TEXT NOT NULL,
+    base TEXT NOT NULL,
+    environment_key TEXT NOT NULL,
+    command_set_digest TEXT NOT NULL,
+    known_base_failures TEXT NOT NULL,
+    state TEXT NOT NULL,
+    detail TEXT,
+    recorded_seq INTEGER NOT NULL,
+    UNIQUE (repository, base, environment_key, command_set_digest)
+);
+CREATE INDEX IF NOT EXISTS verification_baselines_lookup
+    ON verification_baselines (repository, base);
+
+-- Which environment each requirement slot's newest local verify
+-- result ran under (#693): the join key the settle-side split reads
+-- — only the baseline row under the same environment_key may
+-- classify that requirement's failure. One row per (artifact,
+-- requirement): a partial re-drive can leave an artifact's results
+-- split across environments, so a slot that re-ran under a drifted
+-- environment re-pins while a settled sibling keeps the key its own
+-- result ran under. Remote-placed artifacts never carry a row.
+CREATE TABLE IF NOT EXISTS artifact_verify_envs (
+    artifact_id TEXT NOT NULL,
+    requirement TEXT NOT NULL,
+    environment_key TEXT NOT NULL,
+    recorded_seq INTEGER NOT NULL,
+    PRIMARY KEY (artifact_id, requirement)
+);
+
+-- The review head-signal ledger (#334, docs/review-signals.md): one
+-- durable obligation per (repository, change_request, head, artifact),
+-- committed in the same transaction as the arm/launch/settle lifecycle
+-- transition or the accepted halt/judgment resolution Command it
+-- publishes. The `artifact` tag names the (head, state) idempotency
+-- key: `armed`/`running`/`settled` for the append-only lifecycle
+-- signals, `status:<state>` for the one upserted status comment per
+-- change request, `resolution:<kind>:<command_id>` for a resolution
+-- comment. The row outlives the outbox intent it names — `action_id`
+-- is only the current delivery vehicle, retried under the next live
+-- Execution until the artifact lands (`delivered`), a newer head — or
+-- for status rows a newer (head, state) — retires it (`superseded`),
+-- or the bounded re-issue budget exhausts (`pending` with an
+-- `exhausted` decision). `recorded_seq` doubles as the row's
+-- optimistic version, the same contract review_arms follows.
+CREATE TABLE IF NOT EXISTS review_signals (
+    signal_id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES works(id),
+    repository TEXT NOT NULL,
+    change_request TEXT NOT NULL,
+    -- The full ChangeRequestRef the artifact targets (JSON).
+    "change" TEXT NOT NULL,
+    -- The head the transition bound; JSON CommitRevision.
+    head TEXT NOT NULL,
+    -- The (head, state) idempotency tag: armed | running | settled |
+    -- status:<state> | resolution:<kind>:<command_id>.
+    artifact TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    -- Secondary evidence the body renders — the sealed round id for
+    -- settled, the decision/evidence summary for resolutions.
+    detail TEXT,
+    marker TEXT NOT NULL,
+    body TEXT NOT NULL,
+    action_id TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending','delivered','superseded')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_failure TEXT,
+    recorded_seq INTEGER NOT NULL,
+    delivered_seq INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_signal_per_artifact
+    ON review_signals (repository, change_request, head, artifact);
+CREATE INDEX IF NOT EXISTS review_signals_work
+    ON review_signals (work_id);
+CREATE INDEX IF NOT EXISTS review_signals_pending
+    ON review_signals (state) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS review_signals_action
+    ON review_signals (action_id) WHERE action_id IS NOT NULL;
+
+-- Append-only signal decision log: every signal commit, vehicle mint,
+-- receipt mark, supersede, re-issue, and bound hit.
+CREATE TABLE IF NOT EXISTS review_signal_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id TEXT NOT NULL REFERENCES review_signals(signal_id),
+    seq INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT
+);
+CREATE INDEX IF NOT EXISTS review_signal_decisions_sig
+    ON review_signal_decisions (signal_id);

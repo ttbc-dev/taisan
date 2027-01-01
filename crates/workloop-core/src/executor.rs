@@ -1166,6 +1166,35 @@ pub fn verify_receipt(
     }
 }
 
+/// The `limit_scope` member value a `refused`/`limit_exceeded` start
+/// answer carries when it names the endpoint's bounded execution-slot
+/// pool (#696, contract §4) — the only scope that is transient
+/// backpressure rather than a durable verdict.
+pub const EXECUTION_SLOTS_LIMIT_SCOPE: &str = "execution_slots";
+
+/// The one classification every ledger shares for a start-leg
+/// `refused`/`limit_exceeded` result: `limit_scope` naming
+/// [`EXECUTION_SLOTS_LIMIT_SCOPE`], or the member absent — the shape a
+/// pre-#696 endpoint minted, when slot saturation was the only
+/// start-leg `limit_exceeded` — is the transient busy answer; any
+/// other scope is a different bound's durable verdict (contract §4).
+/// Endpoint storage/replay, coordinator classification, and the
+/// durable store's supersede/clear gates all delegate here so the
+/// rule cannot drift between layers.
+pub fn result_is_slot_saturation(result: &serde_json::Value) -> bool {
+    result.get("status").and_then(|s| s.as_str()) == Some("refused")
+        && result.get("reason").and_then(|r| r.as_str()) == Some("limit_exceeded")
+        && result
+            .get("limit_scope")
+            .map(|v| v.as_str() == Some(EXECUTION_SLOTS_LIMIT_SCOPE))
+            .unwrap_or(true)
+}
+
+/// [`result_is_slot_saturation`] over a receipt's result.
+pub fn receipt_is_slot_saturation(receipt: &ExecutorReceiptV1) -> bool {
+    result_is_slot_saturation(&receipt.result)
+}
+
 // ---------------------------------------------------------------------
 // Remote handoff manifest — `taisan.remote.handoff/1` (contract §6,
 // docs/handoff-manifest-custody.md)
@@ -1356,9 +1385,10 @@ pub const MAX_VERIFY_TASK_BYTES: u64 = 256 * 1024;
 /// Canonical body bound for collected verification evidence — one
 /// documented bound rule, producer and consumer alike: the endpoint
 /// verifier bounds the body it writes to this limit (retained
-/// `output_tail` windows are the slack, trimmed to fit), and the
-/// collection parses with it. The negotiated `output_cap` bounds each
-/// command's capture, never the collected body.
+/// `output_tail` excerpts — failure identities plus trailing window —
+/// are the slack, trimmed to fit), and the collection parses with it.
+/// The negotiated `output_cap` bounds each command's capture, never
+/// the collected body.
 pub const MAX_VERIFY_RESULT_BYTES: u64 = 1024 * 1024;
 /// The declared command set bound — one slot per requirement.
 pub const MAX_VERIFY_COMMANDS: usize = 64;
@@ -1411,6 +1441,14 @@ pub struct VerifyTaskEnvironment {
     /// the request's declared hosts, normalized and sorted. The
     /// endpoint refuses a host outside its own configured allowlist.
     pub egress_hosts: Vec<String>,
+    /// The spec's declared writable output areas (#672): normalized
+    /// relative in-tree paths each command's sandbox binds a fresh
+    /// supervisor-created directory over. Empty — and omitted on the
+    /// wire — for every task minted before the declaration existed;
+    /// an endpoint that predates the member refuses the closed member
+    /// set instead of silently running the recorded read-only plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable_paths: Vec<String>,
 }
 
 /// Per-command bounds the verify task carries: the dispatch-profile
@@ -1530,6 +1568,17 @@ impl VerifyTaskV1 {
                     )));
                 }
             }
+            // The typed exit-code contract marker is an argv element
+            // the runner strips before execution — it is not a
+            // program on its own.
+            if argv.first().map(String::as_str)
+                == Some(crate::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN)
+                && argv.len() < 2
+            {
+                return Err(invalid(
+                    "typed exit-contract marker must be followed by the command".into(),
+                ));
+            }
         }
         if self.environment.profile_id.is_empty() {
             return Err(invalid("environment.profile_id is absent".into()));
@@ -1546,6 +1595,11 @@ impl VerifyTaskV1 {
                 ));
             }
         }
+        // The #672 writable-path declaration travels the closed member
+        // set — a malformed element is a malformed task, refused on the
+        // same grammar the admission bound applied.
+        crate::domain::validate_verification_writable_paths(&self.environment.writable_paths)
+            .map_err(|e| invalid(format!("environment.writable_paths: {e}")))?;
         if self.bounds.per_command_timeout_ms == 0 || self.bounds.output_cap_bytes == 0 {
             return Err(invalid("bounds must be finite and nonzero".into()));
         }
@@ -1578,6 +1632,33 @@ pub struct VerifyEnvironmentReport {
     pub toolchain_digest: Option<String>,
     /// The provisioned cache digests, in configured order.
     pub cache_digests: Vec<String>,
+    /// The writable output areas actually bound for the run (#672) —
+    /// must equal the task's declared set exactly; the collector's
+    /// declared-vs-reported comparison turns a drifted environment
+    /// into refused evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable_paths: Vec<String>,
+    /// The installation-owned dependency mounts the run resolved
+    /// (#672): which in-tree path each mounted, the key file it was
+    /// selected by, and the provisioned subtree's measured digest —
+    /// the applied dependency identity the evidence binds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_mounts: Vec<VerifyDependencyMountReport>,
+}
+
+/// One applied dependency mount in the environment report (#672).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyDependencyMountReport {
+    /// The in-tree relative path the provisioned subtree was bound at.
+    pub tree_path: String,
+    /// The in-tree file whose content digest selected the provision.
+    pub key_file: String,
+    /// SHA-256 over the workspace's `key_file` bytes.
+    pub key_sha256: String,
+    /// `verification_path_digest` over the mounted subtree — the
+    /// measured identity of what the command read.
+    pub content_digest: String,
 }
 
 /// One command's bounded evidence: the argv binding, the honest
@@ -1592,7 +1673,21 @@ pub struct VerifyCommandEvidence {
     /// The declared argv verbatim — bound-checked against the digest
     /// and the coordinator's own command set.
     pub argv: Vec<String>,
-    /// `pass` | `fail` | `inconclusive` — the closed outcome set.
+    /// `pass` | `fail` | `inconclusive` | `insufficient` |
+    /// `infrastructure_error` | `unavailable` — the closed outcome
+    /// set. `insufficient`/`infrastructure_error` are the typed
+    /// exit-code contract classes (#854: exit 2/3 of a command that
+    /// opted in via the reserved leading argv element); they are
+    /// non-verdicts — never a violation and never proof — that hold
+    /// no finality over their binding, so a post-repair
+    /// re-verification's verdict supersedes them.
+    /// `unavailable` names an operational failure on the endpoint:
+    /// the machinery could not run the command (spawn failure, typed
+    /// pre-launch refusal, or relay-reported infrastructure fault). It
+    /// is honest non-evidence, never a verdict — the collector records
+    /// it under the typed operational marker, and a forged
+    /// `unavailable` can only *downgrade* a slot, never fabricate a
+    /// proof (#602 Stage C).
     pub outcome: String,
     /// Bounded refusal/timeout detail — never carries host content
     /// the command could not produce.
@@ -1608,8 +1703,10 @@ pub struct VerifyCommandEvidence {
     pub output_bytes: u64,
     /// `item_content_digest` over `output_tail`'s captured bytes.
     pub output_digest: String,
-    /// The bounded captured tail — the same trailing-window rule the
-    /// local runner records.
+    /// The bounded captured excerpt — failure identities extracted
+    /// from a bounded prefix of the log (within the negotiated
+    /// per-command output cap and an 8 MiB ceiling) ahead of the
+    /// retained trailing window (#913).
     pub output_tail: String,
 }
 
@@ -1724,7 +1821,15 @@ impl VerifyResultV1 {
                     member: "argv_digest",
                 });
             }
-            if !matches!(entry.outcome.as_str(), "pass" | "fail" | "inconclusive") {
+            if !matches!(
+                entry.outcome.as_str(),
+                "pass"
+                    | "fail"
+                    | "inconclusive"
+                    | "insufficient"
+                    | "infrastructure_error"
+                    | "unavailable"
+            ) {
                 return Err(invalid(format!(
                     "outcome {:?} is outside the closed set",
                     entry.outcome
@@ -1869,6 +1974,22 @@ pub struct ExecutorLimits {
     pub max_output_bytes: u64,
     pub max_item_count: u64,
     pub operation_timeout_ms: u64,
+}
+
+impl Default for ExecutorLimits {
+    /// The documented installation defaults (contract §8): the values
+    /// every request bound before per-endpoint `limits` configuration
+    /// existed ran under — an absent `limits` on a retained record or
+    /// an absent `limits` table in configuration both resolve here, so
+    /// neither replay nor reload silently changes an established bound.
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_output_bytes: 16 * 1024 * 1024,
+            max_item_count: 4096,
+            operation_timeout_ms: 120_000,
+        }
+    }
 }
 
 /// The complete immutable first binding for one remote request
@@ -2085,6 +2206,20 @@ pub struct ExecutorReconcile {
     pub next_attempt_unix_ms: i64,
     /// Compare-and-set sequence; `0` on a row not yet committed.
     pub updated_seq: i64,
+    /// The request's reconcile work is done: the durable record
+    /// proves its binding can never hold a live writer — a
+    /// bound-incarnation terminal receipt adopted while the
+    /// Invocation stood resolved, a sealed never-started verdict
+    /// with the writer question closed, or a dead bound incarnation
+    /// under a start that provably spawned nothing (#756) — so no
+    /// reconcile pass ever reads its `executor_operations` rows
+    /// again (#733 — the per-pass full-body ledger load is what this
+    /// flag exists to skip). A later fence write clears it: a fenced
+    /// request owes the at-least-once `RemoteFence` fact repair
+    /// every pass. `#[serde(default)]` keeps cursors serialized
+    /// before the column existed loadable.
+    #[serde(default)]
+    pub settled: bool,
 }
 
 /// The `phase` vocabulary a [`VerificationRunRecord`] may carry —
@@ -2154,6 +2289,90 @@ pub struct VerificationRunRecord {
     pub updated_seq: i64,
 }
 
+/// The remote verification attempt bound (#383): the drive mints at
+/// most this many run records per artifact — the pending/retryable/
+/// exhausted classes the lane's proof classifier reads (#602) are
+/// defined over it.
+pub const MAX_VERIFY_ATTEMPTS: usize = 3;
+
+impl VerificationRunRecord {
+    /// Whether the run's phase is terminal — no further command the
+    /// drive could issue would advance it. `bound`/`prepared`/
+    /// `started`/`stopping`/`collected` are live (collection and
+    /// result derivation may still be outstanding);
+    /// `acknowledged`/`refused`/`lost` have settled (a `lost` run's
+    /// slot may be re-minted, but the row itself is terminal).
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.phase.as_str(), "acknowledged" | "refused" | "lost")
+    }
+
+    /// Whether a `refused` run's recorded detail marks the refusal
+    /// deterministic — re-minting would re-derive the identical
+    /// request, so the attempt bound treats it as spent immediately
+    /// rather than after `MAX_VERIFY_ATTEMPTS`.
+    pub fn deterministic_refusal(&self) -> bool {
+        self.detail
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+            .and_then(|v| v.get("deterministic_refusal").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    }
+
+    /// Whether a `refused` run's recorded detail proves the remote
+    /// run never started — a `bound`/`prepared` deadline miss with no
+    /// start operation ever minted, or a prepared deadline refusal
+    /// whose last start attempt received the endpoint's verified
+    /// `refused:limit_exceeded` transient admission answer (admitted
+    /// no writer) — is coordinator-side slowness/backpressure,
+    /// transient and retry-eligible: it never consumes the
+    /// `MAX_VERIFY_ATTEMPTS` budget (#726, #891). The durable flag is
+    /// what current mints write; durable `start_admission_refused`
+    /// proves the verified limit_exceeded case even on rows minted
+    /// before the flag existed, and a pre-flag row is also recognized
+    /// by the deadline-elapsed note plus a start ordinal never spent
+    /// (`op_counts.start`) — any other spent start leaves the
+    /// endpoint's hold unknown, so that refusal keeps its attempt.
+    /// Anything unparseable fails closed to attempt-consuming.
+    pub fn refused_before_remote_start(&self) -> bool {
+        if self.phase != "refused" {
+            return false;
+        }
+        let Some(detail) = self
+            .detail
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        else {
+            return false;
+        };
+        if detail
+            .get("refused_before_remote_start")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if detail
+            .get("start_admission_refused")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let deadline_note = matches!(
+            detail.get("note").and_then(|n| n.as_str()),
+            Some("verification deadline elapsed before the remote run started")
+                | Some("verification staging deadline elapsed before the remote run started")
+        );
+        let start_spent = detail
+            .get("op_counts")
+            .and_then(|c| c.get("start"))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0)
+            > 0;
+        deadline_note && !start_spent
+    }
+}
+
 // ---------------------------------------------------------------------
 // Bounded transfer mechanics (contract §6, #376): the transfer
 // manifest declared before data frames arrive and the per-chunk
@@ -2207,6 +2426,46 @@ pub fn transfer_id_is_valid(id: &str) -> bool {
         && !id.contains(['/', '\\', '\0'])
         && id != "."
         && id != ".."
+}
+
+/// The deterministic collection identity one request's durable
+/// collection record carries — `col-<digest>`, derivable by either
+/// peer from the request id alone so the same token names the same
+/// collection on both sides of the wire.
+pub fn derived_collection_id(request_id: &str) -> String {
+    format!(
+        "col-{}",
+        &crate::domain::sha256_hex("taisan.executor.collection-id.v1", request_id.as_bytes())[..16]
+    )
+}
+
+/// The collection identity a request's input transfer binds: the
+/// request id itself when it is already a safe token — every worker
+/// request id is, so the worker wire is byte-identical — else the
+/// deterministic derived token. A `verify/...` request id carries
+/// `/`, outside the transfer-id grammar, so both peers derive the
+/// identical bound token rather than refuse the request identity.
+pub fn request_collection_id(request_id: &str) -> String {
+    if transfer_id_is_valid(request_id) {
+        request_id.to_string()
+    } else {
+        derived_collection_id(request_id)
+    }
+}
+
+/// The deterministic transfer session id for a request's input
+/// closure: `tr-in-` over the request-bound collection token — the
+/// request id itself for worker requests, the derived token for
+/// request identities outside the transfer-id grammar.
+pub fn input_transfer_id(request_id: &str) -> String {
+    format!("tr-in-{}", request_collection_id(request_id))
+}
+
+/// The deterministic transfer session id the endpoint declares for a
+/// request's output collection — the same derivation the
+/// coordinator's transfer-store lookup applies.
+pub fn output_transfer_id(request_id: &str) -> String {
+    format!("tr-out-{}", request_collection_id(request_id))
 }
 
 /// One declared transfer item (contract §6): the stable identity,
@@ -3075,6 +3334,57 @@ mod tests {
         }
     }
 
+    // -- slot-saturation classification (contract §4) -----------------
+
+    #[test]
+    fn slot_saturation_scopes_the_transient_busy_answer() {
+        let command = command();
+        for (result, expected) in [
+            // The pre-#696 shape — no `limit_scope` member — is the
+            // legacy transient busy answer.
+            (
+                serde_json::json!({"status": "refused", "reason": "limit_exceeded"}),
+                true,
+            ),
+            (
+                serde_json::json!({
+                    "status": "refused",
+                    "reason": "limit_exceeded",
+                    "limit_scope": "execution_slots",
+                }),
+                true,
+            ),
+            // Any other bound's `limit_exceeded` is a durable verdict.
+            (
+                serde_json::json!({
+                    "status": "refused",
+                    "reason": "limit_exceeded",
+                    "limit_scope": "verify_task_bytes",
+                }),
+                false,
+            ),
+            (
+                serde_json::json!({"status": "refused", "reason": "capability_missing"}),
+                false,
+            ),
+            (serde_json::json!({"status": "started"}), false),
+        ] {
+            assert_eq!(
+                result_is_slot_saturation(&result),
+                expected,
+                "{result} misclassified"
+            );
+            let receipt = receipt_for(&command, result.clone());
+            assert_eq!(receipt_is_slot_saturation(&receipt), expected);
+        }
+        // A non-string `limit_scope` is not the resendable bound.
+        assert!(!result_is_slot_saturation(&serde_json::json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": 7
+        })));
+    }
+
     // -- handshake --------------------------------------------------
 
     #[test]
@@ -3468,5 +3778,99 @@ mod tests {
             S::Collected,
             S::Collecting
         ));
+    }
+
+    #[test]
+    fn verify_result_accepts_typed_exit_contract_outcomes_and_rejects_unknown() {
+        let argv = vec![vec![
+            crate::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "npm".to_string(),
+            "run".to_string(),
+            "verify:shadow-read-only".to_string(),
+        ]];
+        let command_set_digest = verify_command_set_digest(&argv).unwrap();
+        let environment = VerifyEnvironmentReport {
+            profile_id: "profile-1".into(),
+            enforcement: "hygiene".into(),
+            egress_hosts: vec![],
+            toolchain_digest: None,
+            cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
+        };
+        let environment_digest = verify_environment_digest(
+            &environment,
+            "inv-1/patch",
+            &"b".repeat(40),
+            &command_set_digest,
+            "verify/inv-1/patch",
+        )
+        .unwrap();
+        let evidence = |outcome: &str, exit_code: Option<i64>| VerifyCommandEvidence {
+            argv_digest: verify_argv_digest(&argv[0]).unwrap(),
+            argv: argv[0].clone(),
+            outcome: outcome.into(),
+            detail: String::new(),
+            exit_code,
+            signal: None,
+            elapsed_ms: 1,
+            output_bytes: 2,
+            output_digest: item_content_digest(b"ok"),
+            output_tail: "ok".into(),
+        };
+        for (outcome, exit_code) in [
+            ("insufficient", Some(2)),
+            ("infrastructure_error", Some(3)),
+            ("pass", Some(0)),
+            ("fail", Some(1)),
+        ] {
+            let results = vec![evidence(outcome, exit_code)];
+            let result = VerifyResultV1 {
+                format_version: VERIFY_RESULT_V1_FORMAT.into(),
+                verification_id: "verify/inv-1/patch".into(),
+                artifact_id: "inv-1/patch".into(),
+                repository: HandoffRepository {
+                    host: "local".into(),
+                    repository: "inv-1/patch".into(),
+                },
+                produced_commit: "b".repeat(40),
+                command_set_digest: command_set_digest.clone(),
+                environment: environment.clone(),
+                environment_digest: environment_digest.clone(),
+                status: "complete".into(),
+                refusal_reason: None,
+                result_set_digest: verify_result_set_digest(&results).unwrap(),
+                results,
+            };
+            let bytes = result.to_canonical_bytes().unwrap();
+            let parsed = VerifyResultV1::parse(&bytes, 64).unwrap();
+            assert_eq!(parsed.results[0].outcome, outcome);
+            assert_eq!(
+                parsed.results[0].argv[0],
+                crate::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN,
+                "the declared argv stays verbatim including the marker"
+            );
+        }
+        // An outcome outside the closed set is a parse refusal, never
+        // a silently coerced class.
+        let results = vec![evidence("insufficient_typo", Some(2))];
+        let result = VerifyResultV1 {
+            format_version: VERIFY_RESULT_V1_FORMAT.into(),
+            verification_id: "verify/inv-1/patch".into(),
+            artifact_id: "inv-1/patch".into(),
+            repository: HandoffRepository {
+                host: "local".into(),
+                repository: "inv-1/patch".into(),
+            },
+            produced_commit: "b".repeat(40),
+            command_set_digest,
+            environment,
+            environment_digest,
+            status: "complete".into(),
+            refusal_reason: None,
+            result_set_digest: verify_result_set_digest(&results).unwrap(),
+            results,
+        };
+        assert!(VerifyResultV1::parse(&result.to_canonical_bytes().unwrap(), 64).is_err());
     }
 }

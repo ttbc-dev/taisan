@@ -39,15 +39,29 @@ pub enum Effect {
         execution: Execution,
     },
     /// Full-row write guarded by the state `work` read. The store enforces
-    /// the guard, not the transition's legality.
+    /// the guard, not the transition's legality. A committed non-holding
+    /// state (`queued`/`paused`/terminal) also frees the execution's held
+    /// capacity-slot row — a logged, clamped release bound to the durable
+    /// transition, not a silent write (#593, generalized by #324) — and an
+    /// update landing the execution in a holding state with no held row
+    /// claims a free one in the same commit, when a row below the
+    /// configured limit exists; both bound mutations are logged (#324
+    /// review).
     UpdateExecution {
         execution: Execution,
         expected_state: ExecutionState,
     },
-    /// Reserve one of the fixed capacity slot rows.
+    /// Reserve one of the fixed capacity slot rows. The transition-bound
+    /// claim also records this effect on `event_log` when it actually
+    /// takes a row, so the audit log accounts for every mutation.
     ClaimSlot {
         execution_id: ExecutionId,
     },
+    /// Free the capacity-slot row `execution_id` holds. The store records
+    /// the release on `event_log` when it actually frees a held row —
+    /// whether the release ran as this effect or was bound to a terminal
+    /// `UpdateExecution` — and a release that frees nothing mints no
+    /// record (#593).
     ReleaseSlot {
         execution_id: ExecutionId,
     },
@@ -109,6 +123,14 @@ pub enum Effect {
     /// Records an immutable exact-set judgment over a sealed round.
     InsertRoundJudgment {
         judgment: RoundJudgment,
+    },
+    /// Appends one per-occurrence decision record to the sealed round's
+    /// append-only decision log (#787): the machine's auto-disposition
+    /// for a producer-decidable occurrence, or a human decision a
+    /// `JudgeFindings` submission recorded. A re-decision appends a
+    /// newer row; the latest row per occurrence wins.
+    InsertFindingDecision {
+        decision: FindingDecisionRecord,
     },
     /// Takes active issue claims for a Work (submit/retry). Conflicts
     /// surface as `ConstraintConflict`.
@@ -187,6 +209,21 @@ pub enum Effect {
         candidate: IntakeCandidate,
         expected_status: IntakeCandidateStatus,
     },
+    /// Appends an immutable proposal-pin release record (#789,
+    /// `docs/intake-identity-storage.md`). The store enforces the
+    /// release's structural truth inside the applying transaction:
+    /// `released_key` must be the family's current effective replay
+    /// key (`base_key` with no prior release, `base_key#r<N>` after
+    /// N), `generation` must equal the family's prior release count +
+    /// 1, and `released_command_id` must name the decision stored
+    /// under `released_key` for `(origin, actor)` — a release never
+    /// supersedes a pin that is not the live one, never skips or
+    /// shares a generation, and never points at a decision from
+    /// another identity. The released pin's saved decision is never
+    /// deleted: replay under it stays verbatim forever.
+    ReleaseProposalPin {
+        release: IntakePinRelease,
+    },
     /// Why a queued Execution was deferred at dispatch; surfaced by the
     /// `capacity` Query.
     RecordDeferral {
@@ -244,10 +281,46 @@ pub enum Effect {
     InsertAdoptedArtifact {
         artifact: AdoptedArtifact,
     },
+    /// Write-once verification-placement pin on an adopted-head
+    /// provenance row (#664) — the same contract the handoff row's
+    /// `verification_placement` carries: bound once by the first
+    /// verification pass, never repointed. `expected_seq` is the
+    /// `recorded_seq` the writer read; a concurrently pinned or
+    /// advanced row is a `ConstraintConflict`, never a silent
+    /// overwrite.
+    UpdateAdoptedArtifactPlacement {
+        artifact: AdoptedArtifact,
+        expected_seq: EventSequence,
+    },
     /// Immutable result of one declared verification argv run against
     /// the handed-off commit. Unique per `(artifact_id, requirement)`.
     InsertVerificationResult {
         result: VerificationResult,
+    },
+    /// Immutable base-revision verification baseline (#693): the
+    /// declared argv set's failure list observed on the unmodified
+    /// base tree. Unique per
+    /// `(repository, base, environment_key, command_set_digest)` —
+    /// a second insert naming the same key replays when the recorded
+    /// failure set is identical and conflicts when it differs: two
+    /// writers must never disagree about what failed on one base.
+    /// The exception is a `Degraded` row: it records a measurement
+    /// that never ran, so a later attempt replaces it — a transient
+    /// degradation (deadline spent, base not yet fetched) must not
+    /// pin the key forever.
+    InsertVerificationBaseline {
+        baseline: VerificationBaseline,
+    },
+    /// The environment pin one requirement slot's newest local verify
+    /// result ran under (#693): the join the settle-side split needs —
+    /// only a baseline under the same `environment_key` classifies
+    /// that slot's failure. Unique per `(artifact_id, requirement)` —
+    /// a partial re-drive can leave an artifact's results split across
+    /// environments, so each slot carries its own pin. A replay with
+    /// identical content is absorbed; a drifted environment re-pins
+    /// the slot's row to the newest drive's key.
+    InsertArtifactVerifyEnv {
+        env: ArtifactVerifyEnv,
     },
     /// The durable WorkerRequest export for one Invocation. Written
     /// before any process is launched; a launch that fails or never
@@ -305,6 +378,21 @@ pub enum Effect {
         request_id: String,
         operation_id: String,
         receipt_body: Vec<u8>,
+    },
+    /// Strip the stored receipt from a recorded operation, returning
+    /// it to recorded-but-unanswered. The only strippable answer is
+    /// the resendable `refused`/`limit_exceeded` `start` receipt a
+    /// pre-upgrade build could seal (contract §4): it was never the
+    /// operation's verdict, and a resend strips it before the wire
+    /// send so the row reads unanswered through the re-admission
+    /// window (#756). An unrecorded operation refuses with
+    /// `ConstraintConflict`; an already-unanswered row replays
+    /// idempotently; a stored receipt that is any other answer is a
+    /// `ConstraintConflict` — a recorded verdict can never be
+    /// un-answered.
+    ClearExecutorReceipt {
+        request_id: String,
+        operation_id: String,
     },
     /// Full-row upsert of the durable remote-collection record
     /// (`docs/executor-transport-contract.md` §6, #376). One request
@@ -373,6 +461,36 @@ pub enum Effect {
     /// Appends one immutable arm-gate decision row (§8 telemetry).
     InsertArmDecision {
         decision: crate::arm::ArmDecision,
+    },
+    /// Full-row upsert of one review-verdict publication obligation
+    /// (`docs/review-publication.md`, #312). One row per
+    /// `(repository, change_request, head, verdict)` — enforced by the
+    /// `one_publication_per_verdict` unique index; `recorded_seq`
+    /// doubles as the row's optimistic version and `expected_seq` is
+    /// the `recorded_seq` the writer read (0 for a row believed
+    /// absent).
+    UpsertReviewPublication {
+        publication: crate::publication::ReviewPublication,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable publication-ledger decision row.
+    InsertPublicationDecision {
+        decision: crate::publication::PublicationDecision,
+    },
+    /// Full-row upsert of one review head-signal obligation
+    /// (`docs/review-signals.md`, #334). One row per
+    /// `(repository, change_request, head, artifact)` — enforced by
+    /// the `one_signal_per_artifact` unique index; `recorded_seq`
+    /// doubles as the row's optimistic version and `expected_seq` is
+    /// the `recorded_seq` the writer read (0 for a row believed
+    /// absent).
+    UpsertReviewSignal {
+        signal: crate::signal::ReviewSignal,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable signal-ledger decision row.
+    InsertSignalDecision {
+        decision: crate::signal::SignalDecision,
     },
 }
 
@@ -476,11 +594,28 @@ pub enum HostAction {
         marker: String,
         body: String,
     },
-    /// Publish review feedback bound to the head it examined.
+    /// Upsert the one marked comment on the change request (#334):
+    /// find the comment carrying `marker` — absent, create it; present
+    /// with a different body, patch it in place; present and already
+    /// current, apply without a write. Bound to an exact head like
+    /// `PostComment` — the head read immediately before writing must
+    /// still equal `expected_head`.
+    UpsertComment {
+        change: ChangeRequestRef,
+        expected_head: CommitRevision,
+        marker: String,
+        body: String,
+    },
+    /// Publish review feedback bound to the head it examined. Inline
+    /// comments ride the same review POST as the summary body (#904);
+    /// the field is omitted on the wire when empty so pre-#904 intents
+    /// and payload digests keep their original shape.
     PublishReviewFeedback {
         change: ChangeRequestRef,
         head: CommitRevision,
         body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inline_comments: Vec<crate::publication::InlineReviewComment>,
     },
     /// Post one marked reply on the identified thread, preserving its
     /// exact thread identity. The persisted tag is the contract
@@ -517,6 +652,7 @@ impl HostAction {
             Self::OpenChangeRequest { .. } => "open_change_request",
             Self::UpdateChangeRequest { .. } => "update_change_request",
             Self::PostComment { .. } => "post_comment",
+            Self::UpsertComment { .. } => "upsert_comment",
             Self::PublishReviewFeedback { .. } => "publish_review_feedback",
             Self::ReplyToThread { .. } => "thread_reply",
             Self::ResolveThread { .. } => "resolve_thread",
@@ -581,8 +717,10 @@ pub enum IntakeCandidateStatus {
     Replayed,
     /// Ordinary final rejection; `status_reason` carries the code.
     Rejected,
-    /// Refused for capacity before any decision was recorded;
-    /// deferrable, never a saved rejection.
+    /// Refused transiently — capacity exhaustion or another
+    /// condition-derived refusal such as a live issue-claim
+    /// `ineligible` — before any decision was recorded; deferrable,
+    /// never a saved rejection.
     CapacityDeferred,
     /// A submit's outcome is undetermined; reconcile via the command
     /// ledger under `replay_key`.
@@ -648,6 +786,66 @@ pub struct IntakeCandidate {
     /// The deciding command's `committed_at` sequence.
     pub committed_seq: Option<EventSequence>,
     pub recorded_seq: EventSequence,
+}
+
+/// One operator release of a proposal replay pin (#789,
+/// `docs/intake-identity-storage.md`). A proposal family's replay
+/// identity starts at `proposal/<selector_id>:<proposal_key>`; the
+/// ledger row the pin replays is append-only, so the release instead
+/// advances the family's *effective* replay key to
+/// `base_key#r<generation>` — the key the next identical proposal
+/// submits under, which holds no saved decision and is decided
+/// fresh. Rows are append-only and immutable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntakePinRelease {
+    /// Unique release record id.
+    pub release_id: String,
+    /// The ledger origin the pinned decisions live under (`selector`
+    /// for intake).
+    pub origin: Origin,
+    /// The actor the pinned decisions were recorded under.
+    pub actor: Actor,
+    /// The family's base replay identity
+    /// `proposal/<selector_id>:<proposal_key>` — never carries `#`.
+    pub base_key: String,
+    /// The pin this release supersedes: `base_key` for generation 1,
+    /// `base_key#r<generation-1>` after.
+    pub released_key: String,
+    /// 1 + the number of releases already recorded for `base_key`.
+    pub generation: u64,
+    /// The durable command whose saved decision the released pin
+    /// replays.
+    pub released_command_id: CommandId,
+    /// The Work the pinned decision minted, when it accepted.
+    pub released_work_id: Option<WorkId>,
+    pub recorded_seq: EventSequence,
+    pub recorded_unix_seconds: i64,
+}
+
+/// The replay identity a proposal family submits under after
+/// `releases` recorded pin releases: `base` itself before any
+/// release, `base#r<N>` after N (#789). The released pin's saved
+/// decision is never deleted — replay under it stays verbatim — but
+/// no new submission uses a superseded key.
+pub fn released_replay_key(base: &str, releases: u64) -> String {
+    if releases == 0 {
+        base.to_string()
+    } else {
+        format!("{base}#r{releases}")
+    }
+}
+
+/// The base replay identity `key` belongs to — `key` itself unless it
+/// carries the release suffix `#r<digits>`. A `#<digest>`
+/// idempotency-conflict key returns itself: its suffix is the command
+/// payload's hex digest, never `r<digits>` alone.
+pub fn release_base_key(key: &str) -> &str {
+    match key.rfind("#r") {
+        Some(i) if !key[i + 2..].is_empty() && key[i + 2..].chars().all(|c| c.is_ascii_digit()) => {
+            &key[..i]
+        }
+        _ => key,
+    }
 }
 
 /// A dispatch deferral: why a queued Execution was not admitted.
@@ -852,6 +1050,34 @@ pub trait ReadView {
         Ok(Vec::new())
     }
 
+    /// The pin releases recorded for one replay-identity family,
+    /// oldest first — generation order. The family's current effective
+    /// replay key is `base_key` when the list is empty,
+    /// `base_key#r<len>` otherwise (#789). The default has no release
+    /// ledger to report; the SQLite store overrides it.
+    fn pin_releases(
+        &self,
+        _origin: &Origin,
+        _actor: &Actor,
+        _base_key: &str,
+    ) -> Result<Vec<IntakePinRelease>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The `proposal/` replay identity whose saved decision minted
+    /// `work_id` for `(origin, actor)`, if one exists — the `--work`
+    /// resolution a pin release performs. Selector pins only: a Work
+    /// a manual submit minted resolves to none. The default reports
+    /// none.
+    fn decision_key_for_work(
+        &self,
+        _origin: &Origin,
+        _actor: &Actor,
+        _work_id: &WorkId,
+    ) -> Result<Option<(String, CommandDecision)>, StoreError> {
+        Ok(None)
+    }
+
     fn command_decision(
         &self,
         command_id: &CommandId,
@@ -923,6 +1149,19 @@ pub trait ReadView {
     }
 
     fn works(&self) -> Result<Vec<Work>, StoreError>;
+    /// Works whose own adoption record (`works.change_binding`) names
+    /// the change — the `change_binding`-JSON direction of the
+    /// arm↔Work linkage the execution-less wait re-checks on every arm
+    /// open/death transition (#831). A `works()` scan would deserialize
+    /// every Work row on that hot path; the predicate runs store-side
+    /// on the host-insensitive repository id (a stored record may
+    /// carry a pre-unification host spelling), so callers needing exact
+    /// linkage confirm the deserialized change equality themselves.
+    fn works_bound_to_change(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<Work>, StoreError>;
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError>;
 
     fn stop_intent(&self, invocation_id: &InvocationId) -> Result<Option<StopIntent>, StoreError>;
@@ -993,13 +1232,55 @@ pub trait ReadView {
         request_id: &str,
         operation_id: &str,
     ) -> Result<Option<crate::executor::ExecutorOperation>, StoreError>;
-    /// Every durable operation record for one request, ordered by
-    /// `operation_id` — the deterministic reconciliation set a
-    /// restart replays against.
+    /// Every durable operation record for one request in issue order —
+    /// the deterministic reconciliation set a restart replays against.
+    /// The record lands before its send, so insertion order is mint
+    /// order; `operation_id` text order cannot stand in for it
+    /// (`<request>:prepare:9` sorts after `<request>:prepare:12`).
     fn executor_operations_for_request(
         &self,
         request_id: &str,
     ) -> Result<Vec<crate::executor::ExecutorOperation>, StoreError>;
+    /// The same read batched over a request set — each request's ops
+    /// contiguous and in issue order, grouped by request_id — so an
+    /// endpoint-scoped admission probe does not pay a transaction per
+    /// bound request.
+    fn executor_operations_for_requests(
+        &self,
+        request_ids: &[String],
+    ) -> Result<Vec<crate::executor::ExecutorOperation>, StoreError> {
+        let mut ops = Vec::new();
+        for request_id in request_ids {
+            ops.extend(self.executor_operations_for_request(request_id)?);
+        }
+        Ok(ops)
+    }
+    /// The executor bindings whose recorded request placement names
+    /// `endpoint_id` — the endpoint-scoped admission set (contract
+    /// §2.3) — plus every binding whose placement cannot be resolved:
+    /// a missing or unreadable request row, or a record with no
+    /// executor, is a same-endpoint candidate, never an exclusion —
+    /// the slot probe fails closed on a writer it cannot attribute.
+    fn executor_bindings_for_endpoint(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<Vec<crate::executor::ExecutorBinding>, StoreError> {
+        let mut out = Vec::new();
+        for binding in self.executor_bindings()? {
+            let executor = match self.request(&binding.request_id) {
+                Ok(r) => r.and_then(|r| r.placement).map(|p| p.executor),
+                // An unreadable row proves nothing about the binding's
+                // endpoint — fail closed, count it in.
+                Err(_) => None,
+            };
+            match executor {
+                Some(e) if e == endpoint_id => out.push(binding),
+                Some(_) => {}
+                None => out.push(binding),
+            }
+        }
+        Ok(out)
+    }
     /// The durable remote-collection record for one request; `None` =
     /// absent (nothing collected or declared). A corrupt row is an
     /// error, never silently absent — a collection that cannot prove
@@ -1036,6 +1317,34 @@ pub trait ReadView {
         artifact_id: &str,
     ) -> Result<Vec<VerificationResult>, StoreError>;
 
+    /// Base-revision verification baselines recorded for one
+    /// `(repository, base)` pair (#693), all environment and
+    /// command-set keys — callers pick the row their key set names
+    /// (the one matching the artifact's pinned environment). Stores
+    /// that cannot enumerate them return none; absent rows classify
+    /// every work failure as `introduced_by_change`, the status-quo
+    /// behavior.
+    fn verification_baselines(
+        &self,
+        _repository: &str,
+        _base: &str,
+    ) -> Result<Vec<VerificationBaseline>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The environment pins one artifact's local verify drives
+    /// recorded, one row per requirement slot whose newest result ran
+    /// under that environment (#693); empty = remote-placed or never
+    /// locally verified. Stores that cannot read them return an
+    /// empty vec — the settle split then attributes nothing to the
+    /// base, the status-quo read.
+    fn artifact_verify_envs(
+        &self,
+        _artifact_id: &str,
+    ) -> Result<Vec<ArtifactVerifyEnv>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// The durable record of one remote verification attempt (#383);
     /// `None` = never driven under this identity. Stores that cannot
     /// read it return `None` and the drive treats the run as fresh.
@@ -1055,6 +1364,25 @@ pub trait ReadView {
         Ok(Vec::new())
     }
 
+    /// Every verification run whose phase is not terminal
+    /// (`acknowledged`/`refused`/`lost`) across all artifacts — the
+    /// live set a sweep keeps coordinator-side transfer journals
+    /// for. Stores that cannot enumerate them return none.
+    fn live_verification_runs(
+        &self,
+    ) -> Result<Vec<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Every verification run across all artifacts — the durable
+    /// fleet history the capacity projection reads to report queue
+    /// wait, service time and slot utilization. Stores that cannot
+    /// enumerate it return an empty history rather than a fabricated
+    /// metric.
+    fn verification_runs(&self) -> Result<Vec<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Recorded dispatch deferrals, keyed by Execution — the `capacity`
     /// Query's explanation of queue stalls.
     fn deferrals(&self) -> Result<Vec<Deferral>, StoreError>;
@@ -1062,6 +1390,36 @@ pub trait ReadView {
     /// Recorded outbox holds, keyed by intent — why each held pending
     /// intent was not attempted in the pass that last recorded it.
     fn outbox_holds(&self) -> Result<Vec<OutboxHold>, StoreError>;
+
+    /// The `limit` newest audit-log payloads for one kind, newest
+    /// first — the bounded tail a derivation reads to re-derive
+    /// per-pass state (e.g. `tick_report` stall markers, #329)
+    /// without scanning the whole log. Stores with no event log
+    /// return none.
+    fn recent_events(&self, _kind: &str, _limit: usize) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The `limit` newest audit-log payloads for one kind whose
+    /// payload carries no `scope`, newest first. Scoped diagnostic
+    /// passes interleave with the driver's passes in the same log, so
+    /// a derivation that must read the newest *unscoped* record (the
+    /// `tick_report` stall marker, #329) cannot let those records
+    /// consume the bound — however many sit between two unscoped
+    /// reports, the newest unscoped one is always in view.
+    /// `evaluated_phase`, when given, narrows further to reports whose
+    /// `phases` carry that phase evaluated (any status but `skipped`):
+    /// a pass that never reached the phase's gate writes a `skipped`
+    /// entry and is not evidence, so those reports cannot consume the
+    /// bound either. Stores with no event log return none.
+    fn recent_unscoped_events(
+        &self,
+        _kind: &str,
+        _evaluated_phase: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// Attention IDs already acknowledged for a Work.
     fn attention_acks(&self, work_id: &WorkId) -> Result<Vec<String>, StoreError>;
@@ -1076,11 +1434,61 @@ pub trait ReadView {
     /// System-scope facts not bound to one Work (capability reports).
     fn all_observations(&self) -> Result<Vec<Observation>, StoreError>;
 
+    /// Observations whose fact carries this change-request identity in
+    /// any recorded change slot — `$.change` (`change_head`, `check`,
+    /// `merge_check`, `change_merged`, `change_closed`),
+    /// `$.target.change` (`mergeability`, `review`, `assessment`),
+    /// `$.subject.change` (a `host_read` of a change-scoped subject),
+    /// or an applied `HostActionResult`'s normalized effect `change`
+    /// (an opened-change receipt) — in durable order. The read narrows
+    /// by `(repository, change_request)`; the serialized host spelling
+    /// is deliberately not part of the key — rows written before
+    /// host-instance unification carry raw endpoint spellings — so
+    /// callers keep the parsed-fact comparison. The default filters the
+    /// full log; stores index the slots instead (#733).
+    fn observations_for_change(
+        &self,
+        change: &ChangeRequestRef,
+    ) -> Result<Vec<Observation>, StoreError> {
+        Ok(self
+            .all_observations()?
+            .into_iter()
+            .filter(|o| o.fact.carries_change(change))
+            .collect())
+    }
+
+    /// Observations whose fact's serialized `$.kind` tag equals
+    /// `kind`, in durable order. The default filters the full log;
+    /// stores index the tag instead (#733).
+    fn observations_of_kind(&self, kind: &str) -> Result<Vec<Observation>, StoreError> {
+        Ok(self
+            .all_observations()?
+            .into_iter()
+            .filter(|o| o.fact.kind_tag() == kind)
+            .collect())
+    }
+
+    /// The recorded observation carrying this delivery identity, if
+    /// any — the dedupe-conflict read-back. The default scans; stores
+    /// resolve it through the delivery index (#733).
+    fn observation_for_delivery(
+        &self,
+        delivery: &crate::observation::DeliveryId,
+    ) -> Result<Option<Observation>, StoreError> {
+        Ok(self
+            .all_observations()?
+            .into_iter()
+            .find(|o| o.delivery.as_ref() == Some(delivery)))
+    }
+
     /// All outbox rows; `pending`/`unknown` are outstanding effects.
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError>;
 
     /// The durable change→Work binding for `(repository, change_request)`,
-    /// if one is recorded (review-arming.md §4).
+    /// if one is recorded (review-arming.md §4). A stored row whose
+    /// repository JSON carries a pre-unification raw host spelling still
+    /// matches on the host-insensitive repository id and canonicalized
+    /// ref.
     fn change_binding(
         &self,
         repository: &crate::identity::RepositoryRef,
@@ -1091,16 +1499,28 @@ pub trait ReadView {
         &self,
         work_id: &WorkId,
     ) -> Result<Option<crate::arm::ChangeBinding>, StoreError>;
+    /// Every change binding recorded against this Work, oldest first —
+    /// a Work may be bound to more than one change over its life, and
+    /// the execution-less wait predicate consults every one (#831).
+    fn change_bindings_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<crate::arm::ChangeBinding>, StoreError>;
 
     /// The single open (`pending`/`deferred`) arm for the pair, if any —
-    /// enforced by the `one_open_arm_per_change` index.
+    /// enforced by the `one_open_arm_per_change` index. A stored row
+    /// whose repository JSON carries a pre-unification raw host spelling
+    /// still matches on the host-insensitive repository id and
+    /// canonicalized ref.
     fn open_arm(
         &self,
         repository: &crate::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<crate::arm::ReviewArm>, StoreError>;
     /// Every arm row for the pair, oldest first — bound-hit counting and
-    /// supersede history.
+    /// supersede history. A stored row whose repository JSON carries a
+    /// pre-unification raw host spelling still matches on the
+    /// host-insensitive repository id and canonicalized ref.
     fn arms_for_change(
         &self,
         repository: &crate::identity::RepositoryRef,
@@ -1152,8 +1572,96 @@ pub trait ReadView {
         Ok(None)
     }
 
+    /// Every publication obligation for the pair, oldest first by
+    /// insertion/commit order — not by the mutable optimistic version
+    /// `recorded_seq` (which bumps on delivery/reissue updates). The
+    /// newest non-superseded entry is the latest committed verdict
+    /// publication. Stores without the ledger return none.
+    fn publications_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every `pending` obligation — the service pass's work list.
+    fn pending_publications(
+        &self,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every obligation the Work's verdicts committed — the
+    /// queryable per-(head, verdict) publication state.
+    fn publications_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The obligation naming `action_id` as its current vehicle —
+    /// the receipt hook's reverse lookup.
+    fn publication_for_action(
+        &self,
+        _action_id: &str,
+    ) -> Result<Option<crate::publication::ReviewPublication>, StoreError> {
+        Ok(None)
+    }
+    /// The append-only decision rows for one obligation, oldest first.
+    fn publication_decisions(
+        &self,
+        _publication_id: &str,
+    ) -> Result<Vec<crate::publication::PublicationDecision>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Every signal obligation for the pair, oldest first by
+    /// insertion/commit order — not by the mutable optimistic version
+    /// `recorded_seq` (which bumps on delivery/reissue updates). The
+    /// newest entry is the latest committed status/lifecycle
+    /// obligation (#334). Stores without the ledger return none.
+    fn signals_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every `pending` signal obligation — the service pass's work
+    /// list.
+    fn pending_signals(&self) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every signal obligation the Work's lifecycle commits, oldest
+    /// first by insertion/commit order (not mutable `recorded_seq`) —
+    /// the queryable per-(head, state) signal state.
+    fn signals_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The obligation naming `action_id` as its current vehicle —
+    /// the receipt hook's reverse lookup.
+    fn signal_for_action(
+        &self,
+        _action_id: &str,
+    ) -> Result<Option<crate::signal::ReviewSignal>, StoreError> {
+        Ok(None)
+    }
+    /// The append-only signal decision rows for one obligation,
+    /// oldest first.
+    fn signal_decisions(
+        &self,
+        _signal_id: &str,
+    ) -> Result<Vec<crate::signal::SignalDecision>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// The occurrence set of one sealed round.
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError>;
+    /// The append-only per-occurrence decision records of one sealed
+    /// round, oldest first (#787).
+    fn finding_decisions(&self, round_id: &str) -> Result<Vec<FindingDecisionRecord>, StoreError>;
     /// The judgment recorded for one sealed round, if any.
     fn judgment_for_round(&self, round_id: &str) -> Result<Option<RoundJudgment>, StoreError>;
     /// The Work's most recent recorded round judgment.
@@ -1225,6 +1733,44 @@ pub trait ReadView {
     fn commands(&self) -> Result<Vec<CommandRecord>, StoreError>;
 
     fn last_seq(&self) -> Result<EventSequence, StoreError>;
+
+    /// The retained-body catalogue row for `body_id`, when the store
+    /// exposes the catalogue through this view. The default resolves
+    /// nothing — a store without retained-body support fails closed.
+    fn retained_body_entry(&self, _body_id: &str) -> Result<Option<BodyCatalogEntry>, StoreError> {
+        Ok(None)
+    }
+
+    /// The retained-body catalogue row for one `(category, path)` pair.
+    fn retained_body_entry_at(
+        &self,
+        _category: &str,
+        _path: &str,
+    ) -> Result<Option<BodyCatalogEntry>, StoreError> {
+        Ok(None)
+    }
+
+    /// Resolve one retained body's verified bytes from the managed CAS
+    /// root. Absent, non-`present`, unsafe, size-mismatched, or
+    /// identity-mismatched bodies resolve as `None` (fail-closed).
+    fn read_retained_body(
+        &self,
+        _category: &str,
+        _path: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+
+    /// Resolve one retained body by its content-addressed `body_id`.
+    fn read_retained_body_by_id(&self, body_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(entry) = self.retained_body_entry(body_id)? else {
+            return Ok(None);
+        };
+        if entry.state != "present" {
+            return Ok(None);
+        }
+        self.read_retained_body(&entry.category, &entry.path)
+    }
 }
 
 /// Write side of a transaction.
@@ -1243,6 +1789,35 @@ pub trait TxView: ReadView {
         &mut self,
         work_id: &WorkId,
         services: &[MergeCheckService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the source-refresh service cursors on the
+    /// Work's usage row — an in-place position update, deliberately
+    /// not an audited [`Effect`], for the same reason as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// Work instead of one event row per source per pass (#809).
+    fn write_source_refresh_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[SourceRefreshService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the change-poll service cursors on the Work's
+    /// usage row — an in-place position update, deliberately not an
+    /// audited [`Effect`], for the same reason as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// Work instead of one event row per change per pass (#852).
+    fn write_change_poll_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[ChangePollService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the poll-enqueue arrival positions on the Work's
+    /// usage row — the same in-place position update as the service
+    /// cursors, kept separate so a deferred target never fabricates a
+    /// consumed service slot (#852).
+    fn write_poll_enqueues(
+        &mut self,
+        work_id: &WorkId,
+        enqueues: &[PollEnqueue],
     ) -> Result<(), StoreError>;
     /// Overwrites one per-head coverage-evidence row in place — the
     /// same deliberately-not-an-audited-[`Effect`] choice as
@@ -1427,4 +2002,17 @@ pub trait BodyCatalog {
     /// creation on a body that already left `present` is refused.
     fn set_body_pin(&self, body_id: &str, dependency: &str, pinned: bool)
     -> Result<(), StoreError>;
+    /// Record the managed bodies root that catalogue paths resolve
+    /// under so transaction-level readers (`ReadView`) can resolve the
+    /// same retained bytes the dispatch path resolves. Default no-op
+    /// for stores without a retained bodies root.
+    fn record_body_root(&self, _root: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// The CAS content identity of one retained body: `content_id` is
+/// `sha256_hex("retained-body-cas-v1", bytes)`.
+pub fn retained_body_content_id(bytes: &[u8]) -> String {
+    crate::domain::sha256_hex("retained-body-cas-v1", bytes)
 }

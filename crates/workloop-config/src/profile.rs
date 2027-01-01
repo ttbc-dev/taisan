@@ -236,6 +236,28 @@ pub struct IdentityEvidence {
     /// When the observation was made (unix seconds). Refreshed by a
     /// passing `check --probe`.
     pub observed_unix_seconds: i64,
+    /// When a fully passing `check --probe` last verified this role's
+    /// identity and capability surface against the live adapter (#837).
+    /// Absent means no probe run was ever recorded — `init` seeds
+    /// identity evidence from explicit observed pointers and does not
+    /// mint probe evidence it never ran. A plain `check` requires the
+    /// marker per bound role: deploy readiness rests on a recorded
+    /// probe, never on init-time observation alone.
+    #[serde(default)]
+    pub probe_unix_seconds: Option<i64>,
+    /// The configuration binding the probe verified (#837 shadow
+    /// verdict 76aec25c): a 64-hex tagged digest over the role's bound
+    /// actor, credential reference, canonical host instance and the
+    /// resolved capability question set the probe asked. Written only
+    /// by a passing `check --probe` refresh alongside
+    /// `probe_unix_seconds`; a plain `check` recomputes it from the
+    /// current configuration and refuses readiness
+    /// (`identity.probe_evidence_stale`) when the recorded binding is
+    /// absent or differs — editing the credential reference or a
+    /// required-capability floor after a passing probe never leaves
+    /// `check` green on an unprobed configuration.
+    #[serde(default)]
+    pub probe_binding: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -303,6 +325,10 @@ pub struct RecoverySection {
     pub no_progress_seconds: LimitInput,
     #[serde(default = "default_automatic_time_limit_seconds")]
     pub automatic_time_limit_seconds: LimitInput,
+    #[serde(default = "default_unavailable_retries")]
+    pub unavailable_retries: LimitInput,
+    #[serde(default = "default_max_review_publication_attempts")]
+    pub max_review_publication_attempts: LimitInput,
 }
 
 impl Default for RecoverySection {
@@ -314,6 +340,8 @@ impl Default for RecoverySection {
             equivalent_failure_limit: default_equivalent_failure_limit(),
             no_progress_seconds: default_no_progress_seconds(),
             automatic_time_limit_seconds: default_automatic_time_limit_seconds(),
+            unavailable_retries: default_unavailable_retries(),
+            max_review_publication_attempts: default_max_review_publication_attempts(),
         }
     }
 }
@@ -482,11 +510,25 @@ pub struct IntakeSelectorSection {
     /// Empty means no verification is required.
     #[serde(default)]
     pub verification_argv: Vec<String>,
+    /// #855: additional verification commands appended after the
+    /// primary `verification_argv` command in every admitted spec.
+    /// Each entry is one complete argv; the primary command occupies
+    /// `verification_argv[0]` and these occupy the following slots in
+    /// order. Absent/empty keeps the pre-#855 request and settings
+    /// revision byte-identical.
+    #[serde(default)]
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// The permission declaration every returned candidate must carry
     /// — the request's `required_permissions`. Provenance only, never
     /// a grant. Treated as a set like `task_constraints`.
     #[serde(default)]
     pub required_permissions: Vec<String>,
+    /// The writable output areas every returned candidate's spec
+    /// declares (#672) — the request's `verification_writable_paths`,
+    /// relative in-tree paths under the verified tree's grammar.
+    /// Empty keeps the recorded read-only behavior.
+    #[serde(default)]
+    pub verification_writable_paths: Vec<String>,
 }
 
 /// The resolved selector binding inside an [`IntakeSettings`] snapshot.
@@ -500,8 +542,17 @@ pub struct IntakeSelectorBinding {
     pub task_constraints: Vec<String>,
     /// The request's `verification_argv`, verbatim order.
     pub verification_argv: Vec<String>,
+    /// #855 additional verification commands, verbatim order.
+    /// Omitted from the snapshot when empty so pre-#855 settings
+    /// revisions stay byte-identical.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// The request's `required_permissions`, sorted and deduplicated.
     pub required_permissions: Vec<String>,
+    /// The request's `verification_writable_paths`, verbatim order
+    /// (#672). Absent pre-#672 snapshots stay byte-identical.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verification_writable_paths: Vec<String>,
 }
 
 /// The validated intake-settings snapshot: concrete values resolved
@@ -543,9 +594,10 @@ fn default_selector_version() -> u32 {
 }
 
 /// The selector protocol's selection-deadline bound: the request's
-/// `deadline_unix_ms` may be at most 300,000 ms after construction, so
-/// a configured timeout above 300 seconds could never be honored.
-const MAX_INTAKE_TIMEOUT_SECONDS: i64 = 300;
+/// `deadline_unix_ms` may be at most `MAX_DEADLINE_AHEAD_MS` ms after
+/// construction, so a configured timeout above that many seconds
+/// could never be honored.
+const MAX_INTAKE_TIMEOUT_SECONDS: i64 = workloop_selector::protocol::MAX_DEADLINE_AHEAD_MS / 1_000;
 /// The protocol's argv bounds (docs/selector-protocol.md).
 const MAX_ARGV_ITEMS: usize = 64;
 const MAX_ARGV_ITEM_BYTES: usize = 4096;
@@ -602,6 +654,13 @@ fn default_no_progress_seconds() -> LimitInput {
 }
 fn default_automatic_time_limit_seconds() -> LimitInput {
     LimitInput::Int(14400)
+}
+fn default_unavailable_retries() -> LimitInput {
+    LimitInput::Int(3)
+}
+
+fn default_max_review_publication_attempts() -> LimitInput {
+    LimitInput::Int(8)
 }
 fn default_sweep_interval_seconds() -> LimitInput {
     LimitInput::Int(3600)
@@ -795,6 +854,23 @@ impl Profile {
                     evidence.observed_unix_seconds
                 ));
             }
+            if let Some(probed) = evidence.probe_unix_seconds
+                && probed < 0
+            {
+                return Err(format!(
+                    "identity_evidence.{name}.probe_unix_seconds: negative probe time {probed} is refused"
+                ));
+            }
+            if let Some(binding) = &evidence.probe_binding
+                && (binding.len() != 64
+                    || !binding
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            {
+                return Err(format!(
+                    "identity_evidence.{name}.probe_binding: must be a 64-hex digest"
+                ));
+            }
         }
         Ok(())
     }
@@ -946,6 +1022,14 @@ impl Profile {
             (
                 "recovery.automatic_time_limit_seconds",
                 &self.recovery.automatic_time_limit_seconds,
+            ),
+            (
+                "recovery.unavailable_retries",
+                &self.recovery.unavailable_retries,
+            ),
+            (
+                "recovery.max_review_publication_attempts",
+                &self.recovery.max_review_publication_attempts,
             ),
         ] {
             checked_limit(key, value, Unlimited::Forbidden, Zero::Refused)?;
@@ -1203,12 +1287,24 @@ fn resolve_intake_selector(
         MAX_CONSTRAINT_BYTES,
     )?;
     let verification_argv = check_verification_argv(&section.verification_argv)?;
+    let additional_verification_argv = check_additional_verification_argv(
+        "intake.selector.additional_verification_argv",
+        &verification_argv,
+        &section.additional_verification_argv,
+    )?;
     let required_permissions = check_task_strings(
         "intake.selector.required_permissions",
         &section.required_permissions,
         MAX_PERMISSION_ITEMS,
         MAX_PERMISSION_BYTES,
     )?;
+    // #672: the writable-path declaration takes the shared grammar —
+    // a malformed entry is a profile refusal, never a silently
+    // normalized request member.
+    let verification_writable_paths = workloop_core::domain::validate_verification_writable_paths(
+        &section.verification_writable_paths,
+    )
+    .map_err(|e| format!("intake.selector.verification_writable_paths: {e}"))?;
     Ok(IntakeSelectorBinding {
         adapter: adapter.to_string(),
         selector_version: section.selector_version,
@@ -1216,7 +1312,9 @@ fn resolve_intake_selector(
         argv: argv.clone(),
         task_constraints,
         verification_argv,
+        additional_verification_argv,
         required_permissions,
+        verification_writable_paths,
     })
 }
 
@@ -1271,9 +1369,13 @@ fn check_task_strings(
 /// selector `argv` itself — keeping the configured order verbatim:
 /// argv order is semantic, never sorted.
 fn check_verification_argv(argv: &[String]) -> Result<Vec<String>, String> {
+    check_argv("intake.selector.verification_argv", argv)
+}
+
+fn check_argv(path: &str, argv: &[String]) -> Result<Vec<String>, String> {
     if argv.len() > MAX_ARGV_ITEMS {
         return Err(format!(
-            "intake.selector.verification_argv: expected at most {MAX_ARGV_ITEMS} entries, got {}",
+            "{path}: expected at most {MAX_ARGV_ITEMS} entries, got {}",
             argv.len()
         ));
     }
@@ -1281,22 +1383,88 @@ fn check_verification_argv(argv: &[String]) -> Result<Vec<String>, String> {
     for (index, arg) in argv.iter().enumerate() {
         if arg.is_empty() || arg.len() > MAX_ARGV_ITEM_BYTES {
             return Err(format!(
-                "intake.selector.verification_argv[{index}]: must be 1–{MAX_ARGV_ITEM_BYTES} bytes"
+                "{path}[{index}]: must be 1–{MAX_ARGV_ITEM_BYTES} bytes"
             ));
         }
         if arg.chars().any(char::is_control) {
             return Err(format!(
-                "intake.selector.verification_argv[{index}]: <redacted> contains control characters"
+                "{path}[{index}]: <redacted> contains control characters"
             ));
         }
         total += arg.len();
     }
     if total > MAX_ARGV_TOTAL_BYTES {
         return Err(format!(
-            "intake.selector.verification_argv: total exceeds {MAX_ARGV_TOTAL_BYTES} bytes"
+            "{path}: total exceeds {MAX_ARGV_TOTAL_BYTES} bytes"
         ));
     }
     Ok(argv.to_vec())
+}
+
+/// Validate #855 additional verification commands under the same argv
+/// bounds as the primary command. Order is semantic and kept verbatim;
+/// a declared tail requires a nonempty primary command so spec slot 0
+/// is always the primary command and additional commands begin at 1.
+pub(crate) fn check_additional_verification_argv(
+    path: &str,
+    primary: &[String],
+    additional: &[Vec<String>],
+) -> Result<Vec<Vec<String>>, String> {
+    if additional.len() > workloop_selector::protocol::MAX_ADDITIONAL_VERIFICATION_COMMANDS {
+        return Err(format!(
+            "{path}: expected at most {} commands, got {}",
+            workloop_selector::protocol::MAX_ADDITIONAL_VERIFICATION_COMMANDS,
+            additional.len()
+        ));
+    }
+    if !additional.is_empty() && primary.is_empty() {
+        return Err(format!(
+            "{path}: requires a nonempty primary verification_argv so slot 0 is the primary command"
+        ));
+    }
+    let mut validated = Vec::with_capacity(additional.len());
+    for (index, command) in additional.iter().enumerate() {
+        if command.is_empty() {
+            return Err(format!("{path}[{index}]: must not be empty"));
+        }
+        validated.push(check_argv(&format!("{path}[{index}]"), command)?);
+    }
+    Ok(validated)
+}
+
+/// The total verification command count a declaration produces on a
+/// spec: the primary `verification_argv` command (slot 0 when
+/// non-empty) plus each additional command. This is the count the
+/// Worker request's `budget.max_verification_commands` bound judges
+/// (`workloop-core` `WorkerRequestV2::validate`), not the protocol's
+/// per-member bounds above.
+pub fn verification_command_count(primary: &[String], additional: &[Vec<String>]) -> usize {
+    usize::from(!primary.is_empty()) + additional.len()
+}
+
+/// #855: refuse a verification-command declaration whose total
+/// (primary plus additional) exceeds the installation's dispatch
+/// budget. The Worker request bound (`request.invalid`) is the final
+/// authority, but a declaration the installation's own budget can
+/// never fit would admit Work that fails every dispatch — the
+/// refusal belongs at the configuration boundary, before any Work
+/// exists under the binding. `path` names the declaration; the error
+/// names both sides so the operator knows which knob to move.
+pub fn check_verification_command_budget(
+    path: &str,
+    primary: &[String],
+    additional: &[Vec<String>],
+    max_verification_commands: u64,
+) -> Result<(), String> {
+    let total = verification_command_count(primary, additional);
+    if total as u64 > max_verification_commands {
+        return Err(format!(
+            "{path}: verification_argv plus additional_verification_argv declares {total} \
+             commands, exceeding worker_dispatch.budget.max_verification_commands \
+             ({max_verification_commands}) — no spec under this binding could dispatch"
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a `credential_ref`'s shape only — never its value. The

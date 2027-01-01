@@ -23,7 +23,7 @@
 //! under the same Invocation identity are retained as a
 //! `WorkerReportConflict` observation — the accepted evidence stands.
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use workloop_core::domain::{Invocation, InvocationRequest};
@@ -31,9 +31,7 @@ use workloop_core::observation::{
     ObservationFact, ReportCollectionGate, WorkerReportEvidence, report_collection_gate,
 };
 use workloop_core::store::{BodyCatalog, Store, StoreError};
-use workloop_core::worker_v2::{
-    ReportBinding, ReportClassification, WorkerRequestV2, classify_report,
-};
+use workloop_core::worker_v2::{ReportClassification, WorkerRequestV2};
 use workloop_store::retention::CategoryLimits;
 
 use crate::bodies::{BodyStore, CAS_CATEGORY};
@@ -107,6 +105,72 @@ fn out_dir_safe(out_dir: &Path) -> Result<bool, ExecError> {
     }
 }
 
+/// The bounded diagnostic a non-clean classification carries into the
+/// durable `WorkerReport` fact (#320): the tail of the worker's own
+/// `runtime.log`, where a failing adapter/tool writes its provider
+/// error — the class record would otherwise hold only the typed
+/// `reason_code` while the message itself survived nowhere but CAS.
+/// Read at most `DETAIL_TAIL_BYTES` from the end of the regular file
+/// (symlink-refused like every worker-out read), UTF-8-lossy, leading
+/// partial line dropped; `None` when the tail carries no text.
+pub(crate) const DETAIL_TAIL_BYTES: u64 = 512;
+
+pub(crate) fn bounded_detail_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // The bound is bytes, not chars — a multi-byte tail must not
+    // persist more than DETAIL_TAIL_BYTES, and the cut never splits
+    // a codepoint.
+    let mut bounded = String::new();
+    for ch in trimmed.chars() {
+        if bounded.len() + ch.len_utf8() > DETAIL_TAIL_BYTES as usize {
+            break;
+        }
+        bounded.push(ch);
+    }
+    Some(bounded)
+}
+
+fn log_tail_detail(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(
+        meta.len().saturating_sub(DETAIL_TAIL_BYTES),
+    ))
+    .ok()?;
+    let mut bytes = Vec::new();
+    file.take(DETAIL_TAIL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let truncated = meta.len() > DETAIL_TAIL_BYTES;
+    let text = String::from_utf8_lossy(&bytes);
+    // The tail can open mid-line; drop the leading fragment so the
+    // diagnostic starts at a whole line.
+    let text = match text.split_once('\n') {
+        Some((_, rest)) if truncated => rest,
+        _ => text.as_ref(),
+    };
+    bounded_detail_text(text)
+}
+
+/// Whether a classification is a non-clean terminal class whose fact
+/// carries the bounded diagnostic — judgment classes are clean reads
+/// and never need a log tail.
+pub(crate) fn classification_wants_detail(classification: &ReportClassification) -> bool {
+    matches!(
+        classification,
+        ReportClassification::Absent
+            | ReportClassification::Unavailable
+            | ReportClassification::Failure { .. }
+            | ReportClassification::Invalid { .. }
+    )
+}
+
 /// Retain `bytes` in the CAS and return the evidence reference the
 /// fact carries. The catalogue horizon matches the phase-1 snapshot
 /// retention rule: the `cas` category's documented max-age from now.
@@ -128,6 +192,22 @@ pub(crate) fn retain_evidence(
         bytes: bytes.len() as u64,
         truncated,
     })
+}
+
+/// Whether one re-collected report is the idempotent replay of the
+/// accepted fact: identical retained bytes always replay, even when a
+/// mutable evidence-dependent classification recomputes differently
+/// (#871); evidence-free collections replay only on the same class, so
+/// an `absent` first report followed by an unsafe-path read remains a
+/// conflict.
+pub(crate) fn report_replay_matches(
+    accepted: &Option<WorkerReportEvidence>,
+    observed: &Option<WorkerReportEvidence>,
+    accepted_classification: &ReportClassification,
+    observed_classification: &ReportClassification,
+) -> bool {
+    accepted == observed
+        && (accepted_classification == observed_classification || observed.is_some())
 }
 
 /// Collect the v2 report evidence for one finished Invocation and
@@ -212,55 +292,97 @@ pub fn collect(
         Err(e) => return Err(e),
     };
 
-    let (classification, report_evidence) = if let Some(reason) = out_reason {
-        (
-            ReportClassification::Invalid {
-                reasons: vec![reason.into()],
-            },
-            None,
-        )
-    } else {
-        match read_bounded(&out_dir.join("report.json"), wire.budget.max_report_bytes) {
-            BoundedRead::Absent => (ReportClassification::Absent, None),
-            BoundedRead::Unsafe => (
+    let (classification, report_evidence, reason_code, violated_ids, inconclusive_ids) =
+        if let Some(reason) = out_reason {
+            (
                 ReportClassification::Invalid {
-                    reasons: vec!["report.unsafe_path".into()],
+                    reasons: vec![reason.into()],
                 },
                 None,
-            ),
-            BoundedRead::Unreadable => (
-                ReportClassification::Invalid {
-                    reasons: vec!["report.unreadable".into()],
-                },
                 None,
-            ),
-            BoundedRead::Present {
-                bytes,
-                retained,
-                truncated,
-            } => {
-                let classified = classify_report(
-                    &bytes,
-                    &ReportBinding {
-                        request_id: &wire.request_id,
-                        invocation_id: &invocation.id.0,
-                        request_digest: &wire.request_digest,
-                        role: wire.role,
+                vec![],
+                vec![],
+            )
+        } else {
+            match read_bounded(&out_dir.join("report.json"), wire.budget.max_report_bytes) {
+                BoundedRead::Absent => (ReportClassification::Absent, None, None, vec![], vec![]),
+                BoundedRead::Unsafe => (
+                    ReportClassification::Invalid {
+                        reasons: vec!["report.unsafe_path".into()],
                     },
-                    wire.budget.max_report_bytes,
-                );
-                let evidence =
-                    retain_evidence(bodies, catalog, &retained, truncated, now_unix_seconds)?;
-                (classified.classification, Some(evidence))
+                    None,
+                    None,
+                    vec![],
+                    vec![],
+                ),
+                BoundedRead::Unreadable => (
+                    ReportClassification::Invalid {
+                        reasons: vec!["report.unreadable".into()],
+                    },
+                    None,
+                    None,
+                    vec![],
+                    vec![],
+                ),
+                BoundedRead::Present {
+                    bytes,
+                    retained,
+                    truncated,
+                } => {
+                    // The shared collection classify: envelope first, the
+                    // approved set only for judgment statuses — a set fault
+                    // records `report.unverifiable`, never an abort that
+                    // wedges the pass behind one invocation's CAS state.
+                    let mut classified = crate::assessment_v2::classify_collected_report(
+                        store,
+                        bodies,
+                        &wire,
+                        &invocation.id.0,
+                        &bytes,
+                    )?;
+                    let (violated_ids, inconclusive_ids) =
+                        crate::assessment_v2::adjudicate_collected_report(
+                            store,
+                            bodies,
+                            &wire,
+                            &mut classified,
+                        )?;
+                    let evidence =
+                        retain_evidence(bodies, catalog, &retained, truncated, now_unix_seconds)?;
+                    // The envelope's own reason code rides the fact: the
+                    // classification flattens `auth_unavailable` and
+                    // `provider_unavailable` into one `Unavailable` class,
+                    // and the #320 taxonomy splits them on this code.
+                    let reason_code = classified
+                        .report
+                        .as_ref()
+                        .map(|report| report.reason.code.clone());
+                    // Member claims persist only on the verdict that
+                    // adopts them — a report judged
+                    // `unavailable`/`failure`/`invalid` never
+                    // contributed a durable claim set (#772 review).
+                    (
+                        classified.classification,
+                        Some(evidence),
+                        reason_code,
+                        violated_ids,
+                        inconclusive_ids,
+                    )
+                }
             }
-        }
-    };
+        };
 
     // The log is auxiliary evidence collected under its own bound —
     // an absent, unsafe, or unreadable log never changes the report's
     // class; the measured retention is what the fact records.
+    let log_path = out_dir.join("runtime.log");
+    let detail = if out_reason.is_none() && classification_wants_detail(&classification) {
+        log_tail_detail(&log_path)
+    } else {
+        None
+    };
     let log_evidence = if out_reason.is_none() {
-        match read_bounded(&out_dir.join("runtime.log"), wire.budget.max_log_bytes) {
+        match read_bounded(&log_path, wire.budget.max_log_bytes) {
             BoundedRead::Present {
                 retained,
                 truncated,
@@ -305,12 +427,12 @@ pub fn collect(
         else {
             unreachable!("filtered to WorkerReport facts")
         };
-        if accepted == report_evidence && accepted_classification == classification {
-            // Same report identity and class already accepted —
-            // idempotent replay; a differing measured log is not a
-            // new report. Equal evidence under a different class —
-            // an `absent` first report followed by an unsafe-path
-            // read, both evidence-free — is a conflict, not a replay.
+        if report_replay_matches(
+            &accepted,
+            &report_evidence,
+            &accepted_classification,
+            &classification,
+        ) {
             return Ok(None);
         }
         return Ok(Some(ObservationFact::WorkerReportConflict {
@@ -325,7 +447,67 @@ pub fn collect(
         invocation_id: invocation.id.clone(),
         request_id: request.request_id.clone(),
         classification,
+        reason_code,
+        detail,
         report: report_evidence,
         log: log_evidence,
+        violated_ids,
+        inconclusive_ids,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_replay_matches_identical_bytes_across_classification_changes() {
+        let evidence = Some(WorkerReportEvidence {
+            body_id: "body-1".into(),
+            bytes: 10,
+            truncated: false,
+        });
+        let other = Some(WorkerReportEvidence {
+            body_id: "body-2".into(),
+            bytes: 10,
+            truncated: false,
+        });
+        let success = ReportClassification::Success;
+        let invalid = ReportClassification::Invalid {
+            reasons: vec!["report.unverifiable".into()],
+        };
+        assert!(report_replay_matches(
+            &evidence, &evidence, &success, &invalid
+        ));
+        assert!(!report_replay_matches(
+            &evidence, &other, &success, &success
+        ));
+        assert!(report_replay_matches(&None, &None, &success, &success));
+        assert!(!report_replay_matches(
+            &None,
+            &None,
+            &ReportClassification::Absent,
+            &invalid
+        ));
+        assert!(!report_replay_matches(&None, &evidence, &success, &success));
+    }
+
+    #[test]
+    fn bounded_detail_text_bounds_bytes_not_chars() {
+        // 4-byte chars: 512 of them are ~2 KiB as chars but must
+        // persist at most DETAIL_TAIL_BYTES.
+        let text = "\u{1F600}".repeat(600);
+        let bounded = bounded_detail_text(&text).unwrap();
+        assert!(bounded.len() <= DETAIL_TAIL_BYTES as usize);
+        assert_eq!(bounded.chars().count(), 128);
+        // A cut that would split a codepoint lands on the boundary.
+        let mixed = format!("{}{}", "a".repeat(511), "\u{1F600}");
+        let bounded = bounded_detail_text(&mixed).unwrap();
+        assert_eq!(bounded.len(), 511);
+        // ASCII still reaches the full bound.
+        let ascii = "x".repeat(DETAIL_TAIL_BYTES as usize + 10);
+        let bounded = bounded_detail_text(&ascii).unwrap();
+        assert_eq!(bounded.len(), DETAIL_TAIL_BYTES as usize);
+        assert_eq!(bounded_detail_text("  \n "), None);
+    }
 }

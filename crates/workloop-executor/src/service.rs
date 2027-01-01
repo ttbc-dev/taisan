@@ -6,33 +6,45 @@
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use workloop_core::executor::{
-    ClockMeasurement, EnvelopeError, ExecutorCommandV1, ExecutorHelloReplyV1, ExecutorHelloV1,
-    ExecutorReceiptV1, OperationKind, endpoint_identity_digest, launch_config_digest,
+    ClockMeasurement, EXECUTION_SLOTS_LIMIT_SCOPE, EnvelopeError, ExecutorChunkV1,
+    ExecutorCommandV1, ExecutorHelloReplyV1, ExecutorHelloV1, ExecutorReceiptV1,
+    ExecutorTransferV1, OperationKind, endpoint_identity_digest, launch_config_digest,
 };
 use workloop_core::ports::ProcessControlPort;
+use workloop_exec::remote_transfer::{ChunkOutcome, TransferBound, TransferError, TransferStore};
 
 use crate::auth::{CredentialAck, CredentialDelivery};
 use crate::channel::{self, FrameClass, SessionError};
 use crate::config::EndpointConfig;
+use crate::lifecycle as lifecycle_evidence;
 use crate::runner::{
-    CollectOutcome, LaunchOutcome, ObserveOutcome, Runner, StageItem, StopOutcome,
+    CollectChunkRequest, CollectOutcome, CollectTransferOutcome, LaunchOutcome, ObserveOutcome,
+    Runner, StageItem, StopOutcome,
 };
 use crate::state::{AckTombstone, EndpointState, OpRecord, RequestRecord, StopIntent, StopProof};
 
 /// Capabilities the endpoint always declares — each one is enforced
-/// by code in this crate, never merely claimed.
+/// by code in this crate, never merely claimed. `chunked_prepare` is
+/// the contract §6 input transfer inside `prepare` operations and
+/// `chunked_collect` its collect-direction counterpart (#650): the
+/// retained collection bodies that serve chunks live under the
+/// request record that already exists, so both capabilities are
+/// honest on every profile.
 const BASE_CAPABILITIES: &[&str] = &[
     "bounded_transfer",
     "process_control",
     "runtime_deadline",
     "bounded_output",
     "bounded_storage",
+    "chunked_prepare",
+    "chunked_collect",
 ];
 
 /// Capabilities declared only when the configured profile carries a
@@ -54,6 +66,17 @@ const CONTAINED_CAPABILITIES: &[&str] = &[
 /// contained set follows.
 const VERIFICATION_CAPABILITIES: &[&str] = &["artifact_verification"];
 
+/// `verify_writable_paths` (#672): the endpoint honors a verify
+/// task's `environment.writable_paths` — fresh per-command writable
+/// scratch bound over declared in-workspace destinations while the
+/// tracked tree stays read-only — plus the installation's declared
+/// dependency mounts. A containment mechanism by construction: an
+/// uncontained launch cannot keep tracked inputs read-only, so the
+/// capability is declared only when the verifier exists AND the
+/// profile carries a sandbox primitive — never claimed on hygiene.
+const VERIFY_WRITABLE_PATHS_CAPABILITY: &str =
+    workloop_exec::remote_reconcile::VERIFY_WRITABLE_PATHS_CAPABILITY;
+
 /// Worker model-API egress (contract §7), declared only when the
 /// endpoint is configured with a worker egress allowlist AND the
 /// profile carries a sandbox primitive — the proxy socket mount and
@@ -63,18 +86,39 @@ const VERIFICATION_CAPABILITIES: &[&str] = &["artifact_verification"];
 /// at prepare.
 const WORKER_EGRESS_CAPABILITIES: &[&str] = &["worker_model_egress"];
 
+/// The launch-configuration gate's extracted fields — everything a
+/// `prepare` record or a chunked op needs after `checked_launch`
+/// passes, kept so the chunked path does not re-derive it.
+#[derive(Clone)]
+struct LaunchGate {
+    launch_config: serde_json::Value,
+    computed_digest: String,
+    workspace_grant: String,
+    required: Vec<String>,
+    deadline_unix_seconds: i64,
+    stop_grace_ms: u64,
+    limits: workloop_core::executor::ExecutorLimits,
+    work_id: String,
+    runtime_auth_mount: bool,
+}
+
 /// The executor service: one configured endpoint identity, one
-/// incarnation, one execution slot, a durable receipt store.
+/// incarnation, a bounded set of execution slots, a durable receipt
+/// store.
 pub struct ExecutorService {
     config: EndpointConfig,
     state: EndpointState,
     runner: Runner,
+    /// The §6 chunked-input receiving store — declare/chunk/finalize
+    /// `prepare` ops stage bodies here until finalize commits them
+    /// through the same `runner.stage` an inline prepare uses.
+    transfers: TransferStore,
     endpoint_credential: Vec<u8>,
     coordinator_credential: Vec<u8>,
     endpoint_identity_digest: String,
     incarnation: String,
-    /// Serializes durable-state access — the single execution slot is
-    /// a fact about this lock, not about the session count.
+    /// Serializes durable-state access — the bounded execution slots
+    /// are a fact about this lock, not about the session count.
     lock: Mutex<()>,
 }
 
@@ -104,7 +148,8 @@ impl ExecutorService {
             config.max_one_way_delay_ms,
             config.max_clock_offset_ms,
         );
-        Ok(Self {
+        let transfers = TransferStore::new(config.state_root.join("transfers"));
+        let service = Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
             coordinator_credential,
@@ -112,8 +157,15 @@ impl ExecutorService {
             config,
             state,
             runner,
+            transfers,
             lock: Mutex::new(()),
-        })
+        };
+        // The settlement sweep runs on boot (contract §8): `handle`
+        // and the serve ticker carry the periodic half, but residue
+        // bound to a dead incarnation must not wait out the first
+        // command or tick — the pass is replay-safe by design.
+        service.runner.enforce_deadlines(&service.incarnation);
+        Ok(service)
     }
 
     /// Boot over an injected process-control port — the seam the
@@ -141,7 +193,8 @@ impl ExecutorService {
             config.max_one_way_delay_ms,
             config.max_clock_offset_ms,
         );
-        Ok(Self {
+        let transfers = TransferStore::new(config.state_root.join("transfers"));
+        let service = Self {
             endpoint_identity_digest: endpoint_identity_digest(&endpoint_credential),
             endpoint_credential,
             coordinator_credential,
@@ -149,8 +202,15 @@ impl ExecutorService {
             config,
             state,
             runner,
+            transfers,
             lock: Mutex::new(()),
-        })
+        };
+        // The settlement sweep runs on boot (contract §8): `handle`
+        // and the serve ticker carry the periodic half, but residue
+        // bound to a dead incarnation must not wait out the first
+        // command or tick — the pass is replay-safe by design.
+        service.runner.enforce_deadlines(&service.incarnation);
+        Ok(service)
     }
 
     fn now_seconds() -> i64 {
@@ -196,6 +256,9 @@ impl ExecutorService {
         }
         if self.config.verification.is_some() {
             caps.extend(VERIFICATION_CAPABILITIES.iter().map(|s| s.to_string()));
+            if contained {
+                caps.push(VERIFY_WRITABLE_PATHS_CAPABILITY.to_string());
+            }
         }
         if contained && !self.config.worker_model_api_hosts.is_empty() {
             caps.extend(WORKER_EGRESS_CAPABILITIES.iter().map(|s| s.to_string()));
@@ -295,7 +358,19 @@ impl ExecutorService {
                                 detail: "stored receipt body does not decode".into(),
                             }
                         })?;
-                        return Ok(bytes);
+                        // A stored `limit_exceeded` start answer is a
+                        // busy status, not the operation's verdict —
+                        // re-run admission rather than replay it
+                        // forever (fresh records store no receipt for
+                        // it at all; this arm covers records written
+                        // before that rule).
+                        let transient = command.operation_kind == OperationKind::Start
+                            && ExecutorReceiptV1::parse(&bytes)
+                                .map(|r| workloop_core::executor::receipt_is_slot_saturation(&r))
+                                .unwrap_or(false);
+                        if !transient {
+                            return Ok(bytes);
+                        }
                     }
                     // Recorded but unanswered: resume from durable
                     // state — never re-run an effect blindly.
@@ -342,12 +417,22 @@ impl ExecutorService {
         command: &ExecutorCommandV1,
         result: serde_json::Value,
     ) -> Result<Vec<u8>, EnvelopeError> {
+        // A `start` refused `limit_exceeded` is the exception to
+        // receipt storage: the slot's busy answer is transient
+        // backpressure, not the operation's verdict — the command
+        // stays recorded but unanswered so a replay re-runs admission
+        // (a `prepared` record proves the effect never ran) instead of
+        // replaying a busy answer the request could never outlive.
+        // The returned receipt still carries the answer to the caller.
+        let transient = command.operation_kind == OperationKind::Start
+            && workloop_core::executor::result_is_slot_saturation(&result);
         let bytes = self.receipt(command, result)?;
         // The operation ledger records the answer; a lost write is a
         // durable gap the coordinator reconciles by replay.
-        if let Ok(Some(mut op)) = self
-            .state
-            .operation(&command.request_id, &command.operation_id)
+        if !transient
+            && let Ok(Some(mut op)) = self
+                .state
+                .operation(&command.request_id, &command.operation_id)
         {
             let receipt_digest = ExecutorReceiptV1::parse(&bytes)
                 .map(|r| r.receipt_digest)
@@ -382,27 +467,24 @@ impl ExecutorService {
                 .collect();
             result["diagnostic"] = json!(truncated);
         }
-        let build = |result: serde_json::Value| -> Result<Vec<u8>, EnvelopeError> {
-            ExecutorReceiptV1::new(
-                command_identity(command),
-                self.incarnation.clone(),
-                command.operation_id.clone(),
-                command.operation_kind,
-                command.payload_digest.clone(),
-                command.command_digest.clone(),
-                result,
-            )?
-            .to_canonical_bytes()
+        // Attach the bounded durable lifecycle snapshot to worker
+        // operation receipts (#888). The snapshot is supplemental
+        // evidence; a missing/corrupt record never fabricates one,
+        // and attachment never changes an otherwise-valid verdict or
+        // pushes a near-bound receipt over MAX_RECEIPT_BYTES.
+        let lifecycle = if let Ok(Some(record)) = self.state.request(&command.request_id)
+            && record.task_kind == "worker"
+            && let Ok(Some(mut lifecycle)) = self.state.lifecycle(&command.request_id)
+        {
+            // The snapshot rides this incarnation's receipt, so its
+            // observer names the responding incarnation even when the
+            // durable record predates a restart.
+            lifecycle_evidence::stamp_observer(&mut lifecycle, &record, &self.incarnation);
+            serde_json::to_value(lifecycle).ok()
+        } else {
+            None
         };
-        let bytes = build(result)?;
-        if ExecutorReceiptV1::parse(&bytes).is_err() {
-            return build(json!({
-                "status": "unknown",
-                "reason": "unavailable",
-                "diagnostic": "operation result failed the contract vocabulary check",
-            }));
-        }
-        Ok(bytes)
+        build_receipt_with_lifecycle(command, &self.incarnation, result, lifecycle)
     }
 
     /// Resume an effect whose command committed before its receipt:
@@ -420,6 +502,42 @@ impl ExecutorService {
                 None => self.dispatch(command),
             },
             OperationKind::Start => match record {
+                // A still-`prepared` record proves the recorded start
+                // never ran — start intent commits before spawn — so
+                // re-running admission is a resume, never a blind
+                // re-effect. This is also the transient
+                // `limit_exceeded` retry: the busy answer was never
+                // stored, so the replayed command re-evaluates the
+                // slot fresh.
+                Some(r) if r.state == "prepared" => self.dispatch(command),
+                // A record the settlement sweep already closed to a
+                // durable proof names a verdict, not an unresolved
+                // outcome: re-running admission answers the
+                // manner-appropriate settled verdict the
+                // coordinator's resend path adopts (#758). The
+                // verdict check runs before the process-record
+                // replay — the recorded-process settle arm's `exit`
+                // proof leaves the ProcessRecord behind, so
+                // consulting it first would answer `started` with a
+                // dead writer's identity. Settled means the durable
+                // proof OR a record state only a proof can produce:
+                // collect/acknowledge advance the record while the
+                // proof — and that stale ProcessRecord — persist, and
+                // a proof that no longer reads back still must not
+                // fall through to the stale `started`.
+                Some(r)
+                    if r.bound_incarnation_id != self.incarnation
+                        && ((!r.is_live() && r.state != "prepared")
+                            // A corrupt proof reads `Err`, never
+                            // absent — fail closed to the settled
+                            // verdict like a readable proof.
+                            || matches!(
+                                self.state.stop_proof(&r.request_id),
+                                Ok(Some(_)) | Err(_)
+                            )) =>
+                {
+                    self.dispatch(command)
+                }
                 Some(r) => match self.state.process(&r.request_id).ok().flatten() {
                     Some(p) => json!({
                         "status": "started",
@@ -440,8 +558,40 @@ impl ExecutorService {
             OperationKind::RequestStop => {
                 match self.state.stop_proof(&command.request_id).ok().flatten() {
                     Some(proof) => {
-                        let sequence = self.next_sequence(&command.request_id);
-                        self.stopped_result_with_seq(&command.request_id, &proof, sequence)
+                        // The replayed stop adopts a proof no
+                        // operation proved (the settlement sweep's
+                        // `swept`/`never_started` carry an empty
+                        // proving id): bind it the same way the
+                        // observe and request_stop dispatch paths
+                        // do, so a collect naming this operation's
+                        // receipt finds its authorization on the
+                        // proving operation.
+                        if let Some(r) = &record {
+                            let _ = self.runner.finalize_proof(
+                                r,
+                                proof,
+                                &command.operation_id,
+                                &self.incarnation,
+                            );
+                        }
+                        // `stopped` is only ever backed by a
+                        // committed, operation-bound durable proof:
+                        // a finalize write that could not land
+                        // leaves the proof unbound, and answering
+                        // `stopped` then stores a receipt no collect
+                        // can ever authorize — the answer is the
+                        // transient `unavailable` instead.
+                        match self.state.stop_proof(&command.request_id).ok().flatten() {
+                            Some(proof) if !proof.proving_operation_id.is_empty() => {
+                                let sequence = self.next_sequence(&command.request_id);
+                                self.stopped_result_with_seq(&command.request_id, &proof, sequence)
+                            }
+                            _ => json!({
+                                "status": "unknown",
+                                "reason": "unavailable",
+                                "diagnostic": "the stop proof could not be committed",
+                            }),
+                        }
                     }
                     None => self.dispatch(command),
                 }
@@ -560,126 +710,21 @@ impl ExecutorService {
             });
         }
 
-        // --- launch configuration ------------------------------------
-        let payload = &command.payload;
-        let launch_config = match payload.get("launch_config").cloned() {
-            Some(v) if v.is_object() => v,
-            _ => {
-                return json!({
-                    "status": "refused",
-                    "reason": "input_invalid",
-                    "diagnostic": "payload lacks a launch_config object",
-                });
-            }
+        let gate = match self.checked_launch(&command.payload) {
+            Ok(gate) => gate,
+            Err(result) => return result,
         };
-        let canonical = match workloop_core::executor::executor_canonical_json(&launch_config) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return json!({
-                    "status": "refused",
-                    "reason": "input_invalid",
-                    "diagnostic": format!("launch_config is not canonical JSON: {e}"),
-                });
-            }
-        };
-        let computed_digest = launch_config_digest(&canonical);
-        let declared_digest = payload
-            .get("launch_config_digest")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if declared_digest != computed_digest {
-            return json!({
-                "status": "refused",
-                "reason": "configuration_mismatch",
-                "diagnostic": "launch_config_digest does not cover the launch_config",
-            });
-        }
-        let field = |name: &str| launch_config.get(name);
-        let str_field = |name: &str| field(name).and_then(|v| v.as_str()).unwrap_or_default();
 
-        // The endpoint runs exactly its configured profile — a config
-        // naming another profile is a configuration refusal.
-        if str_field("profile_id") != self.config.isolation_profile_id {
-            return json!({
-                "status": "refused",
-                "reason": "configuration_mismatch",
-                "diagnostic": "launch profile differs from the endpoint's configured profile",
-            });
+        // A `transfer` member runs the §6 chunked-input path: declare
+        // binds the manifest, chunks land bounded bodies, finalize
+        // materializes them into the same stage the inline `items`
+        // member produces.
+        if let Some(transfer) = command.payload.get("transfer") {
+            return self.op_prepare_transfer(command, &gate, transfer);
         }
-        let workspace_grant = str_field("workspace_grant").to_string();
-        if !matches!(workspace_grant.as_str(), "writable" | "read_only") {
-            return json!({
-                "status": "refused",
-                "reason": "input_invalid",
-                "diagnostic": "workspace_grant is not writable|read_only",
-            });
-        }
-        let required: Vec<String> = field("required_capabilities")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let declared = self.declared_capabilities();
-        let missing: Vec<&String> = required.iter().filter(|c| !declared.contains(c)).collect();
-        if !missing.is_empty() {
-            return json!({
-                "status": "refused",
-                "reason": "capability_missing",
-                "diagnostic": format!("required capabilities are not declared: {missing:?}"),
-            });
-        }
-        if workspace_grant == "read_only" && !declared.iter().any(|c| c == "workspace_read_only") {
-            return json!({
-                "status": "refused",
-                "reason": "capability_missing",
-                "diagnostic": "read_only workspace grant requires enforceable containment",
-            });
-        }
-        let deadline_unix_seconds = field("deadline_unix_seconds")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_default();
-        let stop_grace_ms = field("stop_grace_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5_000);
-        let limits = field("limits").and_then(|v| {
-            serde_json::from_value::<workloop_core::executor::ExecutorLimits>(v.clone()).ok()
-        });
-        let Some(limits) = limits else {
-            return json!({
-                "status": "refused",
-                "reason": "input_invalid",
-                "diagnostic": "launch_config.limits is absent or malformed",
-            });
-        };
-        if limits.max_input_bytes == 0
-            || limits.max_output_bytes == 0
-            || limits.max_item_count == 0
-            || limits.operation_timeout_ms == 0
-        {
-            return json!({
-                "status": "refused",
-                "reason": "limit_exceeded",
-                "diagnostic": "launch limits must all be finite and nonzero",
-            });
-        }
-        let work_id = str_field("work_id").to_string();
-        if work_id.is_empty() || work_id.len() > 256 {
-            return json!({
-                "status": "refused",
-                "reason": "input_invalid",
-                "diagnostic": "work_id is absent or overlong",
-            });
-        }
-        let runtime_auth_mount = launch_config
-            .get("runtime_auth_mount")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
 
         // --- staged items ----------------------------------------------
-        let items_value = match payload.get("items").and_then(|v| v.as_array()) {
+        let items_value = match command.payload.get("items").and_then(|v| v.as_array()) {
             Some(a) => a.clone(),
             None => {
                 return json!({
@@ -721,7 +766,229 @@ impl ExecutorService {
                 bytes,
             });
         }
+        self.stage_and_commit(command, gate, items)
+    }
 
+    /// The launch-configuration gate every `prepare` operation passes,
+    /// chunked or inline: canonical digest coverage, the endpoint's own
+    /// profile, grant vocabulary, declared capabilities, finite limits,
+    /// and work identity. A chunked op sequence repeats it on every
+    /// operation — each command binds independently.
+    fn checked_launch(&self, payload: &serde_json::Value) -> Result<LaunchGate, serde_json::Value> {
+        let launch_config = match payload.get("launch_config").cloned() {
+            Some(v) if v.is_object() => v,
+            _ => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "payload lacks a launch_config object",
+                }));
+            }
+        };
+        let canonical = match workloop_core::executor::executor_canonical_json(&launch_config) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": format!("launch_config is not canonical JSON: {e}"),
+                }));
+            }
+        };
+        let computed_digest = launch_config_digest(&canonical);
+        let declared_digest = payload
+            .get("launch_config_digest")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if declared_digest != computed_digest {
+            return Err(json!({
+                "status": "refused",
+                "reason": "configuration_mismatch",
+                "diagnostic": "launch_config_digest does not cover the launch_config",
+            }));
+        }
+        let field = |name: &str| launch_config.get(name);
+        let str_field = |name: &str| field(name).and_then(|v| v.as_str()).unwrap_or_default();
+
+        // The endpoint runs exactly its configured profile — a config
+        // naming another profile is a configuration refusal.
+        if str_field("profile_id") != self.config.isolation_profile_id {
+            return Err(json!({
+                "status": "refused",
+                "reason": "configuration_mismatch",
+                "diagnostic": "launch profile differs from the endpoint's configured profile",
+            }));
+        }
+        let workspace_grant = str_field("workspace_grant").to_string();
+        if !matches!(workspace_grant.as_str(), "writable" | "read_only") {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "workspace_grant is not writable|read_only",
+            }));
+        }
+        let required: Vec<String> = field("required_capabilities")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let declared = self.declared_capabilities();
+        let missing: Vec<&String> = required.iter().filter(|c| !declared.contains(c)).collect();
+        if !missing.is_empty() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": format!("required capabilities are not declared: {missing:?}"),
+            }));
+        }
+        if workspace_grant == "read_only" && !declared.iter().any(|c| c == "workspace_read_only") {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": "read_only workspace grant requires enforceable containment",
+            }));
+        }
+        let deadline_unix_seconds = field("deadline_unix_seconds")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_default();
+        let stop_grace_ms = field("stop_grace_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5_000);
+        let limits = field("limits").and_then(|v| {
+            serde_json::from_value::<workloop_core::executor::ExecutorLimits>(v.clone()).ok()
+        });
+        let Some(limits) = limits else {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "launch_config.limits is absent or malformed",
+            }));
+        };
+        if limits.max_input_bytes == 0
+            || limits.max_output_bytes == 0
+            || limits.max_item_count == 0
+            || limits.operation_timeout_ms == 0
+        {
+            return Err(json!({
+                "status": "refused",
+                "reason": "limit_exceeded",
+                "diagnostic": "launch limits must all be finite and nonzero",
+            }));
+        }
+        let work_id = str_field("work_id").to_string();
+        if work_id.is_empty() || work_id.len() > 256 {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "work_id is absent or overlong",
+            }));
+        }
+        let runtime_auth_mount = launch_config
+            .get("runtime_auth_mount")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(LaunchGate {
+            launch_config,
+            computed_digest,
+            workspace_grant,
+            required,
+            deadline_unix_seconds,
+            stop_grace_ms,
+            limits,
+            work_id,
+            runtime_auth_mount,
+        })
+    }
+
+    /// The §7 worker egress declaration and the runtime-auth mount
+    /// gate: a worker launch's declared model-API hosts must live
+    /// inside the endpoint's configured allowlist — an unlisted host
+    /// refuses the whole request, never degrades to a no-egress launch
+    /// silently. Verify tasks declare their own separately governed
+    /// egress_hosts and never carry these members.
+    fn checked_worker_boundary(&self, gate: &LaunchGate) -> Result<(), serde_json::Value> {
+        // The runtime-auth mount is a containment mechanism — a
+        // mount declaration on an uncontained profile is a launch
+        // the endpoint can never honor, so it refuses at prepare
+        // with the same `capability_missing` the required-capability
+        // check uses, never at start after the inputs are staged.
+        if gate.runtime_auth_mount && !self.contained() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": "runtime_auth_mount requires a contained profile",
+            }));
+        }
+        let declared_hosts: Vec<String> = match gate.launch_config.get("model_api_hosts") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(a)) => {
+                // A non-string element is a malformed declaration —
+                // refuse it rather than silently narrowing the set
+                // the endpoint enforces.
+                let mut hosts = Vec::with_capacity(a.len());
+                for v in a {
+                    match v.as_str() {
+                        Some(host) => hosts.push(host.to_string()),
+                        None => {
+                            return Err(json!({
+                                "status": "refused",
+                                "reason": "input_invalid",
+                                "diagnostic": "launch_config.model_api_hosts carries a non-string element",
+                            }));
+                        }
+                    }
+                }
+                hosts
+            }
+            Some(_) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "launch_config.model_api_hosts is not a string array",
+                }));
+            }
+        };
+        let unlisted: Vec<&String> = declared_hosts
+            .iter()
+            .filter(|h| !self.config.worker_model_api_hosts.contains(h))
+            .collect();
+        if !unlisted.is_empty() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": format!(
+                    "worker launch declares model-API hosts outside the endpoint allowlist: {unlisted:?}"
+                ),
+            }));
+        }
+        // Declared hosts grant egress only through the proxy —
+        // a containment mechanism — so a host declaration on an
+        // uncontained profile refuses at prepare, the same class
+        // the unlisted-host gate uses, never a launch that would
+        // fail at start.
+        if !declared_hosts.is_empty() && !self.contained() {
+            return Err(json!({
+                "status": "refused",
+                "reason": "capability_missing",
+                "diagnostic": "worker launch declares model-API egress hosts but the launch is uncontained",
+            }));
+        }
+        Ok(())
+    }
+
+    /// The terminal half of a `prepare`, shared by the inline path and
+    /// a chunked finalize: the staged request body discriminates the
+    /// task kind, the launch's durable record commits, and the bodies
+    /// stage under the same digest-binding rules either way.
+    fn stage_and_commit(
+        &self,
+        command: &ExecutorCommandV1,
+        gate: LaunchGate,
+        items: Vec<StageItem>,
+    ) -> serde_json::Value {
         // --- task kind: the staged request body discriminates ----------
         // A `verify-task/1` request is a supervisor-authorized
         // verification operation, not an Invocation (#383): it parses
@@ -790,7 +1057,7 @@ impl ExecutorService {
                 }
                 // A verification run never mounts a runtime credential
                 // — the verifier's boundary carries none by design.
-                if runtime_auth_mount {
+                if gate.runtime_auth_mount {
                     return json!({
                         "status": "refused",
                         "reason": "input_invalid",
@@ -801,79 +1068,10 @@ impl ExecutorService {
             }
         }
 
-        // The §7 worker egress declaration: a worker launch's declared
-        // model-API hosts must live inside the endpoint's configured
-        // allowlist — an unlisted host refuses the whole request, never
-        // degrades to a no-egress launch silently. Verify tasks declare
-        // their own separately governed egress_hosts and never carry
-        // this member.
-        if task_kind == "worker" {
-            // The runtime-auth mount is a containment mechanism — a
-            // mount declaration on an uncontained profile is a launch
-            // the endpoint can never honor, so it refuses at prepare
-            // with the same `capability_missing` the required-capability
-            // check uses, never at start after the inputs are staged.
-            if runtime_auth_mount && !self.contained() {
-                return json!({
-                    "status": "refused",
-                    "reason": "capability_missing",
-                    "diagnostic": "runtime_auth_mount requires a contained profile",
-                });
-            }
-            let declared_hosts: Vec<String> = match launch_config.get("model_api_hosts") {
-                None => Vec::new(),
-                Some(serde_json::Value::Array(a)) => {
-                    // A non-string element is a malformed declaration —
-                    // refuse it rather than silently narrowing the set
-                    // the endpoint enforces.
-                    let mut hosts = Vec::with_capacity(a.len());
-                    for v in a {
-                        match v.as_str() {
-                            Some(host) => hosts.push(host.to_string()),
-                            None => {
-                                return json!({
-                                    "status": "refused",
-                                    "reason": "input_invalid",
-                                    "diagnostic": "launch_config.model_api_hosts carries a non-string element",
-                                });
-                            }
-                        }
-                    }
-                    hosts
-                }
-                Some(_) => {
-                    return json!({
-                        "status": "refused",
-                        "reason": "input_invalid",
-                        "diagnostic": "launch_config.model_api_hosts is not a string array",
-                    });
-                }
-            };
-            let unlisted: Vec<&String> = declared_hosts
-                .iter()
-                .filter(|h| !self.config.worker_model_api_hosts.contains(h))
-                .collect();
-            if !unlisted.is_empty() {
-                return json!({
-                    "status": "refused",
-                    "reason": "capability_missing",
-                    "diagnostic": format!(
-                        "worker launch declares model-API hosts outside the endpoint allowlist: {unlisted:?}"
-                    ),
-                });
-            }
-            // Declared hosts grant egress only through the proxy —
-            // a containment mechanism — so a host declaration on an
-            // uncontained profile refuses at prepare, the same class
-            // the unlisted-host gate uses, never a launch that would
-            // fail at start.
-            if !declared_hosts.is_empty() && !self.contained() {
-                return json!({
-                    "status": "refused",
-                    "reason": "capability_missing",
-                    "diagnostic": "worker launch declares model-API egress hosts but the launch is uncontained",
-                });
-            }
+        if task_kind == "worker"
+            && let Err(result) = self.checked_worker_boundary(&gate)
+        {
+            return result;
         }
 
         let record = RequestRecord {
@@ -885,17 +1083,19 @@ impl ExecutorService {
             invocation_id: command.invocation_id.clone(),
             request_digest: command.request_digest.clone(),
             prepared_id: format!("prep-{}", &command.request_digest[..16]),
-            launch_config_body: launch_config,
-            launch_config_digest: computed_digest,
+            launch_config_body: gate.launch_config,
+            launch_config_digest: gate.computed_digest,
             input_manifest_digest: String::new(),
-            workspace_grant,
-            work_id,
-            deadline_unix_seconds,
-            limits,
-            stop_grace_ms,
-            required_capabilities: required,
-            runtime_auth_mount,
+            workspace_grant: gate.workspace_grant,
+            work_id: gate.work_id,
+            deadline_unix_seconds: gate.deadline_unix_seconds,
+            limits: gate.limits,
+            stop_grace_ms: gate.stop_grace_ms,
+            required_capabilities: gate.required,
+            runtime_auth_mount: gate.runtime_auth_mount,
             task_kind,
+            launch_signatures: None,
+            launch_contained_possible: false,
             state: "prepared".into(),
         };
         // A torn prepare leaves `prepared/` without a binding; repair
@@ -903,6 +1103,18 @@ impl ExecutorService {
         self.runner.clear_torn_prepare(&record.request_id);
         let manifest_digest = match self.runner.stage(&record, &items) {
             Ok(digest) => digest,
+            // `unavailable` is a retryable fault, not a verdict: the
+            // staged tree may be torn — the retry above clears and
+            // re-stages it — and a recorded `refused` would tombstone
+            // a request a transient IO error only delayed. Terminal
+            // refusals keep their typed reasons.
+            Err(refusal) if refusal.code == "unavailable" => {
+                return json!({
+                    "status": "unknown",
+                    "reason": refusal.code,
+                    "diagnostic": refusal.detail,
+                });
+            }
             Err(refusal) => {
                 return json!({
                     "status": "refused",
@@ -913,6 +1125,22 @@ impl ExecutorService {
         };
         let mut record = record;
         record.input_manifest_digest = manifest_digest;
+        // Durable incremental lifecycle evidence: the Prepared snapshot
+        // commits with the request's own binding before any process can
+        // exist (#888). Evidence is diagnostic-only: a lifecycle write
+        // failure never changes the prepare verdict or blocks the
+        // operational binding.
+        let request_body = items
+            .iter()
+            .find(|i| i.dest == "request")
+            .map(|i| i.bytes.as_slice());
+        let _ = lifecycle_evidence::initial(
+            &self.state,
+            &record,
+            request_body,
+            &self.incarnation,
+            Self::now_seconds(),
+        );
         // Identity before answer: the binding commits before the
         // `prepared` receipt exists.
         if let Err(e) = self.state.put_request(&record) {
@@ -923,6 +1151,392 @@ impl ExecutorService {
             });
         }
         json!({"status": "prepared", "prepared_id": record.prepared_id})
+    }
+
+    // -----------------------------------------------------------------
+    // chunked input transfer (contract §6)
+    // -----------------------------------------------------------------
+
+    /// One leg of a chunked-input `prepare` sequence. `declare` binds
+    /// the manifest to this request and the bound limits; `chunk` lands
+    /// one journaled, digest-verified body segment; `finalize` verifies
+    /// the whole transfer and runs the same stage-and-commit an inline
+    /// `prepare` runs. Declare and chunk answer `pending` — the only
+    /// operation that can mint a request record is finalize.
+    fn op_prepare_transfer(
+        &self,
+        command: &ExecutorCommandV1,
+        gate: &LaunchGate,
+        transfer: &serde_json::Value,
+    ) -> serde_json::Value {
+        // The worker-egress and runtime-auth declarations bind before
+        // the request body exists — a chunked op's task kind is only
+        // knowable at finalize, and a verify task can never
+        // legitimately carry either declaration, so the gate runs
+        // unconditionally here.
+        if let Err(result) = self.checked_worker_boundary(gate) {
+            return result;
+        }
+        let phase = transfer
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        match phase {
+            "declare" => {
+                let manifest = match Self::transfer_manifest(transfer) {
+                    Ok(manifest) => manifest,
+                    Err(result) => return result,
+                };
+                if let Err(result) = Self::transfer_binds_request(command, &manifest) {
+                    return result;
+                }
+                match self
+                    .transfers
+                    .declare(&manifest, &TransferBound::input(&gate.limits))
+                {
+                    Ok(progress) => {
+                        let next_offset = progress.iter().map(|(_, offset)| offset).sum();
+                        Self::transfer_pending(&manifest.transfer_id, next_offset)
+                    }
+                    Err(e) => self.transfer_result(&manifest, e),
+                }
+            }
+            "chunk" => {
+                let chunk = match Self::transfer_chunk(transfer) {
+                    Ok(chunk) => chunk,
+                    Err(result) => return result,
+                };
+                let body = match transfer
+                    .get("data_b64")
+                    .and_then(|v| v.as_str())
+                    .map(crate::auth::base64_nopad_decode)
+                {
+                    Some(Ok(body)) => body,
+                    Some(Err(_)) => {
+                        return json!({
+                            "status": "refused",
+                            "reason": "input_invalid",
+                            "diagnostic": "chunk body does not decode",
+                        });
+                    }
+                    None => {
+                        return json!({
+                            "status": "refused",
+                            "reason": "input_invalid",
+                            "diagnostic": "chunk operation lacks a data_b64 member",
+                        });
+                    }
+                };
+                let manifest = match self.transfers.manifest(&chunk.transfer_id) {
+                    Ok(manifest) => manifest,
+                    Err(e) => {
+                        let detail = e.to_string();
+                        return match e {
+                            TransferError::Corrupt { .. } | TransferError::Fault { .. } => {
+                                json!({
+                                    "status": "unknown",
+                                    "reason": "unavailable",
+                                    "diagnostic": detail,
+                                })
+                            }
+                            _ => json!({
+                                "status": "refused",
+                                "reason": "input_invalid",
+                                "diagnostic": detail,
+                            }),
+                        };
+                    }
+                };
+                if let Err(result) = Self::transfer_binds_request(command, &manifest) {
+                    return result;
+                }
+                match self.transfers.accept_chunk(
+                    &manifest,
+                    &TransferBound::input(&gate.limits),
+                    &chunk,
+                    &body,
+                ) {
+                    Ok(ChunkOutcome::Accepted { next_offset })
+                    | Ok(ChunkOutcome::Replayed { next_offset }) => {
+                        Self::transfer_pending(&chunk.transfer_id, next_offset)
+                    }
+                    Err(e) => {
+                        let result = self.transfer_result(&manifest, e);
+                        self.retire_on_refusal(&manifest.transfer_id, &result);
+                        result
+                    }
+                }
+            }
+            "finalize" => {
+                let manifest = match Self::transfer_manifest(transfer) {
+                    Ok(manifest) => manifest,
+                    Err(result) => return result,
+                };
+                if let Err(result) = Self::transfer_binds_request(command, &manifest) {
+                    return result;
+                }
+                match self.transfers.finalize(&manifest) {
+                    Ok(dir) => match self.staged_items(&dir, &manifest) {
+                        Ok(items) => {
+                            let result = self.stage_and_commit(command, gate.clone(), items);
+                            // `prepared` or `refused` — the transfer is
+                            // terminal either way: the request owns the
+                            // staged bodies, or a refused finalize can
+                            // never resume into a different outcome.
+                            // `unknown` keeps the finalized directory:
+                            // a recorded `unknown` receipt is unproven,
+                            // so the coordinator retries the leg under
+                            // a fresh op id, and the kept directory
+                            // lets that re-run commit the finalize
+                            // under the same manifest.
+                            if result.get("status").and_then(|v| v.as_str()) != Some("unknown") {
+                                self.drop_transfer(&manifest.transfer_id);
+                            }
+                            result
+                        }
+                        Err(result) => {
+                            // `staged_items` only yields `unknown`
+                            // — the same keep-the-directory rule as
+                            // the commit arm: a re-issued finalize
+                            // retries the materialization against
+                            // the kept bytes.
+                            result
+                        }
+                    },
+                    Err(e) => {
+                        let result = self.transfer_result(&manifest, e);
+                        self.retire_on_refusal(&manifest.transfer_id, &result);
+                        result
+                    }
+                }
+            }
+            _ => json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "transfer.phase is not declare|chunk|finalize",
+            }),
+        }
+    }
+
+    /// The declared transfer manifest inside a `declare`/`finalize`
+    /// payload — parsed and validated under the same bound the wire
+    /// envelope gives it.
+    fn transfer_manifest(
+        transfer: &serde_json::Value,
+    ) -> Result<ExecutorTransferV1, serde_json::Value> {
+        let Some(member) = transfer.get("manifest") else {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "transfer operation lacks a manifest member",
+            }));
+        };
+        let raw = match serde_json::to_vec(member) {
+            Ok(raw) => raw,
+            Err(_) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "transfer manifest is not representable",
+                }));
+            }
+        };
+        ExecutorTransferV1::parse(&raw).map_err(|e| {
+            json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": format!("transfer manifest refused: {e}"),
+            })
+        })
+    }
+
+    /// The chunk header inside a `chunk` payload — the body itself
+    /// rides the same payload as `data_b64`.
+    fn transfer_chunk(transfer: &serde_json::Value) -> Result<ExecutorChunkV1, serde_json::Value> {
+        let Some(member) = transfer.get("chunk") else {
+            return Err(json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": "chunk operation lacks a chunk member",
+            }));
+        };
+        let raw = match serde_json::to_vec(member) {
+            Ok(raw) => raw,
+            Err(_) => {
+                return Err(json!({
+                    "status": "refused",
+                    "reason": "input_invalid",
+                    "diagnostic": "chunk header is not representable",
+                }));
+            }
+        };
+        ExecutorChunkV1::parse(&raw).map_err(|e| {
+            json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": format!("chunk refused: {e}"),
+            })
+        })
+    }
+
+    /// The transfer's collection names this request — a chunk or
+    /// manifest claiming a foreign collection is the same refusal a
+    /// mismatched request binding is. A request id outside the
+    /// transfer-id grammar (`verify/...` carries `/`) binds through
+    /// the deterministic derived token both peers compute.
+    fn transfer_binds_request(
+        command: &ExecutorCommandV1,
+        manifest: &ExecutorTransferV1,
+    ) -> Result<(), serde_json::Value> {
+        if manifest.collection_id
+            == workloop_core::executor::request_collection_id(&command.request_id)
+        {
+            Ok(())
+        } else {
+            Err(json!({
+                "status": "refused",
+                "reason": "request_identity_mismatch",
+                "diagnostic": "transfer collection does not name this request",
+            }))
+        }
+    }
+
+    /// The in-progress answer a declare/chunk/finalize-not-yet op
+    /// returns: the durable receipt the coordinator's resume replays,
+    /// carrying where the sender continues.
+    fn transfer_pending(transfer_id: &str, next_offset: u64) -> serde_json::Value {
+        json!({
+            "status": "pending",
+            "transfer_id": transfer_id,
+            "next_offset": next_offset,
+        })
+    }
+
+    /// A transfer-layer failure mapped into the operation's result:
+    /// a recoverable position is `pending`, a terminal condition is
+    /// the typed `refused` the contract's refusal vocabulary names,
+    /// and a store fault is `unavailable`.
+    fn transfer_result(
+        &self,
+        manifest: &ExecutorTransferV1,
+        e: TransferError,
+    ) -> serde_json::Value {
+        let detail = e.to_string();
+        match e {
+            TransferError::OutOfOrder { next_offset, .. } => {
+                Self::transfer_pending(&manifest.transfer_id, next_offset)
+            }
+            TransferError::Incomplete { .. } => {
+                let next_offset = self
+                    .transfers
+                    .progress(manifest)
+                    .map(|p| p.iter().map(|(_, offset)| offset).sum())
+                    .unwrap_or(0);
+                Self::transfer_pending(&manifest.transfer_id, next_offset)
+            }
+            TransferError::ConflictingReplay { .. } => json!({
+                "status": "refused",
+                "reason": "conflicting_replay",
+                "diagnostic": detail,
+            }),
+            TransferError::LimitExceeded { .. } => json!({
+                "status": "refused",
+                "reason": "limit_exceeded",
+                "diagnostic": detail,
+            }),
+            TransferError::Corrupt { .. } | TransferError::Fault { .. } => json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": detail,
+            }),
+            TransferError::Foreign { .. }
+            | TransferError::UnknownItem { .. }
+            | TransferError::DigestMismatch { .. } => json!({
+                "status": "refused",
+                "reason": "input_invalid",
+                "diagnostic": detail,
+            }),
+        }
+    }
+
+    /// Materialize a finalized transfer's item bodies into the
+    /// `StageItem` shape the inline path produces — the same dest
+    /// grammar the coordinator's export item ids encode.
+    fn staged_items(
+        &self,
+        dir: &std::path::Path,
+        manifest: &ExecutorTransferV1,
+    ) -> Result<Vec<StageItem>, serde_json::Value> {
+        let unavailable = |detail: String| {
+            json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": detail,
+            })
+        };
+        let mut items = Vec::with_capacity(manifest.items.len());
+        for item in &manifest.items {
+            let body_path = workloop_exec::remote_transfer::item_path(dir, &item.item_id);
+            let file = std::fs::File::open(&body_path).map_err(|e| {
+                unavailable(format!(
+                    "finalized item {} is not readable: {e}",
+                    item.item_id
+                ))
+            })?;
+            let mut bytes = Vec::new();
+            std::io::Read::take(file, item.bytes + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    unavailable(format!(
+                        "finalized item {} could not be read: {e}",
+                        item.item_id
+                    ))
+                })?;
+            if bytes.len() as u64 != item.bytes {
+                return Err(unavailable(format!(
+                    "finalized item {} changed after digest verification",
+                    item.item_id
+                )));
+            }
+            let (dest, path) = if item.item_id == workloop_exec::remote_export::REQUEST_ITEM {
+                ("request".to_string(), "request.json".to_string())
+            } else if item.item_id == workloop_exec::remote_export::PROVIDER_ITEM {
+                ("provider".to_string(), item.path.clone())
+            } else if let Some(name) = item.item_id.strip_prefix("input-") {
+                ("input".to_string(), name.to_string())
+            } else {
+                ("workspace".to_string(), item.path.clone())
+            };
+            items.push(StageItem {
+                item_id: item.item_id.clone(),
+                dest,
+                path,
+                digest: item.digest.clone(),
+                bytes,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Reclaim a transfer's durable footprint — a committed or
+    /// terminally refused prepare leaves nothing to resume under the
+    /// same manifest.
+    fn drop_transfer(&self, transfer_id: &str) {
+        let _ = std::fs::remove_dir_all(self.transfers.staging_dir(transfer_id));
+        let _ = std::fs::remove_dir_all(self.transfers.complete_dir(transfer_id));
+    }
+
+    /// A `refused` transfer verdict retires the staged bytes: the
+    /// refusal is the recorded terminal answer for the sender's
+    /// sequence, so the journaled staging can no longer be resumed by
+    /// it. `pending` names a resumable position and `unknown` keeps
+    /// the bytes — a re-issued op retries against them. Only the
+    /// staging dir goes: the completed set belongs to the manifest
+    /// that finalized it and may still back a kept `unknown` retry.
+    fn retire_on_refusal(&self, transfer_id: &str, result: &serde_json::Value) {
+        if result.get("status").and_then(|v| v.as_str()) == Some("refused") {
+            let _ = std::fs::remove_dir_all(self.transfers.staging_dir(transfer_id));
+        }
     }
 
     // -----------------------------------------------------------------
@@ -941,9 +1555,11 @@ impl ExecutorService {
         // means this request can never consume the staged secret
         // (re-delivery re-stages idempotently while `prepared`), so
         // the file's retention ends with the answer — never waiting
-        // on a stop proof that requires a process record. The
-        // `incarnation_mismatch` refusal is the exception: the bound
-        // incarnation may still arrive and legitimately mount it.
+        // on a stop proof that requires a process record. Two refusals
+        // are exceptions: `incarnation_mismatch` (the bound
+        // incarnation may still arrive and legitimately mount it) and
+        // `limit_exceeded` (transient backpressure — the request can
+        // still consume the mount once the slot frees).
         let release_staged = |record: &RequestRecord| self.runner.release_credential(record);
         if payload_str("prepared_id") != record.prepared_id
             || payload_str("launch_config_digest") != record.launch_config_digest
@@ -954,6 +1570,54 @@ impl ExecutorService {
                 "reason": "request_identity_mismatch",
                 "diagnostic": "start names a different prepared set or launch configuration",
             });
+        }
+        // A `stopped` binding can never start again, and one bound to
+        // a dead incarnation answers the verdict the settlement sweep
+        // (#758) sealed — split by proof manner because the
+        // coordinator's resend path classifies every
+        // `refused:incarnation_mismatch` as never-started evidence:
+        // a `never_started` proof is the only one that honestly
+        // proves the start ran nothing (LaunchRefused). Every other
+        // manner names a writer that ran or may have — `unknown`
+        // keeps the resend possibly-live so the follow-on probe
+        // adopts the durable stop proof instead of fabricating a
+        // never-started verdict. The gate is the durable proof OR a
+        // record state only a proof can produce: collect/acknowledge
+        // advance the record while the proof — and the ProcessRecord
+        // an `exit` settle leaves behind — persist, so a later replay
+        // must never read that stale record back as `started`; and a
+        // proof that no longer reads back fails closed to the
+        // non-`never_started` verdict rather than falling through.
+        // The fence lands ahead of the stop-intent fence's
+        // `request_identity_mismatch`, which is ambiguous under any
+        // incarnation.
+        if record.bound_incarnation_id != self.incarnation {
+            let proof = self.state.stop_proof(&record.request_id);
+            // A corrupt proof is never a silent absence — sealed-state
+            // corruption fails closed to the settled verdict like a
+            // readable proof, never falls through to the stale
+            // ProcessRecord's `started`.
+            if matches!(proof, Ok(Some(_)) | Err(_))
+                || (!record.is_live() && record.state != "prepared")
+            {
+                return if proof
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.manner == "never_started")
+                {
+                    json!({
+                        "status": "refused",
+                        "reason": "incarnation_mismatch",
+                        "diagnostic": "a new incarnation cannot adopt a bound request",
+                    })
+                } else {
+                    json!({
+                        "status": "unknown",
+                        "reason": "incarnation_mismatch",
+                        "diagnostic": "the binding settled under a dead incarnation — its durable stop proof is the start's terminal verdict",
+                    })
+                };
+            }
         }
         // Durable stop intent fences any delayed start — checked
         // before the recorded process answer so an Invocation whose
@@ -1003,24 +1667,57 @@ impl ExecutorService {
                 "diagnostic": "a new incarnation cannot adopt a bound request",
             });
         }
-        // One execution slot: another live Invocation refuses a start.
-        // The check fails closed — an enumeration error (one corrupt
-        // binding record aborts the scan) cannot skip the guard and
-        // admit a second live Invocation.
+        // A durable start verdict that cannot prove the start never
+        // ran — a foreign-scope `limit_exceeded` — is the recorded
+        // answer: a fresh start id returns it verbatim instead of
+        // re-running admission over it (contract §4 one-start slot,
+        // §4.1 never-re-admit rows).
+        if let Some(result) = self.stored_ambiguous_start_verdict(&record.request_id) {
+            return result;
+        }
+        // Bounded execution slots (#696): a start admitted while
+        // `max_concurrent_invocations` other request records already
+        // hold a live state refuses. The check fails closed — an
+        // enumeration error (one corrupt binding record aborts the
+        // scan) cannot skip the guard and admit one Invocation too
+        // many. Occupancy counts `started` and `live_unknown` (the
+        // durable start intent — a spawn may already exist) across
+        // every incarnation: a dead incarnation's live record still
+        // holds its slot. A `prepared` record whose stored start
+        // receipt is an ambiguous durable refusal (a foreign-scope
+        // `limit_exceeded` — contract §4.1's fail-closed rows) counts
+        // too: the coordinator probe reads it possibly-live, so the
+        // endpoint never admits a fresh start over it.
+        // `limit_exceeded` is transient backpressure, not a terminal
+        // answer: the staged credential stays (the record remains
+        // `prepared`, so its retention bound is unchanged) and the
+        // busy answer is never sealed as the operation's receipt — a
+        // replay re-runs this admission instead. `limit_scope`
+        // distinguishes slot saturation from any other
+        // `limit_exceeded` refusal the vocabulary carries.
         match self.state.requests() {
-            Ok(requests)
-                if requests
+            Ok(requests) => {
+                let occupied = requests
                     .iter()
-                    .any(|r| r.request_id != record.request_id && r.is_live()) =>
-            {
-                release_staged(&record);
-                return json!({
-                    "status": "refused",
-                    "reason": "limit_exceeded",
-                    "diagnostic": "the endpoint's single execution slot is occupied",
-                });
+                    .filter(|r| r.request_id != record.request_id)
+                    .filter(|r| {
+                        r.is_live()
+                            || (r.state == "prepared"
+                                && self.ambiguous_start_refusal_holds_slot(&r.request_id))
+                    })
+                    .count() as u64;
+                if occupied >= u64::from(self.config.max_concurrent_invocations) {
+                    return json!({
+                        "status": "refused",
+                        "reason": "limit_exceeded",
+                        "limit_scope": EXECUTION_SLOTS_LIMIT_SCOPE,
+                        "diagnostic": format!(
+                            "the endpoint's execution slots are occupied ({} of {})",
+                            occupied, self.config.max_concurrent_invocations
+                        ),
+                    });
+                }
             }
-            Ok(_) => {}
             Err(e) => {
                 release_staged(&record);
                 return json!({
@@ -1037,6 +1734,14 @@ impl ExecutorService {
         // execution slot and fences every later start for this request
         // (contract §4: persist start intent before returning started).
         record.state = "live_unknown".into();
+        // The custody evidence the settlement sweep (#758) must read:
+        // the signature set this incarnation's configuration could
+        // exec for the launch — committed with the intent itself
+        // because a later incarnation's config may differ, and the
+        // sweep's proof must name the launch the bound configuration
+        // produced, never a reconstruction from serving config.
+        record.launch_signatures = Some(self.runner.launch_signatures(&record));
+        record.launch_contained_possible = self.runner.contained_launch_possible();
         if let Err(e) = self.state.put_request(&record) {
             return json!({
                 "status": "unknown",
@@ -1044,7 +1749,16 @@ impl ExecutorService {
                 "diagnostic": format!("start intent could not be committed: {e}"),
             });
         }
-        match self.runner.launch(&record) {
+        let now = Self::now_seconds();
+        // Lifecycle evidence is diagnostic-only: a corrupt or
+        // unwritable lifecycle record must never abort the start after
+        // the live_unknown intent committed, which would leave the
+        // single execution slot held without a process or a closure
+        // path.
+        let _ = lifecycle_evidence::update(&self.state, &record, &self.incarnation, now, |lc| {
+            lifecycle_evidence::note_start_intent(lc, now);
+        });
+        match self.runner.launch(&record, &self.incarnation) {
             LaunchOutcome::Started {
                 evidence_ref,
                 identity_digest,
@@ -1053,7 +1767,10 @@ impl ExecutorService {
                 // Best effort — a lost write leaves `live_unknown`,
                 // which still holds the slot and fences a second
                 // start, while the durable process record replays
-                // this spawn's identity.
+                // this spawn's identity. The lifecycle snapshot is
+                // already committed at the durable spawn inside
+                // `launch`, and restart recovery restores it from
+                // the ProcessRecord when that write was lost.
                 let _ = self.state.put_request(&record);
                 json!({
                     "status": "started",
@@ -1076,6 +1793,16 @@ impl ExecutorService {
                         "diagnostic": format!("start intent could not be released: {e}"),
                     });
                 }
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_launch_refused(lc, now, Some(code));
+                    },
+                );
                 json!({
                     "status": "known_not_started",
                     "reason": code,
@@ -1086,6 +1813,16 @@ impl ExecutorService {
                 // The committed `live_unknown` already records the
                 // unproven outcome — a second start can never spawn a
                 // replacement writer.
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_start_unknown(lc, now);
+                    },
+                );
                 json!({
                     "status": "unknown",
                     "reason": code,
@@ -1093,6 +1830,111 @@ impl ExecutorService {
                 })
             }
         }
+    }
+
+    /// Whether a `prepared` request's stored start receipt is an
+    /// ambiguous durable refusal (contract §4.1's fail-closed rows): a
+    /// foreign-scope `limit_exceeded` verdict occupies an execution
+    /// slot like a possibly-live writer — the coordinator's probe
+    /// counts it and a fresh start id must never re-admit over it.
+    /// Saturation answers are stored by no current build (and are
+    /// transient anyway) and never-started proofs release the slot. A
+    /// readable-ops failure or a stored receipt that cannot decode is
+    /// corrupt — fail closed to occupied.
+    fn ambiguous_start_refusal_holds_slot(&self, request_id: &str) -> bool {
+        let Ok(ops) = self.state.operations_for(request_id) else {
+            return true;
+        };
+        // Every receipt-bearing start operation is inspected — never
+        // just the latest: the ledger sorts by operation id, not issue
+        // order, and a durable verdict is never superseded, so one
+        // ambiguous refusal or one corrupt receipt anywhere fails the
+        // slot closed.
+        ops.iter()
+            .filter(|o| o.operation_kind == OperationKind::Start.as_str())
+            .filter(|o| o.receipt_body_b64.is_some())
+            .any(|op| {
+                match op
+                    .receipt_body_b64
+                    .as_deref()
+                    .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
+                    .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok())
+                {
+                    None => true,
+                    Some(receipt) => {
+                        !workloop_core::executor::receipt_is_slot_saturation(&receipt)
+                            && !workloop_core::capacity::receipt_proves_never_started(&receipt)
+                    }
+                }
+            })
+    }
+
+    /// The durable start verdict a request's own fresh start id must
+    /// answer over: an ambiguous durable refusal — a foreign-scope
+    /// `limit_exceeded` — is the recorded answer, and a fresh start
+    /// operation id returns it verbatim instead of re-running
+    /// admission over it (contract §4 one-start slot, §4.1 never-
+    /// re-admit rows). `None` admits: no stored start receipt, a
+    /// transient saturation answer, or a never-started proof. A stored
+    /// receipt that cannot decode fails closed to an `unknown` answer —
+    /// the executor cannot prove the start outcome, so no fresh start
+    /// ever dispatches over it.
+    fn stored_ambiguous_start_verdict(&self, request_id: &str) -> Option<serde_json::Value> {
+        // An unreadable operation ledger cannot prove the prior
+        // start's outcome — fail closed to `unknown` rather than
+        // re-running admission over a possibly-live writer (contract
+        // §4.1: unreadable ops refuse).
+        let ops = match self.state.operations_for(request_id) {
+            Ok(ops) => ops,
+            Err(e) => {
+                return Some(json!({
+                    "status": "unknown",
+                    "reason": "unavailable",
+                    "diagnostic": format!("operation ledger unreadable: {e}"),
+                }));
+            }
+        };
+        // Every receipt-bearing start operation is inspected — never
+        // just the latest: the ledger sorts by operation id, not issue
+        // order, and a durable verdict is never superseded. One corrupt
+        // receipt anywhere fails closed to `unknown` before any verdict
+        // is answered; otherwise the first ambiguous refusal answers
+        // the fresh start id verbatim.
+        let starts = ops
+            .iter()
+            .filter(|o| o.operation_kind == OperationKind::Start.as_str())
+            .filter(|o| o.receipt_body_b64.is_some());
+        let mut decoded_receipts = Vec::new();
+        for op in starts {
+            let decoded = op
+                .receipt_body_b64
+                .as_deref()
+                .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
+                .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok());
+            let Some(receipt) = decoded else {
+                return Some(json!({
+                    "status": "unknown",
+                    "reason": "unavailable",
+                    "diagnostic": "the stored start receipt is unreadable; the executor cannot prove the start outcome",
+                }));
+            };
+            decoded_receipts.push(receipt);
+        }
+        for receipt in decoded_receipts {
+            if receipt.result.get("status").and_then(|s| s.as_str()) != Some("refused")
+                || workloop_core::executor::receipt_is_slot_saturation(&receipt)
+                || workloop_core::capacity::receipt_proves_never_started(&receipt)
+            {
+                // A transient saturation answer, a never-started
+                // proof, or an `unknown` outcome: the prepared record
+                // re-runs admission on the fresh start id (an unknown
+                // outcome with a `prepared` record never committed its
+                // start intent).
+                continue;
+            }
+            return Some(receipt.result);
+        }
+        None
     }
 
     // -----------------------------------------------------------------
@@ -1148,18 +1990,38 @@ impl ExecutorService {
                 "sequence": sequence,
             }),
             ObserveOutcome::Stopped { proof } => {
-                let proof = self
-                    .runner
-                    .finalize_proof(&record, proof, &command.operation_id);
-                // A durable proof frees the execution slot — advance
-                // the record even when this proof replays a write an
-                // earlier observation lost.
-                if record.is_live() {
-                    let mut record = record;
-                    record.state = "stopped".into();
-                    let _ = self.state.put_request(&record);
+                let _ = self.runner.finalize_proof(
+                    &record,
+                    proof,
+                    &command.operation_id,
+                    &self.incarnation,
+                );
+                // `stopped` is only ever backed by a committed,
+                // operation-bound durable proof — the answer's
+                // commit point, the same rule the prove functions
+                // run. A prove or finalize write that could not
+                // land leaves the record in its provable state for
+                // the next pass rather than storing a `stopped`
+                // receipt no collect can ever authorize.
+                match self.state.stop_proof(&record.request_id).ok().flatten() {
+                    Some(proof) if !proof.proving_operation_id.is_empty() => {
+                        // A durable proof frees the execution slot —
+                        // advance the record even when this proof
+                        // replays a write an earlier observation lost.
+                        if record.is_live() {
+                            let mut record = record;
+                            record.state = "stopped".into();
+                            let _ = self.state.put_request(&record);
+                        }
+                        self.stopped_result_with_seq(&command.request_id, &proof, sequence)
+                    }
+                    _ => json!({
+                        "status": "unknown",
+                        "reason": "unavailable",
+                        "diagnostic": "the stop proof could not be committed",
+                        "sequence": sequence,
+                    }),
                 }
-                self.stopped_result_with_seq(&command.request_id, &proof, sequence)
             }
             ObserveOutcome::Unknown { code, detail } => json!({
                 "status": "unknown",
@@ -1226,19 +2088,45 @@ impl ExecutorService {
                 "diagnostic": format!("stop intent could not be persisted: {e}"),
             });
         }
+        {
+            let now = Self::now_seconds();
+            let _ =
+                lifecycle_evidence::update(&self.state, &record, &self.incarnation, now, |lc| {
+                    lifecycle_evidence::note_stop_requested(lc, now, Some(&command.operation_id));
+                });
+        }
         match self.runner.stop(&record, &self.incarnation) {
             StopOutcome::Stopped { proof } => {
-                let proof = self
-                    .runner
-                    .finalize_proof(&record, proof, &command.operation_id);
-                let mut done = intent;
-                done.state = "proven".into();
-                let _ = self.state.put_stop_intent(&record.request_id, &done);
-                let mut record = record;
-                record.state = "stopped".into();
-                let _ = self.state.put_request(&record);
-                let sequence = self.next_sequence(&record.request_id);
-                self.stopped_result_with_seq(&record.request_id, &proof, sequence)
+                let _ = self.runner.finalize_proof(
+                    &record,
+                    proof,
+                    &command.operation_id,
+                    &self.incarnation,
+                );
+                // Same commit point `observe` runs: only a
+                // committed, operation-bound durable proof earns
+                // `stopped` — the `proven` intent, the record
+                // advance, and the answer are its commit tail. A
+                // lost write leaves intent `requested` and the
+                // record provable rather than a `stopped` receipt
+                // collect can never authorize.
+                match self.state.stop_proof(&record.request_id).ok().flatten() {
+                    Some(proof) if !proof.proving_operation_id.is_empty() => {
+                        let mut done = intent;
+                        done.state = "proven".into();
+                        let _ = self.state.put_stop_intent(&record.request_id, &done);
+                        let mut record = record;
+                        record.state = "stopped".into();
+                        let _ = self.state.put_request(&record);
+                        let sequence = self.next_sequence(&record.request_id);
+                        self.stopped_result_with_seq(&record.request_id, &proof, sequence)
+                    }
+                    _ => json!({
+                        "status": "unknown",
+                        "reason": "unavailable",
+                        "diagnostic": "the stop proof could not be committed",
+                    }),
+                }
             }
             StopOutcome::StopRequested => json!({"status": "stop_requested"}),
             StopOutcome::Unknown { code, detail } => json!({
@@ -1284,6 +2172,12 @@ impl ExecutorService {
                 "diagnostic": "the named stop-proof receipt does not match the recorded proof",
             });
         }
+        // A `transfer` member runs the §6 chunked-output path (#650):
+        // declare commits the durable collection and names its
+        // manifest, chunk legs serve bounded slices, finalize seals.
+        if let Some(transfer) = command.payload.get("transfer") {
+            return self.op_collect_transfer(&record, transfer);
+        }
         match self.runner.collect(&record) {
             CollectOutcome::Collected {
                 collection_id,
@@ -1293,6 +2187,27 @@ impl ExecutorService {
                 let mut record = record;
                 record.state = "collected".into();
                 let _ = self.state.put_request(&record);
+                let now = Self::now_seconds();
+                let item_names: Vec<String> =
+                    items.iter().map(|(item, _)| item.item_id.clone()).collect();
+                let request_dir = self.state.request_path(&record.request_id);
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_collection_collected(
+                            lc,
+                            &collection_id,
+                            &collection_digest,
+                            item_names.len() as u64,
+                            &request_dir,
+                            &item_names,
+                            now,
+                        );
+                    },
+                );
                 let items_json: Vec<serde_json::Value> = items
                     .iter()
                     .map(|(item, body)| {
@@ -1312,21 +2227,253 @@ impl ExecutorService {
                     "items": items_json,
                 })
             }
-            CollectOutcome::Incomplete { code, detail } => json!({
-                "status": "incomplete",
-                "reason": code,
-                "diagnostic": detail,
-            }),
-            CollectOutcome::Invalid { code, detail } => json!({
+            CollectOutcome::Incomplete { code, detail } => {
+                self.note_collect_failure(&record, true, code);
+                json!({
+                    "status": "incomplete",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectOutcome::Invalid { code, detail } => {
+                self.note_collect_failure(&record, false, code);
+                json!({
+                    "status": "invalid",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectOutcome::Unknown { code, detail } => {
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_collection_unknown(lc, code, now);
+                    },
+                );
+                json!({
+                    "status": "unknown",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+        }
+    }
+
+    /// One leg of a chunked-output `collect` sequence (contract §6,
+    /// #650): `declare` commits the durable collection and names the
+    /// manifest its retained bodies serve under, `chunk` serves one
+    /// bounded slice, and `finalize` seals the collection once the
+    /// manifest the coordinator reports re-derives byte-identically.
+    /// Every leg runs under the stop-proof authorization `op_collect`
+    /// already established.
+    fn op_collect_transfer(
+        &self,
+        record: &RequestRecord,
+        transfer: &serde_json::Value,
+    ) -> serde_json::Value {
+        let phase = transfer
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        match phase {
+            "declare" => self.collect_transfer_result(record, self.runner.collect_declare(record)),
+            "chunk" => {
+                let request = match Self::collect_chunk_request(transfer) {
+                    Ok(request) => request,
+                    Err(result) => return result,
+                };
+                self.collect_transfer_result(
+                    record,
+                    self.runner.collect_serve_chunk(record, &request),
+                )
+            }
+            "finalize" => {
+                let manifest = match Self::transfer_manifest(transfer) {
+                    Ok(manifest) => manifest,
+                    Err(result) => return Self::collect_input_invalid(result),
+                };
+                self.collect_transfer_result(
+                    record,
+                    self.runner.collect_finalize(record, &manifest),
+                )
+            }
+            _ => json!({
                 "status": "invalid",
-                "reason": code,
-                "diagnostic": detail,
+                "reason": "input_invalid",
+                "diagnostic": "transfer.phase is not declare|chunk|finalize",
             }),
-            CollectOutcome::Unknown { code, detail } => json!({
-                "status": "unknown",
-                "reason": code,
-                "diagnostic": detail,
+        }
+    }
+
+    /// `collect`'s closed result vocabulary has no `refused` (contract
+    /// §5): a malformed transfer member maps to `invalid` — the same
+    /// class a collect op missing its `stop_proof_receipt` answers.
+    fn collect_input_invalid(result: serde_json::Value) -> serde_json::Value {
+        if result.get("status").and_then(|s| s.as_str()) == Some("refused") {
+            json!({
+                "status": "invalid",
+                "reason": result.get("reason").cloned().unwrap_or(json!("input_invalid")),
+                "diagnostic": result.get("diagnostic").cloned().unwrap_or(json!("malformed transfer member")),
+            })
+        } else {
+            result
+        }
+    }
+
+    /// The pull coordinates a `collect` `chunk` payload names —
+    /// `transfer_id`, `collection_id`, `item_id`, `offset`, `bytes`.
+    /// No digest rides the request: the endpoint is authoritative,
+    /// and the served header in the `pending` receipt carries it.
+    fn collect_chunk_request(
+        transfer: &serde_json::Value,
+    ) -> Result<CollectChunkRequest, serde_json::Value> {
+        let string = |key: &str| {
+            transfer
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let number = |key: &str| transfer.get(key).and_then(|v| v.as_u64());
+        let (Some(transfer_id), Some(collection_id), Some(item_id), Some(offset), Some(bytes)) = (
+            string("transfer_id"),
+            string("collection_id"),
+            string("item_id"),
+            number("offset"),
+            number("bytes"),
+        ) else {
+            return Err(json!({
+                "status": "invalid",
+                "reason": "input_invalid",
+                "diagnostic": "chunk operation lacks \
+                     transfer_id|collection_id|item_id|offset|bytes",
+            }));
+        };
+        Ok(CollectChunkRequest {
+            transfer_id,
+            collection_id,
+            item_id,
+            offset,
+            bytes,
+        })
+    }
+
+    /// Map a collect-transfer outcome into the operation's result:
+    /// `declare` and `chunk` legs answer `pending` — `declare`
+    /// carries the declared manifest, `chunk` the served header plus
+    /// its body — and `finalize` answers the `collected` seal whose
+    /// item descriptors carry no bodies (the coordinator already
+    /// holds them under its own transfer store).
+    fn note_collect_failure(&self, record: &RequestRecord, incomplete: bool, code: &str) {
+        let now = Self::now_seconds();
+        let out_dir = self.state.request_path(&record.request_id).join("out");
+        let _ = lifecycle_evidence::update(&self.state, record, &self.incarnation, now, |lc| {
+            lifecycle_evidence::note_collection_failure(lc, &out_dir, incomplete, code, now);
+        });
+    }
+
+    fn collect_transfer_result(
+        &self,
+        record: &RequestRecord,
+        outcome: CollectTransferOutcome,
+    ) -> serde_json::Value {
+        match outcome {
+            CollectTransferOutcome::Declared { manifest } => json!({
+                "status": "pending",
+                "transfer_id": manifest.transfer_id,
+                // Nothing served yet — the pending result's required
+                // resume-position member is the served end, zeroed at
+                // declare.
+                "next_offset": 0,
+                "manifest": manifest,
             }),
+            CollectTransferOutcome::Chunk { chunk, body } => json!({
+                "status": "pending",
+                "transfer_id": chunk.transfer_id,
+                // The served slice's end — the endpoint's honest
+                // position for the pull direction's resume member.
+                "next_offset": chunk.offset + chunk.bytes,
+                "chunk": chunk,
+                "data_b64": crate::auth::base64_nopad_encode(&body),
+            }),
+            CollectTransferOutcome::Finalized {
+                collection_id,
+                collection_digest,
+                items,
+            } => {
+                let mut record = record.clone();
+                record.state = "collected".into();
+                let _ = self.state.put_request(&record);
+                let now = Self::now_seconds();
+                let item_names: Vec<String> =
+                    items.iter().map(|item| item.item_id.clone()).collect();
+                let request_dir = self.state.request_path(&record.request_id);
+                let _ = lifecycle_evidence::update(
+                    &self.state,
+                    &record,
+                    &self.incarnation,
+                    now,
+                    |lc| {
+                        lifecycle_evidence::note_collection_collected(
+                            lc,
+                            &collection_id,
+                            &collection_digest,
+                            item_names.len() as u64,
+                            &request_dir,
+                            &item_names,
+                            now,
+                        );
+                    },
+                );
+                let items_json: Vec<serde_json::Value> = items
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "item_id": item.item_id,
+                            "bytes": item.bytes,
+                            "content_digest": item.content_digest,
+                            "source": item.source,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "status": "collected",
+                    "collection_id": collection_id,
+                    "collection_digest": collection_digest,
+                    "items": items_json,
+                })
+            }
+            CollectTransferOutcome::Incomplete { code, detail } => {
+                self.note_collect_failure(record, true, code);
+                json!({
+                    "status": "incomplete",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectTransferOutcome::Invalid { code, detail } => {
+                self.note_collect_failure(record, false, code);
+                json!({
+                    "status": "invalid",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectTransferOutcome::Unknown { code, detail } => {
+                let now = Self::now_seconds();
+                let _ =
+                    lifecycle_evidence::update(&self.state, record, &self.incarnation, now, |lc| {
+                        lifecycle_evidence::note_collection_unknown(lc, code, now);
+                    });
+                json!({
+                    "status": "unknown",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
         }
     }
 
@@ -1394,6 +2541,10 @@ impl ExecutorService {
         let mut record = record;
         record.state = "acknowledged".into();
         let _ = self.state.put_request(&record);
+        let now = Self::now_seconds();
+        let _ = lifecycle_evidence::update(&self.state, &record, &self.incarnation, now, |lc| {
+            lifecycle_evidence::note_acknowledged(lc, now);
+        });
         // Remote retention releases under the tombstone: bodies are
         // reclaimed, metadata stays.
         if self.state.reclaim_bodies(&record.request_id).is_ok() {
@@ -1551,7 +2702,18 @@ impl ExecutorService {
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // Wait for readiness instead of a fixed sleep: the
+                    // idle loop must not churn accept4/EAGAIN, and the
+                    // poll timeout bounds how late a stop flag is seen
+                    // (#733).
+                    let mut pfd = libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 200);
+                    }
                 }
                 Err(e) => return Err(e.to_string()),
             }
@@ -1572,5 +2734,133 @@ fn command_identity(command: &ExecutorCommandV1) -> workloop_core::executor::Exe
         request_id: command.request_id.clone(),
         invocation_id: command.invocation_id.clone(),
         request_digest: command.request_digest.clone(),
+    }
+}
+
+fn build_receipt_bytes(
+    command: &ExecutorCommandV1,
+    incarnation: &str,
+    result: serde_json::Value,
+) -> Result<Vec<u8>, EnvelopeError> {
+    ExecutorReceiptV1::new(
+        command_identity(command),
+        incarnation.to_string(),
+        command.operation_id.clone(),
+        command.operation_kind,
+        command.payload_digest.clone(),
+        command.command_digest.clone(),
+        result,
+    )?
+    .to_canonical_bytes()
+}
+
+/// Build the operation receipt, attaching optional lifecycle evidence
+/// only when the resulting receipt still parses under the contract
+/// bound and vocabulary. If attachment would overflow the receipt
+/// or fail validation, omit the supplemental snapshot and seal the
+/// original verdict instead; only an invalid base result degrades to
+/// the `unknown`/`unavailable` fallback.
+fn build_receipt_with_lifecycle(
+    command: &ExecutorCommandV1,
+    incarnation: &str,
+    result: serde_json::Value,
+    lifecycle: Option<serde_json::Value>,
+) -> Result<Vec<u8>, EnvelopeError> {
+    if let Some(lifecycle) = lifecycle
+        && let Some(base) = result.as_object()
+        && !base.contains_key("lifecycle")
+    {
+        let mut with = result.clone();
+        if let Some(map) = with.as_object_mut() {
+            map.insert("lifecycle".into(), lifecycle);
+        }
+        if let Ok(bytes) = build_receipt_bytes(command, incarnation, with)
+            && ExecutorReceiptV1::parse(&bytes).is_ok()
+        {
+            return Ok(bytes);
+        }
+    }
+    let bytes = build_receipt_bytes(command, incarnation, result)?;
+    if ExecutorReceiptV1::parse(&bytes).is_err() {
+        return build_receipt_bytes(
+            command,
+            incarnation,
+            json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": "operation result failed the contract vocabulary check",
+            }),
+        );
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workloop_core::executor::{ExecutorIdentity, MAX_RECEIPT_BYTES};
+
+    #[test]
+    fn lifecycle_attachment_that_overflows_receipt_bound_is_omitted_without_changing_verdict() {
+        let command = ExecutorCommandV1::new(
+            ExecutorIdentity {
+                installation_id: "install-a".into(),
+                endpoint_id: "executor-a".into(),
+                endpoint_identity_digest: "e".repeat(64),
+                bound_incarnation_id: "inc-1".into(),
+                request_id: "e-1:inv:0".into(),
+                invocation_id: "inv-1".into(),
+                request_digest: "d".repeat(64),
+            },
+            "op-observe-1",
+            OperationKind::Observe,
+            json!({}),
+        )
+        .unwrap();
+        let base_result = json!({
+            "status": "running",
+            "sequence": 1,
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+            "padding": "",
+        });
+        let base_len = build_receipt_bytes(&command, "inc-1", base_result.clone())
+            .unwrap()
+            .len();
+        let padding_len = (MAX_RECEIPT_BYTES as usize).saturating_sub(base_len + 16);
+        let mut result = base_result;
+        result["padding"] = json!("x".repeat(padding_len));
+        let base_bytes = build_receipt_bytes(&command, "inc-1", result.clone()).unwrap();
+        assert!(base_bytes.len() as u64 <= MAX_RECEIPT_BYTES);
+        let base_receipt = ExecutorReceiptV1::parse(&base_bytes).unwrap();
+
+        let lifecycle = serde_json::to_value(
+            workloop_core::lifecycle_evidence::InvocationLifecycle::prepared(
+                workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+                    endpoint_id: "executor-a".into(),
+                    incarnation_id: "inc-1".into(),
+                },
+                "e-1:inv:0",
+                "inv-1",
+                Some("e-1".into()),
+                Some("w-1".into()),
+                Some(workloop_core::domain::InvocationRole::Coding),
+                "worker",
+                Some("inc-1".into()),
+                true,
+                100,
+            ),
+        )
+        .unwrap();
+        let bytes =
+            build_receipt_with_lifecycle(&command, "inc-1", result, Some(lifecycle)).unwrap();
+        assert!(bytes.len() as u64 <= MAX_RECEIPT_BYTES);
+        let receipt = ExecutorReceiptV1::parse(&bytes).unwrap();
+        assert_eq!(receipt.result, base_receipt.result);
+        assert_eq!(receipt.result_digest, base_receipt.result_digest);
+        assert_eq!(
+            receipt.result.get("status").and_then(|s| s.as_str()),
+            Some("running"),
+            "omitting the supplemental lifecycle snapshot preserves the verdict"
+        );
     }
 }

@@ -138,6 +138,9 @@ fn config(repository: &RepositoryRef) -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -202,6 +205,7 @@ fn seed_remote_request(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -273,6 +277,7 @@ fn seed_remote_request(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Coding {
@@ -293,6 +298,7 @@ fn seed_remote_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -547,6 +553,7 @@ fn seed_review_request(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -627,6 +634,7 @@ fn seed_review_request(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::CodeReview {
@@ -645,6 +653,7 @@ fn seed_review_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -1148,13 +1157,13 @@ fn an_empty_blob_with_an_inconsistent_descriptor_is_corrupt() {
             "empty-size-mismatch",
             6_u64,
             sha256_hex("artifact-v1", b""),
-            "declared size disagrees with the produced blob",
+            "declared size disagrees with the artifact body",
         ),
         (
             "empty-digest-mismatch",
             0_u64,
             sha256_hex("artifact-v1", b"RESULT"),
-            "claimed digest disagrees with the produced blob",
+            "claimed digest disagrees with the artifact body",
         ),
     ];
     for (tag, bytes, claimed_sha256, expected_reason) in cases {
@@ -3195,6 +3204,7 @@ fn seed_fix_request(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -3263,6 +3273,7 @@ fn seed_fix_request(
             capabilities: vec![],
             resume: "unsupported".into(),
             verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
         },
         continuation: vec![],
         task: TaskBody::Fix {
@@ -3287,6 +3298,7 @@ fn seed_fix_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: request_id.clone(),
                     work_id: work_id.clone(),
@@ -4401,6 +4413,7 @@ fn an_identity_mismatch_is_a_terminal_refusal() {
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement: None,
                     request_id: other_request.into(),
                     work_id: seeded.work_id.clone(),

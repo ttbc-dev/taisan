@@ -74,6 +74,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -131,6 +134,7 @@ fn setup(state: InvocationState) -> (SqliteStore, WorkId, ExecutionId, Invocatio
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -269,6 +273,29 @@ fn completion_is_independent_of_delivery_order() {
                                         observed_unix_seconds: NOW,
                                     },
                                 })?;
+                                // The produced revision's durable
+                                // record (Stage C, M01): the
+                                // acknowledged handoff commits the
+                                // produced commit — facts alone leave
+                                // the newest produce in flight.
+                                tx.apply(&Effect::UpsertHandoff {
+                                    handoff: ArtifactHandoff {
+                                        artifact_id: format!("{}/artifact.json", invocation.0),
+                                        invocation_id: invocation.clone(),
+                                        request_id: format!("{}:inv:0", execution.0),
+                                        work_id: work.clone(),
+                                        execution_id: execution.clone(),
+                                        base: "base-sha".into(),
+                                        produced: Some("artifact-digest".into()),
+                                        manifest_digest: Some("manifest-digest".into()),
+                                        state: HandoffState::Acknowledged,
+                                        invalid_reason: None,
+                                        attempt: 0,
+                                        verification_placement: None,
+                                        recorded_seq: 0,
+                                    },
+                                    expected_seq: 0,
+                                })?;
                                 tx.apply(&Effect::InsertHostActionIntent {
                                     intent: applied_intent(
                                         "act-push",
@@ -327,6 +354,7 @@ fn completion_is_independent_of_delivery_order() {
                                 occurrences: vec![],
                             },
                             ObservationFact::Assessment {
+                                invocation_id: None,
                                 target: target("head"),
                                 set_digest: "invariants".into(),
                                 complete: true,

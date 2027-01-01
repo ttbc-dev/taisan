@@ -104,6 +104,10 @@ struct State {
     /// directory query — a separate tool from the signature scan
     /// (`lsof` vs `ps`), so its failures are queued separately.
     dir_scan_errors: VecDeque<String>,
+    /// When set, every `group_members` call fails with this reason —
+    /// a persistently unreadable process table, which must never
+    /// authorize a group signal nor a member-set proof.
+    group_error: Option<String>,
     /// Every accepted signal, in order — the write history a scenario
     /// audits without pattern-matching internals.
     signals: Vec<SignalRecord>,
@@ -348,6 +352,14 @@ impl ScriptedProcessControl {
             .unwrap()
             .scan_errors
             .push_back(reason.to_string());
+    }
+
+    /// Every `group_members` call fails with `reason` until cleared —
+    /// a persistently unreadable process table. The read fails closed:
+    /// neither a group signal nor a member-set proof may proceed on
+    /// an enumeration that cannot complete.
+    pub fn set_group_members_error(&self, reason: Option<String>) {
+        self.state.lock().unwrap().group_error = reason;
     }
 
     /// The next `processes_in_directory` scan fails with this reason —
@@ -611,6 +623,9 @@ impl ProcessControlPort for ScriptedProcessControl {
 
     fn group_members(&self, pgid: i32) -> Result<Vec<ProcessIdentity>, String> {
         let s = self.state.lock().unwrap();
+        if let Some(reason) = &s.group_error {
+            return Err(reason.clone());
+        }
         // Every process in the group — orphans that reparented out of
         // the ppid tree keep the recorded group, exactly the coverage
         // `snapshot_descendants` cannot give once the leader is gone.
@@ -796,6 +811,9 @@ impl ProcessControlPort for ScriptedProcessControl {
                     .to_string()
                     .into_bytes(),
                     success: true,
+                    exit_code: Some(0),
+                    stderr: Vec::new(),
+                    stderr_truncated: false,
                 })
             }
         }

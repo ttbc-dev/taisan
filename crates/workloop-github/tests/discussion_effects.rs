@@ -75,6 +75,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -101,6 +104,7 @@ fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -187,6 +191,7 @@ fn each_effect_type_persists_its_own_intent_and_receipt() {
             change: change(),
             head: rev("head-1"),
             body: "looks right".into(),
+            inline_comments: Vec::new(),
         },
     );
     let reply_id = insert_intent(
@@ -283,6 +288,7 @@ fn applied_receipts_cite_the_freshly_read_object_identity() {
             change: change(),
             head: rev("head-1"),
             body: "review body".into(),
+            inline_comments: Vec::new(),
         },
     );
     let reply_id = insert_intent(
@@ -413,6 +419,7 @@ fn denied_review_stays_explicit_and_never_satisfies_the_stage() {
             change: change(),
             head: rev("head-1"),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
 
@@ -459,6 +466,8 @@ fn denied_review_stays_explicit_and_never_satisfies_the_stage() {
                     review_id: "rv-forged".into(),
                     head: rev("head-1"),
                     body_digest: "d".into(),
+                    comments_digest: None,
+                    comments_degraded: false,
                 }],
             },
             observed_unix_seconds: NOW + 1,
@@ -500,6 +509,7 @@ fn unsupported_and_denied_are_distinct_result_classes() {
             change: change(),
             head: rev("head-1"),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
 

@@ -79,6 +79,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -107,6 +110,8 @@ fn policy(repos: &[&str]) -> SelectionPolicy {
         max_proposals: 10,
         task_constraints: BTreeSet::from(["keep the diff minimal".to_string()]),
         verification_argv: vec!["cargo".into(), "test".into()],
+        additional_verification_argv: vec![],
+        verification_writable_paths: vec![],
         required_permissions: BTreeSet::from(["workspace_write".to_string()]),
     }
 }
@@ -149,6 +154,7 @@ fn manual_submit(key: &str, source: &IssueRef, revision: &str, digest: &str) -> 
             }],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     }
 }
@@ -192,6 +198,7 @@ fn translation_preserves_proposal_fields_and_replay_identity() {
         sources,
         constraints,
         verification_argv,
+        verification_writable_paths,
     } = &req.body
     else {
         panic!("expected submit: {req:?}")
@@ -211,6 +218,7 @@ fn translation_preserves_proposal_fields_and_replay_identity() {
         [vec!["cargo".to_string(), "test".to_string()]],
         "one task argv lands as exactly one verification command"
     );
+    assert!(verification_writable_paths.is_empty());
 }
 
 /// Re-running the same proposal replays the saved admission decision —
@@ -451,5 +459,112 @@ fn an_unallowlisted_source_is_refused_before_any_command() {
             issue: issue("13"),
             reason: SkipReason::NotAllowlisted,
         }]
+    );
+}
+
+/// #855: declared additional verification commands land in ordered
+/// spec slots 0/1/2 and the rev4 proof index 2 names the dedicated
+/// verifier command; the stamped spec keeps the proof-bound set while
+/// a legacy rev3 semantic item remains admissible.
+#[test]
+fn additional_verification_commands_stamp_ordered_spec_slots_and_proof_index() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let items = vec![
+        workloop_core::worker_v2::InvariantItem::Bound(
+            workloop_core::worker_v2::InvariantItemBody {
+                id: "checks-pass".into(),
+                proof: workloop_core::worker_v2::InvariantProof {
+                    mechanical: vec!["verification_argv[0]".into()],
+                },
+            },
+        ),
+        workloop_core::worker_v2::InvariantItem::Bound(
+            workloop_core::worker_v2::InvariantItemBody {
+                id: "shadow-read-only".into(),
+                proof: workloop_core::worker_v2::InvariantProof {
+                    mechanical: vec!["verification_argv[2]".into()],
+                },
+            },
+        ),
+    ];
+    let set = SpecInvariantSet {
+        id: "invariants-1".into(),
+        revision: 4,
+        digest: workloop_core::worker_v2::InvariantSetBody::new("invariants-1", 4, items.clone())
+            .wire_digest(),
+        items,
+    };
+    let mut config = config();
+    config.invariant_set = Some(set.clone());
+
+    let mut policy = policy(&["local-repo"]);
+    policy.revision = 2;
+    policy.verification_argv = vec!["npm".into(), "run".into(), "lint".into()];
+    policy.additional_verification_argv = vec![
+        vec!["npm".into(), "test".into()],
+        vec!["npm".into(), "run".into(), "verify:shadow-read-only".into()],
+    ];
+    let proposal = one_proposal(
+        fact(issue("77"), "rev-1", "digest-1", "shadow-safe change"),
+        &policy,
+    );
+    let req = submit_command(&proposal, actor());
+    let CommandBody::Submit {
+        verification_argv, ..
+    } = &req.body
+    else {
+        panic!("expected submit");
+    };
+    assert_eq!(
+        verification_argv[..],
+        [
+            vec!["npm".to_string(), "run".to_string(), "lint".to_string()],
+            vec!["npm".to_string(), "test".to_string()],
+            vec![
+                "npm".to_string(),
+                "run".to_string(),
+                "verify:shadow-read-only".to_string()
+            ],
+        ],
+        "primary occupies slot 0 and additional commands follow in order"
+    );
+
+    let decision = handle_command(&store, &config, &req, NOW).unwrap();
+    let CommandDecision::Accepted {
+        work_id: Some(work_id),
+        ..
+    } = decision
+    else {
+        panic!("submit should accept: {decision:?}");
+    };
+    let work = work_of(&store, &work_id);
+    let spec = store
+        .transact(|tx| tx.spec(&work.id, Some(work.approved_spec)))
+        .unwrap()
+        .expect("approved spec recorded");
+    assert_eq!(
+        spec.payload.verification_argv,
+        [
+            vec!["npm".to_string(), "run".to_string(), "lint".to_string()],
+            vec!["npm".to_string(), "test".to_string()],
+            vec![
+                "npm".to_string(),
+                "run".to_string(),
+                "verify:shadow-read-only".to_string()
+            ],
+        ]
+    );
+    let stamped = spec.payload.invariant_set.expect("set stamped");
+    assert_eq!(stamped.id, set.id);
+    assert_eq!(stamped.revision, 4);
+    assert_eq!(stamped.digest, set.digest);
+    assert_eq!(stamped.items, set.items);
+    assert_eq!(
+        stamped.items[1].proof().unwrap().mechanical,
+        ["verification_argv[2]".to_string()]
+    );
+    assert_eq!(
+        spec.payload.verification_argv[2],
+        ["npm", "run", "verify:shadow-read-only"]
     );
 }

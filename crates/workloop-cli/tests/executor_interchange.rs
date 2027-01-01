@@ -39,8 +39,8 @@ use serde_json::{Value, json};
 use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
 use workloop_core::domain::*;
 use workloop_core::executor::{
-    EXECUTOR_PROTOCOL_V1, ExecutorCollectionState, ExecutorCommandV1, ExecutorLimits,
-    ExecutorOperation, ExecutorReceiptV1, OperationKind, endpoint_identity_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorCollectionState, ExecutorCommandV1,
+    ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, OperationKind, endpoint_identity_digest,
 };
 use workloop_core::identity::*;
 use workloop_core::observation::{
@@ -177,6 +177,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -364,6 +367,7 @@ impl Endpoint {
             max_clock_offset_ms: 0,
             max_one_way_delay_ms: 0,
             max_state_bytes: 256 * 1024 * 1024,
+            max_concurrent_invocations: 1,
             verification: self.verification.clone(),
             worker_model_api_hosts: self.worker_model_api_hosts.clone(),
         }
@@ -390,6 +394,8 @@ impl Endpoint {
             endpoint_credential_ref: format!("file:{}", self.endpoint_cred.display()),
             coordinator_credential_ref: format!("file:{}", self.coordinator_cred.display()),
             allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+            limits: limits(),
+            max_concurrent_invocations: 1,
         }
     }
 
@@ -517,6 +523,7 @@ fn endpoint_full(
         max_clock_offset_ms: 0,
         max_one_way_delay_ms: 0,
         max_state_bytes: 256 * 1024 * 1024,
+        max_concurrent_invocations: 1,
         verification: verification.clone(),
         worker_model_api_hosts: Vec::new(),
     };
@@ -745,6 +752,7 @@ impl RemoteTransport for UnixTransport {
 
 fn v2_dispatch(rig: &Rig) -> V2Dispatch {
     V2Dispatch {
+        workspace_root: None,
         bodies: rig.bodies.clone(),
         sources: vec![RepositorySource {
             repository: repo(),
@@ -803,7 +811,6 @@ fn remote_supervisor(
     .with_handoff(layout)
     .with_v2_dispatch(v2_dispatch(rig))
     .with_remote_dispatch(driver)
-    .with_remote_limits(limits())
 }
 
 /// A local supervisor bound to one Worker argv — the same dispatch
@@ -851,13 +858,14 @@ fn sweep_env_remote_verify<'a>(rig: &'a Rig, endpoint_id: &str) -> RemoteSweepEn
 // ---------------------------------------------------------------------
 
 fn admit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
-    admit_with_verification(store, key, vec![])
+    admit_with_verification(store, key, vec![], vec![])
 }
 
 fn admit_with_verification(
     store: &SqliteStore,
     key: &str,
     verification_argv: Vec<Vec<String>>,
+    verification_writable_paths: Vec<String>,
 ) -> (WorkId, ExecutionId, String) {
     let d = handle_command(
         store,
@@ -874,6 +882,7 @@ fn admit_with_verification(
                 sources: vec![],
                 constraints: vec![],
                 verification_argv,
+                verification_writable_paths,
             },
         },
         now(),
@@ -1022,6 +1031,7 @@ fn insert_request(
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
+                    resume_note: None,
                     placement,
                     request_id: request_id.clone(),
                     work_id: seeded.work_id.clone(),
@@ -1330,6 +1340,7 @@ fn artifact_states(store: &SqliteStore, execution_id: &ExecutionId) -> Vec<Strin
                 ArtifactFact::Missing => "missing".into(),
                 ArtifactFact::Corrupt { .. } => "corrupt".into(),
                 ArtifactFact::Unfulfillable { .. } => "unfulfillable".into(),
+                ArtifactFact::ManifestDebris { .. } => "manifest_debris".into(),
             }),
             _ => None,
         })
@@ -1740,11 +1751,12 @@ impl Seeded {
 fn assert_terminal_shape(role: &InvocationRole, remote: bool, sig: &Signature, tag: &str) {
     let producing = matches!(role, InvocationRole::Coding | InvocationRole::Fix);
     if remote && producing {
-        // `ops` is the recorded op set (sorted) — the full five-phase
-        // op vocabulary must be present, in any serve order.
+        // `ops` is the recorded op sequence in issue order — the
+        // full five-phase vocabulary, served in the only order the
+        // protocol admits.
         assert_eq!(
             sig.ops,
-            ["acknowledge", "collect", "observe", "prepare", "start"],
+            ["prepare", "start", "observe", "collect", "acknowledge"],
             "{tag}: a producing remote run did not complete the op vocabulary: {sig:?}"
         );
         assert_eq!(sig.invocation, "Some(Done)", "{tag}: {sig:?}");
@@ -2150,18 +2162,42 @@ fn a_coordinator_disconnect_resumes_on_a_fresh_session() {
 /// An endpoint reboot mid-run: the service's next boot mints a new
 /// incarnation; the reconcile fences the possibly-live writer
 /// `incarnation_changed` rather than releasing the reservation on an
-/// unproven identity.
+/// unproven identity. The writer must genuinely survive the reboot —
+/// `hang` keeps it resident — since the settlement sweep (#758)
+/// proves a dead recorded leader terminated instead of fencing.
 #[test]
 fn an_endpoint_reboot_fences_the_bound_incarnation() {
     for imp in WORKER_IMPLS {
         let id = imp.id;
         let (rig, mut ep, seeded, driver, _factory) =
-            fault_rig(&format!("reboot-{id}"), endpoint_worker_argv(imp));
+            fault_rig(&format!("reboot-{id}"), endpoint_hang_argv(imp));
         let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
         sup.consume_requests(&rig.store, now()).unwrap();
+        // Let the writer come up before the reboot so the binding is
+        // `started` with a live recorded leader.
+        for _ in 0..40 {
+            drive_remote(
+                &rig.store,
+                &config(),
+                driver.as_ref(),
+                &sweep_env(&rig),
+                None,
+                now(),
+            )
+            .unwrap();
+            let started = ops(&rig.store, &seeded.request_id)
+                .iter()
+                .any(|o| o.operation_kind == OperationKind::Start && o.receipt_body.is_some());
+            if started {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         ep.reboot();
         // Reconcile passes see the new incarnation's answers against
-        // the old binding: the fence is the contract's answer.
+        // the old binding: custody is live but uninspectable across
+        // the incarnation boundary, so the fence is the contract's
+        // answer.
         for _ in 0..8 {
             drive_remote(
                 &rig.store,
@@ -2188,6 +2224,55 @@ fn an_endpoint_reboot_fences_the_bound_incarnation() {
                 Some(ExecutorCollectionState::Acknowledged)
             ),
             "{id}: a fenced request was acknowledged"
+        );
+    }
+}
+
+/// The same reboot with custody provable: the writer already exited,
+/// so the endpoint's settlement sweep (#758) closes the
+/// dead-incarnation binding to a bound `stopped` proof — the
+/// reconcile's observe probe adopts it as terminal evidence and the
+/// run completes instead of fencing forever.
+#[test]
+fn an_endpoint_reboot_settles_a_proven_dead_writer() {
+    for imp in WORKER_IMPLS {
+        let id = imp.id;
+        let (rig, mut ep, seeded, driver, _factory) =
+            fault_rig(&format!("reboot-settle-{id}"), endpoint_worker_argv(imp));
+        let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+        sup.consume_requests(&rig.store, now()).unwrap();
+        for _ in 0..40 {
+            drive_remote(
+                &rig.store,
+                &config(),
+                driver.as_ref(),
+                &sweep_env(&rig),
+                None,
+                now(),
+            )
+            .unwrap();
+            let started = ops(&rig.store, &seeded.request_id)
+                .iter()
+                .any(|o| o.operation_kind == OperationKind::Start && o.receipt_body.is_some());
+            if started {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ep.reboot();
+        // The clean-exit writer is already gone: the sweep's custody
+        // inspection proves termination, and the bound proof — not an
+        // incarnation fence — is what the reconcile adopts.
+        drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+        assert_eq!(
+            collection_state(&rig.store, &seeded.request_id),
+            Some(ExecutorCollectionState::Acknowledged),
+            "{id}: the proven-dead writer never settled"
+        );
+        assert_eq!(
+            fence_class(&rig.store, &seeded.request_id).as_deref(),
+            None,
+            "{id}: a proven-terminated binding fenced"
         );
     }
 }
@@ -2490,6 +2575,393 @@ fn acknowledgement_reclaims_retained_output() {
 }
 
 // =====================================================================
+// The sealed output bound (#670): the request's `limits` travel in the
+// placement binding — a real endpoint enforces them to the byte at
+// gather, and a durable `invalid{limit_exceeded}` row settles the
+// Execution `failed|collection_limit_exceeded`.
+// =====================================================================
+
+/// The endpoint's durable over-bound verdict — the tombstone that
+/// survives `out/` reclaim (contract §6, #670).
+fn over_bound_marker(ep: &Endpoint, request_id: &str) -> Option<Value> {
+    let path = ep.request_dir(request_id).join("collection-over-bound");
+    std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// The durable collection row — state, closed reason, sealed entries.
+fn collection_row(
+    store: &SqliteStore,
+    request_id: &str,
+) -> workloop_core::executor::ExecutorCollection {
+    store
+        .transact(|tx| tx.executor_collection(request_id))
+        .unwrap()
+        .expect("a durable collection row exists")
+}
+
+/// The transfer phases the request's `collect` ops declared on the
+/// wire — `declare` + `chunk`* + `finalize` when the pull ran
+/// chunked, empty for an inline or refused collect.
+fn collect_phases(store: &SqliteStore, request_id: &str) -> Vec<String> {
+    ops(store, request_id)
+        .iter()
+        .filter(|o| o.operation_kind == OperationKind::Collect)
+        .filter_map(|o| ExecutorCommandV1::parse(&o.command_body).ok())
+        .filter_map(|c| c.payload["transfer"]["phase"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// #670's real scale: a producing run whose collected output is ~20
+/// MiB crosses the real endpoint's chunked pull inside a 64 MiB
+/// sealed bound — the same output under a 16 MiB sealed bound is
+/// refused at gather, the `collection-over-bound` tombstone lands
+/// before `out/` is reclaimed, and the Execution settles
+/// `failed|collection_limit_exceeded` instead of parking for a repair
+/// that can never come.
+#[test]
+fn a_produced_output_respects_the_sealed_output_bound() {
+    // The fixture worker pads `runtime.log` to an exact size —
+    // `--log-bytes` is its flag, so this scenario is bound to that
+    // implementation alone.
+    let imp = &WORKER_IMPLS[0];
+    let log_bytes = 20 * 1024 * 1024u64;
+    let argv = |n: u64| {
+        let mut argv = endpoint_worker_argv(imp);
+        argv.push("--log-bytes".into());
+        argv.push(n.to_string());
+        argv
+    };
+
+    // 16 MiB sealed bound — the inv-83/inv-84 refusal shape.
+    {
+        let rig = rig("scale-refuse");
+        let ep = endpoint(&tmp_root("scale-refuse-ep"), ENDPOINT_ID, argv(log_bytes));
+        let mut bound = ep.bound();
+        bound.limits.max_output_bytes = 16 * 1024 * 1024;
+        let seeded = seed_coding(&rig, "scale-refuse", Some(bound));
+        let (driver, _factory) = UnixFactory::up(&[&ep]);
+        let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+        drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+
+        let row = collection_row(&rig.store, &seeded.request_id);
+        assert_eq!(
+            (row.state, row.invalid_reason.as_deref()),
+            (ExecutorCollectionState::Invalid, Some("limit_exceeded")),
+            "the over-bound output seals the durable refusal"
+        );
+        let marker = over_bound_marker(&ep, &seeded.request_id)
+            .expect("the tombstone precedes the out/ reclaim");
+        assert_eq!(marker["member"].as_str(), Some("runtime.log"));
+        assert_eq!(marker["member_bytes"].as_u64(), Some(log_bytes));
+        assert_eq!(
+            marker["output_bound_bytes"].as_u64(),
+            Some(16 * 1024 * 1024),
+            "the tombstone names the applied bound"
+        );
+        let execution = rig
+            .store
+            .transact(|tx| tx.execution(&seeded.execution_id))
+            .unwrap()
+            .expect("execution row");
+        assert_eq!(
+            (execution.state, execution.terminal_code.as_deref()),
+            (ExecutionState::Failed, Some("collection_limit_exceeded")),
+            "the permanent refusal settles terminal — never a repair pause"
+        );
+    }
+
+    // 64 MiB sealed bound — the same output acknowledges over the
+    // real chunked pull.
+    let rig = rig("scale-collect");
+    let ep = endpoint(&tmp_root("scale-collect-ep"), ENDPOINT_ID, argv(log_bytes));
+    let seeded = seed_coding(&rig, "scale-collect", Some(ep.bound()));
+    let (driver, _factory) = UnixFactory::up(&[&ep]);
+    let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+    drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+    assert_eq!(
+        collection_state(&rig.store, &seeded.request_id),
+        Some(ExecutorCollectionState::Acknowledged),
+        "a 20 MiB output collects inside the 64 MiB bound"
+    );
+    let phases = collect_phases(&rig.store, &seeded.request_id);
+    assert_eq!(phases.first().map(String::as_str), Some("declare"));
+    assert_eq!(phases.last().map(String::as_str), Some("finalize"));
+    assert!(
+        phases[1..phases.len() - 1].iter().all(|p| p == "chunk"),
+        "the real chunked pull carried the body: {phases:?}"
+    );
+    assert!(
+        phases.len() > 4,
+        "a 20 MiB collection takes multiple chunk legs: {phases:?}"
+    );
+}
+
+/// The bound is enforced to the byte: a bound that lands exactly on
+/// the last byte-stable member admits everything before it and starves
+/// the next member at zero remaining; one byte under starves that
+/// member by one byte; and a bound with headroom admits the whole
+/// collection. `report.json`, `runtime.log`, `handoff.json`, and the
+/// `artifact.json` manifest member are byte-stable across same-shape
+/// runs; `objects.bundle` drifts ±1 because a fresh produced commit
+/// compresses differently — the exact
+/// cutoffs are placed on the stable members only.
+#[test]
+fn the_output_bound_boundary_is_exact() {
+    let imp = &WORKER_IMPLS[0];
+    let log_bytes = 2 * 1024 * 1024u64;
+    let argv = |n: u64| {
+        let mut argv = endpoint_worker_argv(imp);
+        argv.push("--log-bytes".into());
+        argv.push(n.to_string());
+        argv
+    };
+
+    let ep = endpoint(&tmp_root("bound-edge-ep"), ENDPOINT_ID, argv(log_bytes));
+    let (driver, _factory) = UnixFactory::up(&[&ep]);
+
+    // Each run is its own coordinator store over the same live
+    // endpoint — a `waiting` Execution never dispatches a new request,
+    // and the store admits one live Execution at a time.
+    let drive_run = |tag: &str, output_bound: u64| -> (Rig, Seeded) {
+        let run_rig = rig(tag);
+        let mut bound = ep.bound();
+        bound.limits.max_output_bytes = output_bound;
+        let run = seed_coding(&run_rig, tag, Some(bound));
+        let run_sup = remote_supervisor(&run_rig, driver.clone(), handoff_layout(&run_rig));
+        drive_remote_until(
+            &run_rig,
+            &run_sup,
+            driver.as_ref(),
+            &sweep_env(&run_rig),
+            &run,
+        );
+        (run_rig, run)
+    };
+
+    // One boundary case: a calibration run with a generous bound
+    // measures this attempt's members exactly, then a second run
+    // applies the bound derived from them. The request-id counter is
+    // process-global and shared with other tests — if it widens a
+    // digit between the pair the embedded ids grow a byte and the
+    // pair recalibrates.
+    let mut shape_checked = false;
+    let mut boundary =
+        |tag: &str, bound_of: &dyn Fn(u64, u64) -> u64| -> (Rig, Seeded, Vec<CollectionEntry>) {
+            for attempt in 0..12 {
+                // 64 MiB is far above this collection and below the
+                // endpoint's `max_state_bytes`, so prepare admits it.
+                let (rig_cal, cal) = drive_run(&format!("{tag}-cal{attempt}"), 64 * 1024 * 1024);
+                let row = collection_row(&rig_cal.store, &cal.request_id);
+                assert_eq!(
+                    row.state,
+                    ExecutorCollectionState::Acknowledged,
+                    "calibration collects: {row:?}"
+                );
+                let entries = row.record().expect("sealed record").entries;
+                if !shape_checked {
+                    shape_checked = true;
+                    assert_eq!(
+                        entries
+                            .iter()
+                            .map(|e| e.item_id.as_str())
+                            .collect::<Vec<_>>(),
+                        vec![
+                            "report.json",
+                            "runtime.log",
+                            "handoff.json",
+                            "artifact.json",
+                            "objects.bundle"
+                        ],
+                        "producing member shape: {entries:?}"
+                    );
+                }
+                let member = |id: &str| -> u64 {
+                    entries
+                        .iter()
+                        .find(|e| e.item_id == id)
+                        .map(|e| e.bytes)
+                        .expect("member present")
+                };
+                let stable = member("report.json")
+                    + member("runtime.log")
+                    + member("handoff.json")
+                    + member("artifact.json");
+                let bound = bound_of(stable, member("objects.bundle"));
+                let (rig_b, seeded_b) = drive_run(tag, bound);
+                if seeded_b.request_id.len() == cal.request_id.len() {
+                    return (rig_b, seeded_b, entries);
+                }
+            }
+            panic!("request ids kept changing width between calibration and boundary runs");
+        };
+
+    // Bound == the stable members' exact extent: report + log +
+    // handoff + the manifest member admitted to the last byte, the
+    // bundle starves at zero remaining — the cutoff is exact
+    // regardless of bundle drift.
+    let (rig_edge, seeded_edge, _entries) = boundary("bound-edge-exact", &|stable, _bundle| stable);
+    let row = collection_row(&rig_edge.store, &seeded_edge.request_id);
+    assert_eq!(
+        (row.state, row.invalid_reason.as_deref()),
+        (ExecutorCollectionState::Invalid, Some("limit_exceeded")),
+        "a bound at the stable members' extent refuses the bundle"
+    );
+    let marker = over_bound_marker(&ep, &seeded_edge.request_id).expect("tombstone");
+    assert_eq!(marker["member"].as_str(), Some("objects.bundle"));
+    assert_eq!(
+        marker["remaining_bound_bytes"].as_u64(),
+        Some(0),
+        "the bound ends exactly where the stable members end"
+    );
+
+    // Bound one byte under: the last stable member starves by one
+    // byte — the tombstone's measured size is exactly
+    // `remaining + 1` for that run's own applied bound.
+    let (rig_under, seeded_under, _entries) =
+        boundary("bound-edge-minus", &|stable, _bundle| stable - 1);
+    let row = collection_row(&rig_under.store, &seeded_under.request_id);
+    assert_eq!(
+        (row.state, row.invalid_reason.as_deref()),
+        (ExecutorCollectionState::Invalid, Some("limit_exceeded")),
+        "one byte under the stable extent refuses at the manifest member"
+    );
+    let marker = over_bound_marker(&ep, &seeded_under.request_id).expect("tombstone");
+    assert_eq!(marker["member"].as_str(), Some("artifact.json"));
+    assert_eq!(
+        marker["member_bytes"].as_u64(),
+        marker["remaining_bound_bytes"].as_u64().map(|r| r + 1),
+        "the manifest member starves by exactly one byte"
+    );
+
+    // Bound with headroom over the whole collection: the run
+    // acknowledges and its sealed stable members are byte-identical.
+    let (rig_over, seeded_over, entries) =
+        boundary("bound-edge-plus", &|stable, bundle| stable + bundle + 4096);
+    let row = collection_row(&rig_over.store, &seeded_over.request_id);
+    assert_eq!(
+        row.state,
+        ExecutorCollectionState::Acknowledged,
+        "a bound above the collection admits it: {row:?}"
+    );
+    let run_entries = row.record().expect("sealed record").entries;
+    for entry in &entries {
+        let b = run_entries
+            .iter()
+            .find(|e| e.item_id == entry.item_id)
+            .map(|e| e.bytes)
+            .expect("member present");
+        if entry.item_id == "objects.bundle" {
+            // A fresh produced commit compresses differently — the
+            // bundle is stable only within a small drift.
+            assert!(
+                b.abs_diff(entry.bytes) <= 64,
+                "the produced closure stays within drift: {} vs {b}",
+                entry.bytes
+            );
+        } else {
+            assert_eq!(b, entry.bytes, "stable member is byte-stable");
+        }
+    }
+}
+
+/// The member-level boundary: a `runtime.log` padded to exactly the
+/// remaining bound is admitted — the refusal then lands on the next
+/// member — while one byte over is refused at the log itself. Each
+/// case calibrates from a probe run's own tombstone: the tombstone's
+/// `remaining_bound` is `output_bound - report`, so a probe that
+/// refuses at the log names the exact bound the next run's log must
+/// meet.
+#[test]
+fn a_member_at_the_exact_remaining_bound_is_admitted() {
+    let imp = &WORKER_IMPLS[0];
+    let argv = |n: u64| {
+        let mut argv = endpoint_worker_argv(imp);
+        argv.push("--log-bytes".into());
+        argv.push(n.to_string());
+        argv
+    };
+    let bound_bytes = 4 * 1024 * 1024u64;
+
+    let rig = rig("member-edge");
+    let mut ep = endpoint(&tmp_root("member-edge-ep"), ENDPOINT_ID, argv(bound_bytes));
+    let (driver, _factory) = UnixFactory::up(&[&ep]);
+    let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+
+    // A probe whose log is the whole bound refuses at the log member
+    // itself; its tombstone names the exact remaining bound that run
+    // shape's report leaves. Returns the bound plus the probe's
+    // request-id width — the boundary run must share the width or the
+    // report's embedded id shifts the measured bound by a byte.
+    let probe_remaining = |ep: &mut Endpoint, tag: &str| -> (u64, usize) {
+        // A boundary run shrinks the endpoint's log argv — restore the
+        // probe's own oversized log before probing again.
+        ep.rebind(argv(bound_bytes));
+        let mut bound = ep.bound();
+        bound.limits.max_output_bytes = bound_bytes;
+        let seeded = seed_coding(&rig, tag, Some(bound));
+        drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+        let marker = over_bound_marker(ep, &seeded.request_id).expect("tombstone");
+        assert_eq!(marker["member"].as_str(), Some("runtime.log"));
+        (
+            marker["remaining_bound_bytes"]
+                .as_u64()
+                .expect("the tombstone records the applied member bound"),
+            seeded.request_id.len(),
+        )
+    };
+
+    // One boundary case: probe, rebind the log to `log_of(remaining)`,
+    // run, and read the tombstone. The request-id counter is
+    // process-global and shared with other tests — if it widens a
+    // digit between probe and boundary run, the report the boundary
+    // run embeds grows a byte and the pair recalibrates.
+    let boundary = |ep: &mut Endpoint, log_of: &dyn Fn(u64) -> u64, tag: &str| -> Value {
+        for attempt in 0..12 {
+            let (remaining, id_len) = probe_remaining(ep, &format!("{tag}-cal{attempt}"));
+            ep.rebind(argv(log_of(remaining)));
+            let mut bound = ep.bound();
+            bound.limits.max_output_bytes = bound_bytes;
+            let seeded = seed_coding(&rig, &format!("{tag}-{attempt}"), Some(bound));
+            if seeded.request_id.len() != id_len {
+                // The embedded ids grew a byte — run this seed out so
+                // its Execution goes terminal and frees the slot,
+                // then recalibrate against a same-width probe.
+                drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+                continue;
+            }
+            drive_remote_until(&rig, &sup, driver.as_ref(), &sweep_env(&rig), &seeded);
+            return over_bound_marker(ep, &seeded.request_id).expect("tombstone");
+        }
+        panic!("request ids kept changing width between probe and boundary runs");
+    };
+
+    // Equality: the log is exactly the remaining bound — it is
+    // admitted, so the refusal moves to the next member, starved to
+    // a zero bound.
+    let marker = boundary(&mut ep, &|remaining| remaining, "member-edge-equal");
+    assert_eq!(
+        marker["member"].as_str(),
+        Some("handoff.json"),
+        "the exactly-sized log was admitted — the refusal moves to the next member: {marker}"
+    );
+    assert_eq!(marker["remaining_bound_bytes"].as_u64(), Some(0));
+
+    // One byte over: the log member itself refuses — the tombstone's
+    // measured size is exactly `remaining_bound + 1` for the run's
+    // own applied bound.
+    let marker = boundary(&mut ep, &|remaining| remaining + 1, "member-edge-plus");
+    assert_eq!(marker["member"].as_str(), Some("runtime.log"));
+    let remaining_now = marker["remaining_bound_bytes"].as_u64().unwrap();
+    assert_eq!(
+        marker["member_bytes"].as_u64(),
+        Some(remaining_now + 1),
+        "the member is over its applied bound by exactly one byte"
+    );
+}
+
+// =====================================================================
 // Independent verification: declared `verification_argv` runs on the
 // bound endpoint's verifier, distinct from the Worker argv — the
 // same pass/fail evidence for every bound Worker.
@@ -2520,12 +2992,14 @@ fn declared_verification_runs_on_the_endpoint() {
                 egress_allowlist: vec![],
                 toolchain: None,
                 caches: vec![],
+                dependency_mounts: vec![],
             }),
         );
         let (work_id, execution_id, coding_request_id) = admit_with_verification(
             &rig.store,
             &format!("verify-{id}"),
             vec![vec!["/usr/bin/true".into()]],
+            vec![],
         );
         rig.store
             .transact(|tx| {
@@ -2725,4 +3199,577 @@ fn common_suite_source_has_no_adapter_name_branch() {
             );
         }
     }
+}
+
+// =====================================================================
+// The oversized dispatch (#642): an exported input past the 1 MiB
+// inline `prepare` bound rides the chunked declare/chunk/finalize
+// legs — over the live endpoint, into the same durable shape.
+// =====================================================================
+
+/// A source tree the export cannot deflate below the inline bound:
+/// xorshift bytes are incompressible, so the bundle stays >1 MiB.
+fn commit_oversized_source(rig: &mut Rig) {
+    let mut state = 0x9E3779B97F4A7C15u64;
+    let big: Vec<u8> = (0..1536 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    std::fs::write(rig.source.join("big.bin"), &big).unwrap();
+    git(&rig.source, &["add", "."]);
+    git(&rig.source, &["commit", "-qm", "a production-size tree"]);
+    rig.head = git(&rig.source, &["rev-parse", "HEAD"]);
+}
+
+/// The live-endpoint row: the oversized export crosses the wire as
+/// recorded `prepare` legs, the endpoint's transfer store journals and
+/// commits them, and the staged `prepared` tree holds byte-identical
+/// bodies — the dispatch then starts the worker exactly as inline.
+#[test]
+fn a_remote_dispatch_past_the_inline_bound_prepares_chunked() {
+    let mut rig = rig("remote-chunked");
+    commit_oversized_source(&mut rig);
+    let ep = endpoint(
+        &rig.root,
+        "ep-chunked",
+        endpoint_worker_argv(&WORKER_IMPLS[0]),
+    );
+    let bound = ep.bound();
+    let seeded = seed_coding(&rig, "remote-chunked", Some(bound));
+    let (driver, factory) = UnixFactory::up(&[&ep]);
+    // The first leg lands but its receipt is reported lost — the
+    // sequence aborts at the dropped leg, so the next pass must
+    // replay the recorded command byte-for-byte while the endpoint
+    // resumes its journaled sequence.
+    factory.set(|f| f.drop_receipts = 1);
+    let sup = remote_supervisor(&rig, driver.clone(), handoff_layout(&rig));
+    let _ = sup.consume_requests(&rig.store, now());
+    sup.consume_requests(&rig.store, now()).unwrap();
+
+    // The wire carried the chunked sequence — declare, the journaled
+    // chunk legs, finalize — never one inline command. The dropped
+    // receipt re-sent its recorded command under the same operation
+    // id, byte-for-byte.
+    let sent = factory.sent();
+    let prepares: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Prepare)
+        .collect();
+    let mut sends_by_id: HashMap<&str, Vec<&ExecutorCommandV1>> = HashMap::new();
+    for c in &prepares {
+        sends_by_id
+            .entry(c.operation_id.as_str())
+            .or_default()
+            .push(c);
+    }
+    for (id, sends) in &sends_by_id {
+        assert!(
+            sends
+                .iter()
+                .all(|s| s.command_digest == sends[0].command_digest),
+            "{id}: a replayed chunked leg differs from its recorded command"
+        );
+    }
+    assert_eq!(
+        sends_by_id.values().filter(|v| v.len() == 2).count(),
+        1,
+        "the dropped leg must replay exactly once: {sends_by_id:?}"
+    );
+    assert!(
+        sends_by_id.values().all(|v| v.len() <= 2),
+        "no leg may send more than twice: {sends_by_id:?}"
+    );
+    let mut seen_ids = BTreeSet::new();
+    let phases: Vec<&str> = prepares
+        .iter()
+        .filter(|c| seen_ids.insert(c.operation_id.as_str()))
+        .filter_map(|c| c.payload["transfer"]["phase"].as_str())
+        .collect();
+    assert_eq!(phases.first(), Some(&"declare"), "{phases:?}");
+    assert_eq!(phases.last(), Some(&"finalize"), "{phases:?}");
+    assert!(phases.len() >= 4, "chunked legs: {phases:?}");
+    assert!(
+        phases[1..phases.len() - 1].iter().all(|p| *p == "chunk"),
+        "chunked legs: {phases:?}"
+    );
+
+    // Endpoint-side the durable shape is the inline path's: a started
+    // request record and a prepared tree holding the reassembled
+    // bundle — byte-identical to the export the coordinator made.
+    let record = ep
+        .state()
+        .request(&seeded.request_id)
+        .unwrap()
+        .expect("a prepared request record");
+    assert_eq!(record.state, "started", "{record:?}");
+    let staged = ep
+        .request_dir(&seeded.request_id)
+        .join("prepared/workspace-items/source.bundle");
+    let staged_bytes = std::fs::metadata(&staged).unwrap().len();
+    assert!(
+        staged_bytes > workloop_core::executor::MAX_COMMAND_BYTES,
+        "the staged bundle must itself exceed the inline bound: {staged_bytes}"
+    );
+    let refs = git(&rig.source, &["ls-remote", &staged.to_string_lossy()]);
+    assert!(refs.contains(&rig.head), "staged bundle refs: {refs}");
+
+    // The transfer spool is empty again — finalize committed the
+    // manifest and dropped the staging entry.
+    for dir in ["transfers/staging", "transfers/complete"] {
+        let path = ep.state_root.join(dir);
+        assert!(
+            !path.exists() || path.read_dir().unwrap().next().is_none(),
+            "{dir} still holds a transfer residue"
+        );
+    }
+}
+
+/// The verify side of the same class (#658): a produced commit whose
+/// object closure is past the inline `prepare` bound verifies over the
+/// §6 transfer legs — the `verify/...` request identity binds the
+/// derived `col-` collection token — and the pass evidence lands
+/// exactly as the inline path's.
+#[test]
+fn declared_verification_past_the_inline_bound_verifies_chunked() {
+    let mut rig = rig("verify-chunked");
+    commit_oversized_source(&mut rig);
+    let root = tmp_root("verify-chunked-ep");
+    let verifier = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug/taisan-verifier")
+        .to_string_lossy()
+        .into_owned();
+    let ep = endpoint_full(
+        &root,
+        "ep-verify-chunked",
+        endpoint_worker_argv(&WORKER_IMPLS[0]),
+        workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID,
+        Some(VerificationConfig {
+            verifier_argv: vec![verifier],
+            egress_allowlist: vec![],
+            toolchain: None,
+            caches: vec![],
+            dependency_mounts: vec![],
+        }),
+    );
+    let (work_id, execution_id, coding_request_id) = admit_with_verification(
+        &rig.store,
+        "verify-chunked",
+        vec![vec!["/usr/bin/true".into()]],
+        vec![],
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: coding_request_id,
+            })
+        })
+        .unwrap();
+    let mut seeded = Seeded {
+        request_id: String::new(),
+        work_id,
+        execution_id,
+    };
+    seeded.request_id = insert_request(
+        &rig,
+        &seeded,
+        InvocationRole::Coding,
+        json!({}),
+        Some(ep.bound()),
+    );
+    let request_id = seeded.request_id.clone();
+    let (driver, factory) = UnixFactory::up(&[&ep]);
+    let mut layout = handoff_layout(&rig);
+    layout.verification_placement = PlacementTarget::Remote;
+    layout.remote_verification_executor = Some("ep-verify-chunked".into());
+    layout.remote_verify = Some(RemoteVerifyDrive {
+        port: driver.clone() as Arc<dyn workloop_exec::remote_dispatch::RemoteDispatch>,
+        endpoint: ep.bound(),
+        limits: verify_limits(),
+        scratch_root: rig.root.join("io"),
+        profile_id: workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID.into(),
+    });
+    let sup = remote_supervisor(&rig, driver.clone(), layout);
+    drive_remote_until(
+        &rig,
+        &sup,
+        driver.as_ref(),
+        &sweep_env_remote_verify(&rig, "ep-verify-chunked"),
+        &seeded,
+    );
+    assert_eq!(
+        collection_state(&rig.store, &request_id),
+        Some(ExecutorCollectionState::Acknowledged),
+        "the producing run did not collect"
+    );
+    let handoff = rig
+        .store
+        .transact(|tx| {
+            let inv = tx
+                .invocation_for_request(&request_id)?
+                .expect("remote invocation");
+            tx.handoff_for_invocation(&inv.id)
+        })
+        .unwrap()
+        .expect("the producing run left a handoff");
+    for _ in 0..900 {
+        sup.drive_handoffs(&rig.store).unwrap();
+        let done = rig
+            .store
+            .transact(|tx| tx.verification_results(&handoff.artifact_id))
+            .unwrap()
+            .iter()
+            .any(|r| {
+                matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                )
+            });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The verify request's prepare legs crossed the wire as the §6
+    // sequence — declare, the journaled chunks, finalize — never one
+    // inline command, since the produced closure is past the bound.
+    let verify_id = format!("verify/{}", handoff.artifact_id);
+    let sent = factory.sent();
+    let prepares: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Prepare && c.request_id == verify_id)
+        .collect();
+    let phases: Vec<&str> = prepares
+        .iter()
+        .filter_map(|c| c.payload["transfer"]["phase"].as_str())
+        .collect();
+    assert_eq!(phases.first(), Some(&"declare"), "{phases:?}");
+    assert_eq!(phases.last(), Some(&"finalize"), "{phases:?}");
+    assert!(
+        phases[1..phases.len() - 1].iter().all(|p| *p == "chunk"),
+        "chunked verify legs: {phases:?}"
+    );
+    assert!(
+        phases.len() >= 4,
+        "a >1 MiB bundle takes multiple chunk legs: {phases:?}"
+    );
+    // The declared collection is the derived token — `verify/...`
+    // request ids can never seal inside the transfer-id grammar.
+    let declare = prepares
+        .iter()
+        .find(|c| c.payload["transfer"]["phase"] == "declare")
+        .unwrap();
+    assert_eq!(
+        declare.payload["transfer"]["manifest"]["collection_id"]
+            .as_str()
+            .unwrap(),
+        workloop_core::executor::request_collection_id(&verify_id)
+    );
+
+    // The declared items carry past the inline bound — the staged
+    // bodies themselves are already acknowledged-reclaimed by the
+    // time the run settles, so the manifest's declared bytes are the
+    // durable evidence the wire shape proves.
+    let declared: u64 = declare.payload["transfer"]["manifest"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["bytes"].as_u64().unwrap())
+        .sum();
+    assert!(
+        declared > workloop_core::executor::MAX_COMMAND_BYTES,
+        "the verify material must itself exceed the inline bound: {declared}"
+    );
+    let produced = handoff
+        .produced
+        .as_deref()
+        .expect("an acknowledged handoff names its produced commit");
+    let results = rig
+        .store
+        .transact(|tx| tx.verification_results(&handoff.artifact_id))
+        .unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|r| r.result == VerificationOutcome::Pass && r.produced == produced),
+        "no pass evidence on the produced commit {produced}: {results:?}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// #672 Stage B2: the remote verification drive over the REAL unix
+// transport into a REAL bwrap-contained endpoint — mint → prepare →
+// launch_verify → real taisan-verifier under real bubblewrap → collect
+// → recorded evidence. Declared writable paths plus an
+// installation-provisioned dependency mount ride the real negotiation
+// (`verify_writable_paths` capability → required_capabilities).
+// Linux-only; skips where the primitive or binaries are absent.
+// ---------------------------------------------------------------------
+
+/// Seed the durable rows a finished producing run leaves: a Done
+/// invocation plus an acknowledged handoff pinned to remote
+/// verification on `endpoint` — the rows `drive_handoffs` then picks
+/// up without ever running the Worker.
+#[cfg(target_os = "linux")]
+fn seed_remote_verify_handoff(
+    rig: &Rig,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    base: &str,
+    produced: &str,
+    endpoint: &Endpoint,
+) -> ArtifactHandoff {
+    let invocation = Invocation {
+        id: InvocationId("inv-verify".into()),
+        request_id: request_id.into(),
+        execution_id: execution_id.clone(),
+        role: InvocationRole::Coding,
+        state: InvocationState::Done,
+        process_identity: None,
+        required_artifacts: vec![RequiredArtifact {
+            kind: "patch".into(),
+            path: "artifact.json".into(),
+            expected_digest: None,
+        }],
+        evidence_refs: vec![],
+        descendants: vec![],
+    };
+    let handoff = ArtifactHandoff {
+        artifact_id: "inv-verify/patch".into(),
+        invocation_id: invocation.id.clone(),
+        request_id: invocation.request_id.clone(),
+        work_id: work_id.clone(),
+        execution_id: execution_id.clone(),
+        base: base.into(),
+        produced: Some(produced.into()),
+        manifest_digest: Some("ab".repeat(32)),
+        state: HandoffState::Acknowledged,
+        invalid_reason: None,
+        attempt: 0,
+        verification_placement: Some(VerificationPlacement {
+            target: PlacementTarget::Remote,
+            executor: endpoint.endpoint_id().to_string(),
+        }),
+        recorded_seq: 0,
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            })?;
+            let seq = tx.alloc_seq()?;
+            let mut row = handoff.clone();
+            row.recorded_seq = seq;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    handoff
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_contained_verification_runs_declared_mounts_over_the_real_endpoint() {
+    if !Path::new("/usr/bin/bwrap").is_file() {
+        eprintln!("no /usr/bin/bwrap on this host — real-containment verify drive skipped");
+        return;
+    }
+    let verifier =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/taisan-verifier");
+    if !verifier.is_file() {
+        eprintln!("taisan-verifier not built — real-containment verify drive skipped");
+        return;
+    }
+    let rig = rig("verify-wp-remote");
+    let ep_root = tmp_root("verify-wp-remote-ep");
+
+    // The produced tree: dep key file + tracked source — the
+    // endpoint's mount resolution reads this tree as authority.
+    git(&rig.source, &["checkout", "-qb", "pred", "HEAD"]);
+    let dep_key: &[u8] = b"dep-lock-v1\n";
+    std::fs::write(rig.source.join("dep.key"), dep_key).unwrap();
+    std::fs::create_dir_all(rig.source.join("src")).unwrap();
+    std::fs::write(rig.source.join("src/tracked.txt"), b"tracked\n").unwrap();
+    git(&rig.source, &["add", "."]);
+    git(&rig.source, &["commit", "-qm", "produced"]);
+    let produced = git(&rig.source, &["rev-parse", "HEAD"]);
+    git(&rig.source, &["checkout", "-q", "main"]);
+
+    // The installation-provisioned dependency subtree, keyed exactly
+    // like production provisioning: <source_root>/<key sha>/<tree_path>.
+    let prov = ep_root.join("prov");
+    let key_sha = workloop_core::domain::sha256_hex("verify-dep-key", dep_key);
+    std::fs::create_dir_all(prov.join(&key_sha).join("deps")).unwrap();
+    std::fs::write(
+        prov.join(&key_sha).join("deps/marker.txt"),
+        b"dep-present\n",
+    )
+    .unwrap();
+
+    let ep = endpoint_full(
+        &ep_root,
+        "epv",
+        endpoint_worker_argv(&WORKER_IMPLS[0]),
+        workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID,
+        Some(VerificationConfig {
+            verifier_argv: vec![verifier.to_string_lossy().into_owned()],
+            egress_allowlist: vec![],
+            toolchain: None,
+            caches: vec![],
+            dependency_mounts: vec![workloop_executor::config::DependencyMountConfig {
+                tree_path: "deps".into(),
+                key_file: "dep.key".into(),
+                source_root: prov,
+            }],
+        }),
+    );
+
+    // The spec declares one command plus the writable output area —
+    // the declared command reads the dep-mounted marker, writes under
+    // `dist`, and proves the tracked tree is read-only inside the
+    // real sandbox.
+    let (work_id, execution_id, request_id) = admit_with_verification(
+        &rig.store,
+        "verify-wp-remote",
+        vec![vec![
+            "sh".into(),
+            "-c".into(),
+            "test -f deps/marker.txt \
+             && echo produced-output > dist/out.txt \
+             && ! touch src/evil.txt \
+             && ! touch deps/evil.txt \
+             && echo verify-ok"
+                .into(),
+        ]],
+        vec!["dist".into()],
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })
+        })
+        .unwrap();
+    // The verify drive only picks up Done invocations on remote-bound
+    // requests — mint the producing request against the endpoint like
+    // the real placement path, then mark it collected (consumed) so
+    // the seeded handoff stands for its recorded artifact.
+    let seeded = Seeded {
+        request_id: String::new(),
+        work_id: work_id.clone(),
+        execution_id: execution_id.clone(),
+    };
+    let request_id = insert_request(
+        &rig,
+        &seeded,
+        InvocationRole::Coding,
+        json!({}),
+        Some(ep.bound()),
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            // The bound terminal receipt the drive requires before
+            // seeding a remote writer's artifacts: an executor binding
+            // row proves this request ran remote (`remote_bound`).
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: workloop_core::executor::ExecutorBinding::new(
+                    workloop_core::executor::ExecutorBindingFields {
+                        installation_id: "install-a".into(),
+                        endpoint_id: "epv".into(),
+                        endpoint_identity_digest: "e".repeat(64),
+                        bound_incarnation_id: "boot-1".into(),
+                        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+                        capabilities_digest: "c".repeat(64),
+                        launch_config_digest: "d".repeat(64),
+                        request_id: request_id.clone(),
+                        invocation_id: "inv-verify".into(),
+                        request_digest: "r".repeat(64),
+                        deadline_unix_ms: 1_800_000_000_000,
+                        limits: verify_limits(),
+                    },
+                )
+                .unwrap(),
+            })
+        })
+        .unwrap();
+    let handoff = seed_remote_verify_handoff(
+        &rig,
+        &work_id,
+        &execution_id,
+        &request_id,
+        "",
+        &produced,
+        &ep,
+    );
+    git(
+        &rig.source,
+        &[
+            "push",
+            rig.handoff_repo.to_str().unwrap(),
+            &format!("{produced}:{}", handoff::artifact_ref(&handoff.artifact_id)),
+        ],
+    );
+
+    let (driver, _factory) = UnixFactory::up(&[&ep]);
+    let mut layout = handoff_layout(&rig);
+    layout.verification_placement = PlacementTarget::Remote;
+    layout.remote_verification_executor = Some(ep.endpoint_id().to_string());
+    layout.remote_verify = Some(RemoteVerifyDrive {
+        port: driver.clone() as Arc<dyn workloop_exec::remote_dispatch::RemoteDispatch>,
+        endpoint: ep.bound(),
+        limits: verify_limits(),
+        scratch_root: rig.root.join("io"),
+        profile_id: workloop_core::worker::DEFAULT_ISOLATION_PROFILE_ID.into(),
+    });
+    let sup = remote_supervisor(&rig, driver.clone(), layout);
+
+    // Drive to terminal evidence — mint → prepare → launch →
+    // collect → acknowledge across real wire legs, each landing its
+    // own durable advance.
+    for _ in 0..1200 {
+        sup.drive_handoffs(&rig.store).unwrap();
+        let done = rig
+            .store
+            .transact(|tx| tx.verification_results(&handoff.artifact_id))
+            .unwrap()
+            .iter()
+            .any(|r| {
+                matches!(
+                    r.result,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                )
+            });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let results = rig
+        .store
+        .transact(|tx| tx.verification_results(&handoff.artifact_id))
+        .unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|r| r.result == VerificationOutcome::Pass && r.produced == produced),
+        "no pass evidence on the produced commit {produced}: {results:?}"
+    );
+    let runs = rig
+        .store
+        .transact(|tx| tx.verification_runs_for_artifact(&handoff.artifact_id))
+        .unwrap();
+    assert!(
+        runs.iter().all(|r| r.is_terminal()),
+        "verification run left non-terminal: {runs:?}"
+    );
 }

@@ -85,6 +85,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -119,6 +122,7 @@ fn submit(key: &str) -> CommandRequest {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     )
 }
@@ -298,7 +302,7 @@ fn lp_20_equivalent_failure_pauses_at_the_limit() {
     assert_eq!(reset.equivalent_failure_streak, 1);
     assert_eq!(
         reset.equivalent_signature.as_deref(),
-        Some("checks:ci+lint:failure"),
+        Some("checks-json:[\"ci\",\"lint\"]"),
         "a non-equivalent failure resets the streak and the signature"
     );
     // Identical recurring failure (same failing set) reaches the limit.
@@ -334,7 +338,7 @@ fn lp_20_equivalent_failure_pauses_at_the_limit() {
     assert_eq!(usage.equivalent_failure_streak, 2);
     assert_eq!(
         usage.equivalent_signature.as_deref(),
-        Some("checks:ci+lint:failure")
+        Some("checks-json:[\"ci\",\"lint\"]")
     );
     let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
     assert!(
@@ -668,6 +672,9 @@ fn lp_25_persisted_schedule_fires_exactly_once() {
         &req(
             "lp25-manual-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
                 work_id: w2.clone(),
                 expected_work_version: 1,
                 execution_id: e2.clone(),

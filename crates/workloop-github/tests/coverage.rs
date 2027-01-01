@@ -58,6 +58,7 @@ fn remote_pull(id: &str, display: u64, object: &str) -> RemotePull {
         body: String::new(),
         state: PullState::Open,
         merged: false,
+        draft: None,
         mergeable: None,
         mergeable_state: String::new(),
         base_sha: String::new(),
@@ -84,6 +85,9 @@ fn config() -> WorkloopConfig {
         declared_capabilities: BTreeSet::new(),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -98,9 +102,12 @@ fn config() -> WorkloopConfig {
 }
 
 /// The scan enumerates, classifies, and records coverage — and the
-/// durable surface it writes is exactly the arm ledger plus the
-/// coverage rows: no Observations, no intents, nothing that could
-/// stand in for a host write.
+/// durable surface it writes is exactly the arm ledger, the coverage
+/// rows, and one `ChangeHead` observation per emitted uncovered head:
+/// the enumeration's own fresh read recorded as verified evidence so
+/// the dispatch side's target derivation sees the live head the arm
+/// resolves to. No intents, nothing that could stand in for a host
+/// write.
 #[test]
 fn a_scan_arms_uncovered_heads_and_stays_read_only() {
     let store = SqliteStore::in_memory(2).unwrap();
@@ -115,6 +122,7 @@ fn a_scan_arms_uncovered_heads_and_stays_read_only() {
         std::slice::from_ref(&repository),
         &bounds(),
         &mut || NOW,
+        None,
         None,
         &mut |_| Ok(pulls.clone()),
     )
@@ -140,13 +148,23 @@ fn a_scan_arms_uncovered_heads_and_stays_read_only() {
         coverage.iter().all(|c| c.decision.starts_with("arm:")),
         "each uncovered head recorded its arm decision: {coverage:?}"
     );
-    assert!(
-        store
-            .transact(|tx| tx.all_observations())
-            .unwrap()
-            .is_empty(),
-        "the enumeration records no Observation facts"
+    let observations = store.transact(|tx| tx.all_observations()).unwrap();
+    assert_eq!(
+        observations.len(),
+        2,
+        "each emitted head is recorded once as verified evidence: {observations:?}"
     );
+    for pull in &pulls {
+        assert!(
+            observations.iter().any(|o| matches!(
+                &o.fact,
+                workloop_core::observation::ObservationFact::ChangeHead { change, head }
+                    if change == &pull.change && head == &pull.head
+            )),
+            "the enumeration records the head it emitted: {:?}",
+            pull.change
+        );
+    }
 }
 
 /// INV-007: a failed enumeration records nothing — no coverage rows,
@@ -162,6 +180,7 @@ fn a_failed_enumeration_holds_the_repository_and_records_nothing() {
         std::slice::from_ref(&repository),
         &bounds(),
         &mut || NOW,
+        None,
         None,
         &mut |_| {
             Err(StoreError::Internal {
@@ -205,6 +224,7 @@ fn the_repository_bound_defers_and_rotates_the_tail() {
         &bounds,
         &mut || NOW,
         None,
+        None,
         &mut |r| Ok(vec![pull(r, "cr-1", 1, "h-1")]),
     )
     .unwrap();
@@ -221,6 +241,7 @@ fn the_repository_bound_defers_and_rotates_the_tail() {
         &bounds,
         &mut || NOW,
         None,
+        None,
         &mut |r| Ok(vec![pull(r, "cr-1", 1, "h-1")]),
     )
     .unwrap();
@@ -232,6 +253,74 @@ fn the_repository_bound_defers_and_rotates_the_tail() {
             .is_empty(),
         "the deferred repository was serviced on the second pass"
     );
+}
+
+/// #329 review: the enumeration's latency is exempt from the
+/// servicing window — the sub-budget bounds servicing, never a remote
+/// listing, so each listing's latency shifts the servicing deadline
+/// later. A listing that runs past the class deadline but under the
+/// gate slot still classifies its pulls.
+#[test]
+fn a_slow_listing_never_consumes_the_servicing_window() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let pulls = vec![pull(&repository, "cr-1", 1, "h-1")];
+    // The listing lands at NOW+20 — past the class window NOW+15 but
+    // under the gate slot NOW+30.
+    let now = std::cell::Cell::new(NOW);
+    let mut clock = || now.get();
+    let report = reconcile_review_coverage(
+        &store,
+        &config(),
+        std::slice::from_ref(&repository),
+        &bounds(),
+        &mut clock,
+        Some(NOW + 15),
+        Some(NOW + 30),
+        &mut |_| {
+            now.set(NOW + 20);
+            Ok(pulls.clone())
+        },
+    )
+    .unwrap();
+    assert_eq!(report.repositories_scanned, 1);
+    assert_eq!(
+        report.scanned, 1,
+        "the exempted listing cannot starve servicing: {report:?}"
+    );
+    assert!(!report.deadline_cut);
+    assert!(!report.gate_cut);
+    assert!(report.deferred.is_empty());
+}
+
+/// The gate slot still caps the exempted window: a listing that
+/// exhausts the slot cuts the scan — and the cut is named the tick's
+/// own (`gate_cut`), never the class window's.
+#[test]
+fn a_slot_exhausting_listing_reports_the_tick_cut() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let pulls = vec![pull(&repository, "cr-1", 1, "h-1")];
+    let now = std::cell::Cell::new(NOW);
+    let mut clock = || now.get();
+    let report = reconcile_review_coverage(
+        &store,
+        &config(),
+        std::slice::from_ref(&repository),
+        &bounds(),
+        &mut clock,
+        Some(NOW + 15),
+        Some(NOW + 30),
+        &mut |_| {
+            now.set(NOW + 40);
+            Ok(pulls.clone())
+        },
+    )
+    .unwrap();
+    assert_eq!(report.scanned, 0, "the slot had already closed");
+    assert!(!report.deadline_cut, "the class window never bound here");
+    assert!(report.gate_cut, "the slot's own cut is named: {report:?}");
+    assert_eq!(report.deferred, vec!["cr-1".to_string()]);
 }
 
 /// The adapter's coverage pass is an ambient read: before the
@@ -254,6 +343,7 @@ fn the_adapter_scan_runs_ambient_under_the_pass_read_deadline() {
             &store,
             &config,
             &mut || NOW,
+            Some(NOW + 15),
             Some(NOW + 30),
             std::slice::from_ref(&repository),
             &bounds(),

@@ -78,6 +78,30 @@ pub struct BoundEndpoint {
     pub coordinator_credential_ref: String,
     /// Executor protocol versions the installation accepts.
     pub allowed_protocols: Vec<String>,
+    /// The per-request transfer limits this endpoint admits (contract
+    /// §8, #670): sealed into every binding minted under this
+    /// descriptor and carried verbatim by the durable placement record,
+    /// so a bound request replays under the limits it was admitted
+    /// with — a changed configuration binds only requests admitted
+    /// after it. Deserializing a record written before the field
+    /// existed fills the documented defaults those requests already
+    /// ran under.
+    #[serde(default)]
+    pub limits: crate::executor::ExecutorLimits,
+    /// The execution-slot bound this endpoint admits at once (#696,
+    /// contract §4): how many Invocations — Worker and `verify-task/1`
+    /// share the one pool — may run concurrently. The coordinator-side
+    /// capacity probe (`remote_slot_busy`, remote-executor.md §2.3)
+    /// counts possibly-live holders against this bound before minting
+    /// or resending a start. Absent means 1 — the pre-#696
+    /// single-slot semantics every earlier binding ran under — so a
+    /// record minted before the field existed deserializes unchanged.
+    #[serde(default = "default_max_concurrent_invocations")]
+    pub max_concurrent_invocations: u32,
+}
+
+fn default_max_concurrent_invocations() -> u32 {
+    1
 }
 
 /// The validated per-role placement policy `admit_queued_role`

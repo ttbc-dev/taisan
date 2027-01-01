@@ -78,6 +78,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: false,
@@ -112,6 +115,7 @@ fn submit_req(key: &str) -> CommandRequest {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     )
 }
@@ -238,6 +242,7 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, object: &str, source_keys:
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 })
                 .collect(),
         },

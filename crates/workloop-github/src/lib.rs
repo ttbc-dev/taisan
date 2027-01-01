@@ -15,5 +15,6 @@ pub mod gh_cli;
 pub mod gitlab_fixture;
 pub mod gitlab_spike;
 pub mod port;
+pub mod probe;
 pub mod sparse_fixture;
 pub mod writer;

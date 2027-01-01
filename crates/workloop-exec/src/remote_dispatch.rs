@@ -126,11 +126,15 @@ pub struct RemoteDispatchOutcome {
     pub bound_incarnation_id: String,
 }
 
-/// Why a remote dispatch did not commit. The two arms are the
-/// placement failure semantics #379 specifies: `Unavailable` is the
-/// terminal bound verdict for this `request_id`; `Fault` is
-/// coordinator-side infrastructure the next pass resumes from the
-/// durable executor rows under.
+/// Why a remote dispatch did not commit. `Unavailable` and `Fault`
+/// are the placement failure semantics #379 specifies, `Busy` is the
+/// §2.3 transient slot verdict, and `IncarnationDrift` is the #756
+/// dead-incarnation residue reconcile disambiguates: `Unavailable` is
+/// the terminal bound verdict for this `request_id`, `Busy` is the
+/// endpoint's bounded execution slots answering `limit_exceeded`,
+/// `IncarnationDrift` parks the request on reconcile's verdict, and
+/// `Fault` is coordinator-side infrastructure the next pass resumes
+/// from the durable executor rows under.
 #[derive(Debug)]
 pub enum RemoteDispatchError {
     /// The bound endpoint cannot be reached or bound: the session
@@ -140,6 +144,23 @@ pub enum RemoteDispatchError {
     /// started. The caller records a `placement_unavailable` dispatch
     /// refusal — a named Attention, never a local re-dispatch.
     Unavailable { detail: String },
+    /// The endpoint's bounded execution slots answered
+    /// `limit_exceeded` for the recorded start — transient
+    /// backpressure, never a
+    /// refusal: the answer is not sealed on the operation (the
+    /// endpoint stores no receipt for it either), so the request
+    /// stays pending and the next pass replays the same start
+    /// identity. The recorded-but-unanswered start is the request's
+    /// durable claim on the slot.
+    Busy { detail: String },
+    /// The session opened under an incarnation the recorded binding
+    /// does not name — the endpoint restarted since the binding was
+    /// written, so whether the recorded start ran is unproven. The
+    /// dispatch sent nothing; settling or fencing that question is
+    /// reconcile's (#756). The caller parks the request pending —
+    /// consuming it would discard a possibly-live claim, and a Fault
+    /// would abort the consume pass before the reconcile drive runs.
+    IncarnationDrift { detail: String },
     /// Coordinator-side infrastructure (store, filesystem, git)
     /// failed before the verdict was reachable, or the wire answered
     /// `unknown`/`unavailable` — an unproven outcome, never a
@@ -153,6 +174,10 @@ impl std::fmt::Display for RemoteDispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable { detail } => write!(f, "endpoint unavailable: {detail}"),
+            Self::Busy { detail } => write!(f, "endpoint execution slot busy: {detail}"),
+            Self::IncarnationDrift { detail } => {
+                write!(f, "recorded binding incarnation drifted: {detail}")
+            }
             Self::Fault(detail) => write!(f, "remote dispatch fault: {detail}"),
         }
     }

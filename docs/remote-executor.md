@@ -56,7 +56,7 @@ not a weakened remote variant.
 | --- | --- | --- |
 | Worker wire contract `taisan.worker.request/2`, `taisan.worker.report/2`, `taisan.worker.declaration/1`; `argv-v2` transport (`describe`, `run --request <path> --out <dir>`) | [v0.3](v0.3.md#4-executable-request-taisanworkerrequest2) | The remote executor hosts the same argv surface and the same mount contract. The request/report envelopes and their digests are identical on either side of the transport; the executor transport (#374) carries them, it does not redefine them |
 | Request/invocation identity and first-binding rule | [v0.3](v0.3.md#32-identities), [worker protocol](worker-protocol.md#start-observe-stop) | `request_id` `<execution_id>:inv:<sequence>`, `invocation_id`, `request_digest`, and the immutable adapter declaration binding are allocated and recorded coordinator-side before any remote send; the executor never mints, rewrites, or reuses them |
-| Report classes `success`/`negative`/`unavailable`/`failure`/`invalid`/`absent` and closed reason codes | [v0.3](v0.3.md#6-report-taisanworkerreport2) | Ingested identically; a transport fault is not a report class — it surfaces through the executor-operation vocabulary (typed refusal, `unknown`, unreachable) and resolves to `unavailable`/`absent` evidence plus Attention (§4.2), never a clean result |
+| Report classes `success`/`negative`/`unproven`/`unavailable`/`failure`/`invalid`/`absent` and closed reason codes | [v0.3](v0.3.md#6-report-taisanworkerreport2) | Ingested identically; a transport fault is not a report class — it surfaces through the executor-operation vocabulary (typed refusal, `unknown`, unreachable) and resolves to `unavailable`/`absent` evidence plus Attention (§4.2), never a clean result |
 | Artifact handoff: sandboxed export bundle → quarantine import → `refs/taisan/artifacts/<artifact_id>` → `acknowledged` row | [worker protocol](worker-protocol.md#artifact-handoff) | The remote analogue is `collect` + `acknowledge`: produced objects return through quarantined import with the same base-ancestry/exact-commit checks; the durable acknowledgement stays the coordinator store row plus the verified ref, never a remote claim |
 | Supervisor stop proof: durable stop intent, descendant snapshot, identity re-verification, state-not-presence inspection | [worker protocol](worker-protocol.md#process-descendants-and-stop-proof), [decisions](decisions.md) | Remote stop authority follows the same rule: persisted intent plus inspected remote process identities plus executor incarnation evidence. A closed transport session, a missed heartbeat, or an expired lease never proves stop |
 | Verification runner: independent clean worktree of the produced commit, exact argv/commit/environment binding, `Inconclusive` on timeout/signal | [worker protocol](worker-protocol.md#verification-runner), [v0.3 §14.5](v0.3.md#145-verification-toolchain-dependency-setup-and-host-allowlist) | Relocatable to the executor as a supervisor-authorized operation distinct from any Worker Invocation, keeping the same input/result/evidence shapes (#383) |
@@ -96,8 +96,209 @@ a first-class, transport-carried operation.
 The endpoint is static and declared: one configured address plus its
 authentication binding in the installation record. There is no
 discovery, pooling, balancing, or autoscaling. The reference executor
-runs at most one execution slot; capacity admission stays entirely
-coordinator-side.
+runs a bounded set of execution slots — the endpoint-configured
+`max_concurrent_invocations` bound (one when absent) that Worker and
+`verify-task/1` invocations share; capacity admission stays entirely
+coordinator-side. Admission serializes *starts* against the pool:
+while possibly-live peers could still hold every slot the bound
+admits — bound requests with live writers, or remote verification
+runs on it mid-flight — the next start mint defers to a later pass —
+the pending request or run row is untouched, and no `limit_exceeded`
+refusal is recorded. The deferral
+is recorded (`Deferral` on the deferred request's Execution; a
+`slot_busy` deferred marker for a waiting verification run), so the
+capacity surface can always explain the stall. The deferral binds
+only a *first* start mint, though: a request that already carries its
+recorded start resends the same operation id and re-runs the
+endpoint's own admission — spending no new record — so it never
+defers on the probe; two pending peers holding each other's
+possibly-live residue would otherwise deadlock the pool.
+
+A possibly-live peer holds its slot for as long as it stays
+possibly-live: indefinite deferral is the intended fail-closed
+behavior, not a leak — an `UnreceiptedStart`/`UnknownStart`/`Live`
+binding admits no automatic takeover, since an unproven writer may
+still own the endpoint. The settle paths are a stop receipt bound to
+the recorded incarnation proving the writer gone, or operator fencing
+through the named Attention/`remote_fence` flow (§4.3) — never a
+coordinator-side expiry of the recorded binding.
+
+Remote verification shares this bounded execution-slot pool under a
+durable FIFO admission queue (#891, #696): every prepared run carries
+the subject's stable enqueue sequence, and a free slot admits the
+oldest prepared waiter first, so a newer arrival — including a
+continuously producing Work — cannot overtake an older request
+(bounded fairness). The verify drive probes against the
+`max_concurrent_invocations` bound sealed on its run row at mint
+(absent/legacy: 1), never against a reloaded live descriptor. A run
+that already spent a start ordinal is reconciled rather than deferred
+against its own unproven residue: a pending start attempt replays its
+sealed canonical command bytes verbatim under the recorded operation
+id (a pre-field record gets one bounded fresh-ordinal resend), so the
+endpoint re-runs admission on one recorded operation instead of
+accumulating a new unanswered op record each saturated pass; that
+replayed saturation answer still records the `slot_busy` deferral
+marker, and an `unknown` start answer transitions to
+observation-driven reconciliation instead of a blind start loop. At
+the deadline only a run proven never-started — no start ordinal
+spent, or a verified `refused:limit_exceeded` that admitted no
+writer — refuses outright; such a refusal records
+`refused_before_remote_start` and is freed from
+`MAX_VERIFY_ATTEMPTS`; a `prepared` run with any spent or
+unproven start (or an unreadable run detail) joins the same stop
+reconciliation and fence, never a coordinator-side terminal release.
+An `unknown` start proves no writer absent, so it is never released
+without a bound stop proof: the sealed deadline turns it into stop
+reconciliation, and past the deadline plus the reconcile bound the
+coordinator fences further stop/observe mints while keeping the slot
+held fail-closed (the settle paths remain a bound stop proof or
+operator fencing, never coordinator-side expiry). A verified `refused:limit_exceeded` answer
+is transient backpressure and does not hold the slot against peers
+while the run waits its next turn. A handoff-backed live verification
+run with no driveable subject is recovered by orphan recovery: a
+possibly-live writer is stopped only under a bound stop proof, a
+no-writer phase settles `lost`, and every still-open requirement keeps
+a bounded executor-bound `Inconclusive` marker. Adopted-prefix live
+runs are driven by adopted-head verification only while their Work and
+approved spec exist; handoff orphan recovery skips them by design, so
+an adopted live run whose Work or approved spec is missing is neither
+automatically recovered nor fenceable — it stays classified
+`wedge_orphaned_subject` and holds its endpoint slot fail-closed until
+operator disposition only — no automatic dead-incarnation settlement is
+reachable for it. Orphan recovery
+of a `collected` run shares the driven acknowledge bound and settles
+`lost` past it; it also shares the driven unknown-start
+reconciliation: an unproven start is driven through the same
+stop/observe fence while keeping the slot held fail-closed until a
+bound stop proof or operator fencing, never a coordinator-side terminal
+release.
+The capacity surface reports each live request's phase, FIFO queue
+position, queue wait, service time, failure reason and the ordinary
+`normal_slot_wait` / `wedge_orphaned_subject` distinction, with
+durable aggregate queue-wait, service-time and slot-utilization
+measurements. A non-driveable/orphaned subject is classified as a
+wedge, never a FIFO waiter or queue head. A slot-holding wedge still
+occupies the endpoint slot fail-closed until settled or
+operator-dispositioned — its report class is `wedge_orphaned_subject`
+rather than a `normal_slot_wait`, and later driveable waiters still see
+the endpoint slot held fail-closed by it. The stop-reconcile fence applies only after at least
+one `request_stop` operation and a following `observe` attempt were
+minted: a live run first observed after the bound (downtime or orphan
+discovery) still asks a healthy endpoint to stop once, and if that
+answer is `stop_requested` or `unknown` a later Observe can still
+collect the bound proof before any fence. A recorded terminal result is
+reused only when its collected evidence binds the same revision,
+verification argv, environment declaration and proof contract; fresh
+evidence under the current sealed environment supersedes a stale
+terminal row whose old declaration or proof binding no longer matches
+(keeping conflicting-terminal contest and valid-binding finality
+intact). A stale terminal row rejected by that reuse check is never
+left as the newest accepted proof: refusal/loss/deferral/orphan marker
+paths, attempt exhaustion, early refusal/mint faults, and a replacement
+run still live or wedged all supersede it through the same guarded write
+transaction while a valid terminal row and a sticky contest stay final.
+Legacy pre-pin local Pass/Fail rows (same argv/produced, terminal
+non-marker, no remote run at all or the exact local hygiene digest)
+stay settled under the #506 preservation contract on every such
+guarded path, not only the drive scan.
+
+Should endpoint-side contention still answer a start
+`refused:limit_exceeded`, that answer is transient backpressure,
+never the operation's verdict: it is sealed on neither ledger. The
+endpoint keeps the operation recorded-but-unanswered and the request
+`prepared` (its staged credential's retention is unchanged), so a
+replay of the same start identity re-runs admission instead of
+replaying a busy answer — a `prepared` record proves the start effect
+never ran, since start intent commits before spawn. The coordinator
+likewise declines to attach the answer: the start operation stays
+unreceipted, the request stays pending, and — on bound-request
+dispatch — each later pass resends the recorded command until the
+slot admits it or some other verdict lands. Rows sealed before this
+rule can still carry the busy answer; a resend of such a command
+strips the stored receipt first, so the record reads unanswered
+through the re-admission window. Because rows replayed by a build
+predating the strip can already hide a spawn under the old refusal, a
+stored busy receipt is never proof for peers either — the slot probe
+reads it possibly-live until a fresh sealed verdict lands, and a
+pending start bound to a dead incarnation is disambiguated by
+reconcile resending the recorded command under the live session: a
+fresh `refused:incarnation_mismatch`/`known_not_started` — reachable
+only by a record that never passed `prepared` — settles the binding,
+while `started`/`unknown` and any refusal that cannot prove the start
+never ran fence it instead of settling on a resendable receipt. The
+same narrowing applies wherever a dead-incarnation pending start's
+sealed refusal is read — including one the ordinary replay loop just
+sealed: only the never-started verdict settles, and an ambiguous
+refusal such as `request_identity_mismatch` (durable stop intent
+answers before the process record is consulted) fences as
+`incarnation_changed`. The ambiguity itself is
+incarnation-independent: durable stop intent answers
+`request_identity_mismatch` before the process record is consulted
+under a live session too, so the coordinator classifies every sealed
+refusal outside the never-started whitelist
+(`incarnation_mismatch`, `input_invalid`, `capability_missing`,
+`configuration_mismatch`, `known_not_started`) as `UnknownStart` —
+possibly-live — under *every* session. Such a verdict never settles
+the binding and never resolves the writer as a launch refusal; the
+observe/stop drives own the question while the recorded incarnation
+lives, and the changed-incarnation fence answers it once it is dead.
+`conflicting_replay` reads possibly-live too — its own
+`LedgerConflict` class — since ledger disagreement never proves the
+writer never ran: the endpoint's replay fence makes the writer
+question unanswerable, so the binding holds its slot until the
+`conflicting_replay` fence lands.
+A settled pending start's request is then
+consumed by its dispatch pass as `request.placement_unavailable` —
+the verdict proves the recorded binding can never dispatch it again —
+while a fenced binding's pending request parks without dispatching:
+the named Attention owns the resolution. And because the consume pass
+runs before the reconcile drive, a pending request whose recorded
+binding's incarnation no longer answers — but which is neither fenced
+nor proven never-started yet — parks the same way: the driver answers
+the drift as a typed parking outcome rather than a fault that would
+abort the pass before reconcile could settle or fence the binding.
+
+Unreceipted-start residue whose request can never be re-driven —
+consumed without an Invocation, or orphaned from its request or
+placement row — is closed by the sweep rather than left holding the
+endpoint slot: under the live incarnation the stop drive mints
+`request_stop`, and a `prepared` endpoint record plus that durable
+stop intent is honest never-started proof — start intent commits
+before spawn, so no writer can exist — which the endpoint answers as
+`stopped` with a `never_started`-manner proof; the binding then
+settles and the slot frees. A possibly-live orphan the drive can
+never reach fences `unanswerable` instead of being skipped, since
+the slot probe reads it as a same-endpoint candidate either way —
+and a `conflicting_replay` residue keeps its own fence class, since
+ledger disagreement is not a never-started proof. The close runs the
+driven path's semantics on the durable record alone: a bound stop
+proof is adopted, a sealed never-started verdict reports
+`LaunchRefused` to an unresolved Invocation, a durable fence is
+re-reported rather than settled over, and one orphan's ledger
+corruption fences `record_corrupt` or defers instead of aborting the
+sweep.
+
+A *sealed* start receipt is therefore final for that request by
+construction: the durable operation ledger admits exactly one `start`
+command per request, and a non-transient answer replays byte-for-byte
+— the transient `limit_exceeded` answer is the strip-and-resend case
+above, never such a receipt. That resend rule applies to both bound
+dispatch and the remote-verification drive: `mint_and_issue` in
+`crates/workloop-exec/src/remote_verify.rs` seals the pending start's
+canonical command bytes on the run detail before sending, and every
+later pass replays those exact bytes under the same operation id
+until `started` or a terminal verdict lands. A spent
+`limit_exceeded` attempt is recorded on the run detail without ever
+sealing a verdict, the `slot_busy` deferral marker stands while it
+waits, and the pass deadline bounds the wait for the slot. Only the
+execution-slot scope (`limit_scope: "execution_slots"`, or the
+absent member from a pre-#696 endpoint) is transient; any other
+`limit_exceeded` scope is a durable verdict that replays verbatim.
+A verification start refusal that cannot prove the start never ran
+— a foreign-scope `limit_exceeded`, `conflicting_replay`, or an
+ambiguous identity refusal — is never terminal: the run moves to
+observation-driven reconciliation and holds its slot fail-closed
+until a bound stop proof lands or the deadline fence applies.
 
 ### 2.2 Two independent pluggability axes
 
@@ -234,7 +435,7 @@ every conforming transport must provide the same semantics.
 | `observe` | poll remote state | Returns remote process evidence, bounded progress, and receipt identities for the recorded Invocation. Silence is `unknown`, not `dead`; reconciliation after reboot reports both the bound and responding incarnation |
 | `request_stop` | stop one Invocation | Persisted remote stop intent, bounded SIGTERM/grace/SIGKILL escalation, inspected remote stop proof covering the descendant snapshot and the executor incarnation. A closed session or expired heartbeat is never stop evidence |
 | `collect` | retrieve outputs | Bounded, digest-verified retrieval of the report, retained log, and — for producing roles — the produced object closure through quarantine, with base-ancestry and exact-commit checks before coordinator import |
-| `acknowledge` | confirm durable receipt | The executor retains remote WIP/output until the acknowledgement command is durable. If that command never arrives, it retains the bodies. If the command commits but its response is lost, it may clean up under retention policy and replays its durable tombstone without recollection |
+| `acknowledge` | confirm durable receipt | Remote WIP/output leaves through two bounded exits: acknowledgement-driven cleanup, for which the executor retains it until the acknowledgement command is durable and commits its tombstone before removal; or bounded retention (#667) — past the collection record's own timestamp plus the endpoint's retention bound, the deadline sweep reclaims the staged bodies without a tombstone, and a late acknowledgement still commits its durable tombstone and answers `acknowledged`. If the command commits but its response is lost, it may clean up under retention policy and replays its durable tombstone without recollection |
 
 ### 4.1 Input and artifact transfer
 
@@ -283,11 +484,18 @@ every conforming transport must provide the same semantics.
   idempotent and produces no duplicate artifacts; acknowledgement of
   an Invocation whose collection never completed is refused rather
   than recorded.
-- The executor durably records an acknowledgement before it removes any
-  remote body. If the acknowledgement command never arrives, the executor
-  retains the body. If the acknowledgement commits but its response is lost,
-  the executor may clean up under retention policy and replays the stored
-  acknowledgement tombstone without requiring recollection.
+- Remote bodies leave only through two bounded exits, both durable on the
+  endpoint's own records: acknowledgement-driven cleanup, for which the
+  executor durably records the acknowledgement tombstone before it removes
+  any remote body; or bounded retention when the acknowledgement command
+  never arrives (#667) — past the collection record's `collected_at` plus
+  the retention bound on the endpoint's own clock, the deadline sweep
+  reclaims the staged bodies without fabricating a tombstone, the request
+  record stays `collected`, and a late acknowledgement still commits its
+  durable tombstone and answers `acknowledged`. If the acknowledgement
+  commits but its response is lost, the executor may clean up under
+  retention policy and replays the stored acknowledgement tombstone
+  without requiring recollection.
 - Coordinator-side availability states are unchanged: a remote body
   that cannot be collected within the artifact-recovery bound resolves
   to `unavailable`/`absent` evidence with its reason — never to a

@@ -93,6 +93,8 @@ fn populate(db: &Path) {
         provenance: WorkProvenance::Lane,
         created_seq: 0,
         change_binding: None,
+        terminal_intent: None,
+        terminal_intent_seq: None,
     };
     let spec = SpecSnapshot {
         work_id: work.id.clone(),
@@ -102,8 +104,10 @@ fn populate(db: &Path) {
             sources: vec![],
             constraints: vec!["no network".into()],
             verification_argv: vec![vec!["cargo".into(), "test".into()]],
+            verification_writable_paths: None,
             required_checks: vec![],
             lanes: LanePolicy::default(),
+            invariant_set: None,
         },
         digest: "d".repeat(64),
         approved_by: Actor {
@@ -119,6 +123,7 @@ fn populate(db: &Path) {
         state: ExecutionState::Running,
         waiting_reason: None,
         desired_action: None,
+        stop_cause: None,
         terminal_code: None,
         pause_reason: None,
         repair_prerequisites: vec![],
@@ -144,7 +149,10 @@ fn populate(db: &Path) {
         recovery_deadline_unix_seconds: None,
         uncertain_since_unix_seconds: None,
         paused_since_unix_seconds: None,
+        paused_seconds_total: 0,
         next_role: None,
+        resume_note: None,
+        paused_waiting_reason: None,
     };
     let effects = vec![
         Effect::InsertWork {
@@ -159,6 +167,7 @@ fn populate(db: &Path) {
         },
         Effect::InsertRequest {
             request: InvocationRequest {
+                resume_note: None,
                 placement: None,
                 request_id: "req-c1".into(),
                 work_id: work.id.clone(),
@@ -230,6 +239,7 @@ fn populate(db: &Path) {
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             }],
         },
         Effect::InsertRoundJudgment {
@@ -249,6 +259,7 @@ fn populate(db: &Path) {
         },
         Effect::InsertRequest {
             request: InvocationRequest {
+                resume_note: None,
                 placement: None,
                 request_id: "req-f1".into(),
                 work_id: work.id.clone(),
@@ -577,6 +588,25 @@ fn help_documents_the_supported_protocol() {
     assert!(text.contains("rui-evidence/1"), "{text}");
 }
 
+#[test]
+fn resume_help_documents_the_note_flag() {
+    let output = Command::new(bin())
+        .args(["resume", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    // The full doc comment, not a truncated first line: clap reads `///`
+    // lines only — a `//` continuation truncates the help mid-sentence.
+    assert!(text.contains("--note"), "{text}");
+    assert!(text.contains("one-shot"), "{text}");
+    assert!(text.contains("2048"), "{text}");
+    // The override disposition's flags are documented the same way
+    // (#772): the operator can see the pairing rule from `--help`.
+    assert!(text.contains("--override-invariant"), "{text}");
+    assert!(text.contains("--rationale"), "{text}");
+}
+
 // --- sanitized/shared export profiles and leak regression ---------------
 
 const PLAN_MARKER: &str = "PLAN-ONLY-MARKER-2f8c4d1a-SECRET";
@@ -607,8 +637,10 @@ fn append_plan_artifact(db: &Path) -> (String, String) {
             }],
             constraints: vec![PLAN_MARKER.into()],
             verification_argv: vec![],
+            verification_writable_paths: None,
             required_checks: vec![],
             lanes: LanePolicy::default(),
+            invariant_set: None,
         },
         digest: "d".repeat(64),
         approved_by: Actor {
@@ -652,6 +684,8 @@ fn append_plan_artifact(db: &Path) -> (String, String) {
         provenance: WorkProvenance::Lane,
         created_seq: 0,
         change_binding: None,
+        terminal_intent: None,
+        terminal_intent_seq: None,
     };
     store
         .append_event(

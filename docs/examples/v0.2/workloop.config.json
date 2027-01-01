@@ -2,7 +2,7 @@
   "actor_id": "actor-<installation>",
   "actor_kind": "human",
   "host_instance": "github.com",
-  "repository": "123456789",
+  "repository": "owner/reference-repository",
   "adapter": "github",
   "contract_version": 1,
   "capabilities": [
@@ -17,7 +17,6 @@
     "checks_read",
     "review_findings_read",
     "review_feedback",
-    "inline_comment",
     "thread_reply",
     "thread_resolve",
     "issue_read",

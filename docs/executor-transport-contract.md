@@ -115,7 +115,21 @@ Capabilities describe observable contract support, such as bounded object
 transfer, process control, read-only workspace enforcement, and supported
 resource limits. A capability declaration is not evidence that enforcement
 works. The reference environment and contract fixtures must verify the
-declared behavior.
+declared behavior. An optional wire extension an operation uses only when
+advertised — such as `chunked_collect`, the §6 collect-direction transfer —
+is never extended silently to an endpoint that did not declare it; the
+undeclared endpoint sees only the operation's closed inline form.
+
+`verify_writable_paths` (#672) is the verification-direction instance of
+that rule: an endpoint declares it in `hello` only when `[verification]` is
+configured *and* the bound profile carries a sandbox primitive — fresh
+per-command writable scratch bound over declared in-workspace paths is a
+containment mechanism, so a hygiene-only endpoint never claims it. A
+`verify-task/1` whose `environment.writable_paths` is non-empty travels as
+a required capability: an endpoint that did not declare it refuses at
+prepare with `capability_missing`, never running the recorded read-only
+plan silently. A task that declares no writable paths places no such
+requirement.
 
 ## 4. Wire envelope and replay rules
 
@@ -188,12 +202,71 @@ The executor also keeps one start slot keyed by installation, request, and
 Invocation. A second start ID for that Invocation returns the recorded start
 state or a conflict. It never creates another process. Start and stop intents
 serialize on that slot. Once stop intent is durable, a delayed start is
-refused. The coordinator retains operation IDs and receipts for as long as the
+refused.
+
+Separately, the endpoint admits a bounded pool of execution slots sized by
+its configured `max_concurrent_invocations` (absent: 1): the count of request
+records holding a live state — `started`, or `live_unknown` holding only
+durable start intent — across every incarnation. A start arriving while the
+pool is full is refused `limit_exceeded` with `limit_scope` naming the bound
+— `execution_slots`. That answer is the single exception to receipt
+durability: it is transient slot backpressure, not the operation's verdict,
+so neither side stores it — the operation stays recorded-but-
+unanswered, the request stays `prepared` with its staged credential, and a
+replay of the identical command re-runs admission (a `prepared` record proves
+the start effect never ran, since start intent commits before spawn). A busy
+answer from a build predating `limit_scope` carries no member and classifies
+the same way; a `refused`/`limit_exceeded` carrying any other `limit_scope`
+is a different bound's verdict and stores as the operation's answer like any
+other refused verdict. A
+coordinator row sealed before this rule may still hold the busy answer, and a
+resend of such a command strips the stored receipt durably before the wire
+send, so the operation reads unanswered through the re-admission window. But a
+row replayed by a build predating the strip can already carry the stale shape
+— a spawn committed before its `started` answer was lost, masked by the old
+refusal — so a stored busy receipt is never read as proof: occupancy and
+settlement wait for a fresh sealed verdict, which the owning dispatch or the
+reconcile sweep's resend produces. The coordinator retains operation IDs and
+receipts for as long as the
 Invocation or an unresolved recovery decision can refer to them. The executor
 retains operation receipts and acknowledgement tombstones as durable metadata
 for the lifetime of their installation records. It retains WIP and body data
 until durable collection acknowledgement and the executor retention policy
 permit cleanup.
+
+### 4.1 Execution-slot admission decision table (#696)
+
+The occupancy column is the coordinator probe's fail-closed reading over
+recorded state; the endpoint's own admission derives occupancy from its
+durable request-record state across every incarnation — a strict
+refinement in the same fail-closed direction (the two readings are named
+per row where they differ). A read that cannot prove the state
+(corrupt/unreadable binding, run detail, or ops) fails closed on both
+sides.
+
+| Durable Invocation / start state | Occupies an execution slot | Next admission decision |
+| --- | --- | --- |
+| `bound` / `prepared` with no recorded start (or a verified `refused:limit_exceeded` scoped to `execution_slots`) | No | Admit when counted holders < `max_concurrent_invocations`; otherwise refuse `refused`/`limit_exceeded`/`limit_scope: "execution_slots"`, keep the request `prepared` with its staged credential and the operation unanswered |
+| `unknown` start, or a `live_unknown` durable start intent | Yes | Count as one holder under any incarnation; replay of the same start identity returns the recorded state and never spawns a second process |
+| `prepared` with an unreceipted start operation (recorded-but-unanswered) | Coordinator probe: yes (conservative). Endpoint admission: no — start intent commits before spawn, so no process can exist | The coordinator defers the mint; the endpoint re-runs admission on the replay (the transient saturation shape) and answers the slot-scoped `limit_exceeded` while the pool stays full |
+| `refused` naming `limit_scope` other than `execution_slots` | Yes, fail closed (durable verdict that cannot prove the start never ran) | Store and replay the receipt verbatim; never strip, supersede, or re-admit; the coordinator probe counts it possibly-live and a dead-incarnation resend fences it as an ambiguous refusal |
+| `refused` other proof (`known_not_started`, `incarnation_mismatch`, `input_invalid`, `capability_missing`, `configuration_mismatch`) | No (writer proven never started) | Report durable never-started verdict; no slot freed by an unproven refusal |
+| `refused:conflicting_replay` (ledger disagreement) | Yes (fail closed until fenced) | Fence as `conflicting_replay`; never settle or re-admit |
+| `started` / `stopping` without a bound stop receipt | Yes | Hold the slot until a `stopped` receipt bound to the recorded incarnation proves the writer gone |
+| Proven stop (`stopped` receipt bound to the incarnation, or `never_started` proof) | No | Free exactly that holder's slot; leave sibling Invocations untouched |
+| Corrupt / unreadable state or detail | Fail closed (busy/refuse) | No start admitted over an unproven writer |
+
+Fault cases derived from the table and their covering tests:
+
+| Fault case | Covering contract tests |
+| --- | --- |
+| Unknown launch outcome (`live_unknown`) still counts | `an_unproven_start_holds_its_slot_under_the_bound`, `a_second_start_after_an_unknown_outcome_stays_unknown` (endpoint contract) |
+| Restart with a live or unproven Invocation | `a_restart_counts_the_prior_incarnations_live_record`, `a_live_record_bound_to_a_dead_incarnation_releases_the_slot_at_expiry` |
+| Duplicate/replayed start, at-most-once spawn | `identical_replay_returns_the_stored_receipt_bytes`, `a_delayed_start_after_stop_intent_is_refused_not_replayed`, `a_foreign_scope_refusal_replays_its_sealed_verdict`, `concurrent_starts_cannot_exceed_the_configured_limit` |
+| Slot reuse after proven stop | `a_proven_stop_frees_one_slot_under_the_bound`, `a_proven_stop_advances_the_record_and_frees_the_slot` |
+| Saturation wait, expiry/cancellation while waiting, replay across restart | `a_saturated_bounded_endpoint_still_defers_the_queued_request`, `a_saturated_bounded_endpoint_parks_the_verify_run`, `a_pending_start_replays_verbatim`, `a_recorded_start_bypasses_the_slot_probe`, `prepared_spent_start_deadline_reconciles_and_fences_while_holding_slot`, `a_deadline_with_a_spent_start_reconciles_stop_without_release` |
+| Mixed-version scope-less busy answer and foreign scope | `ensure_started_replays_a_foreign_scope_refusal_verbatim`, `ensure_started_replays_an_unreceipted_start`, `a_dead_incarnation_pending_start_foreign_scope_refusal_fences` |
+| Per-Invocation isolation and cleanup under overlapping launches | `two_invocations_share_the_endpoint_under_a_configured_limit`, `a_worker_and_a_verify_run_share_the_slot_pool`, `overlapping_invocations_keep_isolated_resources_and_cleanup` |
 
 Read-only observation requests also carry durable operation IDs. Replaying an
 observation ID returns its recorded observation. A later observation uses a
@@ -245,7 +318,7 @@ not expose JSON values or transport errors to Core.
 | `start` | Start at most one process tree for the bound request. Persist start intent and process identity before returning `started`. | `started`, `known_not_started`, `unknown`, `refused` |
 | `observe` | Return recorded process facts, latest bounded progress sequence, and receipt identities for the same Invocation. It may query a prior bound incarnation after reconnect or reboot. | `running`, `exited`, `stopped`, `unknown`, `unavailable` |
 | `request_stop` | Persist stop intent, snapshot descendants, signal the recorded process tree, apply the bound grace period and escalation, then inspect process state. | `stop_requested`, `stopped`, `unknown`, `unavailable` |
-| `collect` | After stop proof, transfer the bounded report and log. For producing roles, also transfer the handoff manifest and required object closure into coordinator quarantine. Bind every item to the request and Invocation. | `collected`, `pending`, `incomplete`, `invalid`, `unknown`, `unavailable` |
+| `collect` | After stop proof, transfer the bounded report and log. For producing roles, also transfer the handoff manifest and required object closure into coordinator quarantine. Bind every item to the request and Invocation. On an endpoint declaring `chunked_collect`, a `transfer` member runs the §6 collect-direction pull: `declare` commits the durable collection and names the manifest its retained bodies serve, `chunk` serves one bounded slice per op, and `finalize` seals the collection once the reported manifest re-derives byte-identically. | `collected`, `pending`, `incomplete`, `invalid`, `unknown`, `unavailable` |
 | `acknowledge` | Confirm that the coordinator durably stored the validated collection. Release executor retention only for the matching collection digest and Invocation. | `acknowledged`, `conflict`, `refused`, `unknown` |
 
 `known_not_started` is valid only when durable executor state proves no process
@@ -269,6 +342,71 @@ may replay a durable stop proof or completed collection receipt from the
 bound incarnation. It may not create a new start or infer process exit from
 reboot.
 
+A `stopped` proof's `manner` names how the terminal state was proven:
+`signaled`, `exit`, `never_started`, or `swept`. `never_started` applies
+when durable stop intent lands on a `prepared` record — start intent
+commits before spawn (identity before effect), so such a record can never
+have produced a process; the proof carries no leader or snapshot
+identities, binds the record's incarnation like every `stopped` answer,
+and advances the record to `stopped`. Both `request_stop` and `observe`
+return it for that shape, so a coordinator driving residue to its verdict
+closes the reservation the `prepared` record held (#756). `swept` is the
+incarnation-settlement sweep's close of a `live_unknown`/`started` record
+whose spawn outcome never durably landed: the bound incarnation is dead
+and a complete custody enumeration — every launch signature the record
+could have exec'd, the request's directory tree, and the sandbox
+workspace root when the launch could have run contained — finds no
+process attributable to it — honest that no writer exists, never that
+the spawn never ran (#758, §8).
+
+Executor operation receipts for a worker task may carry a bounded
+`lifecycle` member (`taisan.invocation.lifecycle/1`, #888): the durable
+endpoint-held record of identity, process identity, start time, role,
+lifecycle phase, last meaningful progress, explicit exit/signal/timeout
+evidence, interruption class (including executor restart), report/log
+presence, artifact custody, and collection/recovery state. It is incremental
+and survives worker crash, report-write interruption, collection failure, and
+executor reboot; the endpoint retains it as metadata after body reclamation.
+The coordinator validates every bounded schema field and binds the embedded
+request/invocation/execution/work/role/task-kind/bound-incarnation and
+observer endpoint/incarnation identity to the receipt, request, and bound
+invocation identity before persisting it as durable observation evidence (an
+Invocation row exists after dispatch commits consume; pending dispatch
+receipts still bind to the executor binding's recorded invocation identity);
+an identical snapshot replays as a duplicate. Every receipt path that carries a valid worker
+lifecycle snapshot persists it, including dispatch inline and chunked prepare
+receipts (and start receipts before the consume commit), chunked collect
+transfer leg receipts (declare, chunk, and finalize), acknowledge receipts, and
+non-adopted different-incarnation observe probes. Dispatch commits the consumed Invocation independently
+of lifecycle persistence, so a duplicate snapshot already recorded by reconcile
+(or any diagnostic lifecycle persistence failure) never faults the dispatch,
+reconcile receipt handling, stop-proof adoption, collection, or acknowledgement:
+a failed lifecycle insert degrades to missing evidence. The coordinator records
+later receipt snapshots when available, and a durable stop proof is terminal
+lifecycle authority: observe/stop/finalize/restart replay paths repair
+nonterminal lifecycle evidence from the proof before any restart observation
+marks the request interrupted. While the worker runs, each output member is
+recorded at its first observed state and final exit settles the inventory;
+leader exit with surviving recorded descendants is not final exit and leaves
+absence and artifact custody open, while a later present handoff repairs a
+prior missing custody state once. Worker-controlled out metadata churn does not
+advance the snapshot or grow receipt-derived observations; a running
+observation landing during stop escalation or after settlement never regresses
+the recorded phase, an acknowledged collection's recorded identity and digest
+are settled evidence that a late retention reclamation never overwrites, and a
+transition back to running clears stale
+start-outcome or prior-exit termination evidence to the pending state while
+retaining earlier milestones in bounded history. Deadline enforcement preserves an earlier ExecutorRestart
+interruption class while recording explicit timeout evidence and the
+DeadlineEnforced milestone, so the restart class survives settlement. Lifecycle attachment is omitted if it would push an
+otherwise valid operation result over `MAX_RECEIPT_BYTES`, preserving the
+original receipt verdict. Collected
+object-bundle evidence binds only the
+executor-owned request-directory bundle when the collection item set carries
+it, never a worker-planted `out/objects.bundle`. The member is diagnostic only — it never authorizes collection, replaces a stop
+proof, binds an artifact, or changes recovery budgets, and omission or
+malformation never changes a receipt's verdict.
+
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the
 executor inspects the recorded descendant set. It returns `stopped` with a
@@ -276,7 +414,21 @@ stop-proof receipt only when that set is gone. If `request_stop` first returns
 `stop_requested`, the coordinator later issues a new `observe` operation to
 obtain the final stop proof. Replaying the stop operation returns its original
 receipt and does not change its result. `collect` names the stop-proof receipt
-that authorizes output collection.
+that authorizes output collection; the authorizing receipt is the one recorded
+on the operation the proof names as its proving operation. The operation that
+first answers `stopped` for a proof no operation produced — the settlement
+sweep's `swept`/`never_started` carry no proving operation — binds itself as
+that operation when it answers, whether it answered through dispatch or
+through the replay of an operation whose receipt was lost. The durable proof
+is the commit point for the terminal record state: the record's advance to
+`stopped` and the release of its staged grants only follow the proof commit,
+so a lost proof write leaves the record in its provable state for the next
+pass rather than freeing the slot without terminal evidence. The `stopped`
+answer itself is held to the same rule: it is produced only when the durable
+proof is committed and bound to a proving operation — a prove or binding
+write that cannot land answers `unknown`/`unavailable` and leaves the record
+provable, because a stored `stopped` receipt replays byte-for-byte and a
+`stopped` answer over uncommitted evidence could never authorize collection.
 
 Cancellation remains a Core decision. Core records cancellation before it
 sends `request_stop`. If no start was authorized, Core refuses later starts
@@ -308,6 +460,43 @@ the Worker only after the full request digest and object closure validate. A
 the same operation resumes that transfer. The final `prepared` or `collected`
 receipt is immutable and replays byte-for-byte.
 
+`transfer_id` and `collection_id` are bounded wire tokens in the request-safe
+identifier grammar — a `verify/<artifact_id>[/<attempt>]` request id, carrying
+`/`, is not one. A request's bound collection token is the request id itself
+when it is already a valid token, else the deterministic derived token
+`col-<sha256_hex("taisan.executor.collection-id.v1", request_id)[..16]>`, which
+both peers compute from the request id alone; the input and output transfer
+sessions declare `tr-in-`/`tr-out-` over that bound token. In the input
+direction the coordinator is the sender, and a manifest naming any collection
+other than the bound token is `request_identity_mismatch`, the same refusal as
+a foreign request id. The durable output collection the endpoint commits —
+served inline or over the chunked pull — always carries the derived
+`col-<digest>` token, even when the request id is itself a valid token; in the
+collect direction a leg naming a foreign transfer or collection is
+`conflicting_replay`/`invalid`, and an acknowledgement mismatching the durable
+identity is `acknowledgement_conflict`.
+
+The same machinery carries the collect direction when the endpoint declares
+`chunked_collect`. The endpoint is the sender and its retained collection
+bodies are authoritative: a `collect` op whose `transfer.phase` is `declare`
+runs the same gather the bare op runs, commits the durable collection
+record, and answers `pending` carrying the declared manifest (the required
+`next_offset` member is 0 — nothing is served yet). The
+coordinator then issues `collect` ops with `phase` `chunk` naming
+`transfer_id`, `collection_id`, `item_id`, `offset`, and `bytes`; each is a
+request the endpoint may answer with fewer bytes than asked, served as a
+`pending` receipt carrying the chunk header, its `data_b64` body, and a
+`next_offset` naming the served slice's end, and the
+coordinator applies it through the same journaled store the input direction
+uses — its own declared manifest bound under the output limits, digest-
+verified per chunk and per item. A final `finalize` op seals the collection
+once the manifest the coordinator reports re-derives byte-identically from
+the durable record; its `collected` receipt carries the verbatim item
+descriptors without bodies. A collection whose bounded items exceed the
+inline delivery budget is `incomplete` only on the bare path — a coordinator
+without the pull never mints a `transfer` member, so an endpoint that does
+not declare the capability sees no behavior change.
+
 For a producing Invocation, the Worker writes `handoff.json` beside
 `report.json` in a fresh out directory assigned to that Invocation. The
 manifest is outside the workspace and produced commit. It binds
@@ -316,7 +505,15 @@ the request's declared workspace outputs. The coordinator verifies the
 manifest and objects in quarantine. The descriptor set must cover every
 `required_artifacts` entry. An omitted required output is `Missing`. The
 coordinator derives expected artifact digests from files in the exact verified
-produced commit. A Worker digest is a claim. A mismatch against the commit or
+produced commit — with one exception: the reserved `artifact.json`
+manifest slot is declared evidence that never enters the produced commit
+(#788); the Worker writes its bytes as the whitelisted out member
+`out/artifact.json`, the descriptor's `bytes` and `claimed_sha256` bind that
+collected member's body, and a produced commit that still carries a
+manifest-shaped slot alongside the member is refused `Unfulfillable`. A
+collection without the member resolves the slot from the produced-commit
+blob so a tree produced under the earlier contract still verifies. A Worker
+digest is a claim. A mismatch against the evidence or
 a request-pinned `expected_digest` is `Corrupt`. The coordinator rejects a
 foreign or stale identity, malformed or oversized manifest, unsafe path,
 missing object, or invalid closure. `required_artifacts` and
@@ -336,8 +533,10 @@ the entry count is capped by the Invocation's `max_item_count`. A path is a
 UTF-8 slash-separated relative path. The coordinator rejects an empty path,
 an absolute path, a backslash, NUL, an empty component, `.` or `..` component,
 a duplicate path, a symlink, or a path outside the exact required-artifact
-set. The descriptor's `bytes` must equal the size in the produced commit.
-The coordinator computes the content digest from that commit and compares it
+set. The descriptor's `bytes` must equal the evidence body size — the
+produced-commit blob, or for the reserved `artifact.json` slot the
+collected `artifact` member's body.
+The coordinator computes the content digest from that evidence and compares it
 with the Worker claim and any request-pinned expected digest.
 
 ```json
@@ -361,16 +560,21 @@ with the Worker claim and any request-pinned expected digest.
 The collection digest covers sorted entries with `item_id`, byte count,
 content digest, and source object identity. It uses the
 `taisan.executor.collection.v1\0` domain tag. It covers the report, log,
-`handoff.json`, object closure, and any supervisor-issued verification
+`handoff.json`, `checkpoint.json`, the `artifact.json` declared-evidence
+member, object closure, and any supervisor-issued verification
 evidence required by the request. It excludes transport frame boundaries and
 temporary staging paths.
 
 Remote out-directory contents have an explicit whitelist. `report.json`,
 `runtime.log`, and `checkpoint.json` keep their v0.3 meanings. Remote
 `handoff.json` is an additional transfer-metadata member. It is not a Worker
-report, required workspace artifact, or evidence of durable collection. The
+report, required workspace artifact, or evidence of durable collection.
+`artifact.json` is a declared-evidence member carrying the bound manifest
+bytes the `artifact.json` descriptor names — the produced commit never
+carries them (#788). The
 local v0.3 out-directory whitelist remains unchanged. Retention treats
-`handoff.json` as part of the remote Invocation out-directory unit.
+`handoff.json` and `artifact.json` as part of the remote Invocation
+out-directory unit.
 
 Remote verification evidence is a separate supervisor-authorized collection
 item, never a Worker claim. It binds `verification_id`, `artifact_id`, the
@@ -399,7 +603,8 @@ the same six operations — never an Invocation. Its `request_id` and
   "argv": [["cargo", "test"]],
   "environment": {
     "profile_id": "<approved isolation profile id>",
-    "egress_hosts": ["<sorted lowercase hostnames>"]
+    "egress_hosts": ["<sorted lowercase hostnames>"],
+    "writable_paths": ["dist"]
   },
   "bounds": {
     "per_command_timeout_ms": 300000,
@@ -407,6 +612,18 @@ the same six operations — never an Invocation. Its `request_id` and
   }
 }
 ```
+
+`environment.writable_paths` (#672) is optional — absent means no
+declaration, and a task minted before the member existed carries none.
+When present it names the spec's declared writable output areas:
+normalized relative in-tree paths (≤8 entries, ≤512 bytes each, no
+duplicates or ancestor/descendant nesting, no `.git`) over which each
+command's contained sandbox binds a fresh supervisor-created directory.
+The tracked tree stays read-only; an uncontained launch that receives a
+non-empty declaration refuses `writable_paths_uncontained`. Dependency
+mounts are never submission-derived: the endpoint resolves them from its
+own `[verification].dependency_mounts` installation configuration, so the
+task carries no mount member at all.
 
 The task's `verification_id` must equal the wire `request_id`; the
 `source.bundle` workspace item carries the produced commit's object closure
@@ -432,7 +649,16 @@ the `verification.json` collection item, a
     "enforcement": "contained|hygiene",
     "egress_hosts": ["<enforced host set>"],
     "toolchain_digest": "<64 lowercase hex or null>",
-    "cache_digests": ["<64 lowercase hex>"]
+    "cache_digests": ["<64 lowercase hex>"],
+    "writable_paths": ["<writable path actually bound>"],
+    "dependency_mounts": [
+      {
+        "tree_path": "<in-tree mount destination>",
+        "key_file": "<in-tree file whose digest selected the provision>",
+        "key_sha256": "<64 lowercase hex>",
+        "content_digest": "<64 lowercase hex>"
+      }
+    ]
   },
   "environment_digest": "<64 lowercase hex>",
   "status": "complete|interrupted|refused",
@@ -441,7 +667,7 @@ the `verification.json` collection item, a
     {
       "argv_digest": "<64 lowercase hex>",
       "argv": ["cargo", "test"],
-      "outcome": "pass|fail|inconclusive",
+      "outcome": "pass|fail|inconclusive|insufficient|infrastructure_error|unavailable",
       "detail": "<bounded detail>",
       "exit_code": 0,
       "signal": null,
@@ -463,14 +689,66 @@ identity, artifact, produced commit, command set, or declared environment
 is invalid at both collection and coordinator record — it never downgrades
 to a weaker claim.
 
+The report's `writable_paths` (#672) must equal the task's declared
+`environment.writable_paths` exactly — the collector compares declared
+against reported set, and a drifted, dropped, or fabricated member makes
+the evidence invalid rather than a weaker verdict. `dependency_mounts`
+(#672) reports the mount set the endpoint's own
+`[verification].dependency_mounts` configuration resolved for the run —
+each entry recording the applied `tree_path`, the `key_file` that
+selected it, the key's SHA-256, and the mounted subtree's measured
+`content_digest` — and is bound into the evidence under
+`environment_digest` like every other reported member. Both members are
+absent-on-empty, mirroring the task's declaration rule.
+
+Per-command `outcome` is a closed set of six values. `pass` and `fail`
+are verdicts the command's own exit code earned. `insufficient` and
+`infrastructure_error` are the typed exit-code contract classes (#854:
+exit 2 and exit 3 of a command whose declared argv opted in via the
+exact reserved leading element `taisan-verify-exit-contract=v1`):
+non-verdicts — never a violation and never proof — which the
+collector records under the parsed resolved `environment_digest` (never
+the operational marker) and which hold no finality over their binding
+(a post-repair re-verification's verdict supersedes them). The opt-in element is stripped before any
+execution wrapping on the endpoint, while the declared argv (marker
+included) stays verbatim in the task, the argv and command-set digests,
+and the recorded evidence; a marker with no following command is a
+`verify_task.invalid` refusal, and an argv without the exact leading
+marker keeps the legacy mapping (exit 0 → `pass`, any nonzero → `fail`).
+`inconclusive` is a run
+that started but yielded no verdict — a timeout, a signal kill, a missing
+exit code, or an exit outside the declared contract. `unavailable` names an *operational* failure on the endpoint:
+the machinery could not run the command at all — a spawn failure, a typed
+pre-launch refusal, or a relay-reported infrastructure fault — and its
+`detail` names the operational class (`spawn: …`, `relay: …`, the typed
+refusal). The distinction is load-bearing: `unavailable` is honest
+non-evidence, never a legitimate `fail`, and the coordinator records it
+under the typed operational marker (never the run's real environment
+digest) so the lifecycle classifies the slot `Unavailable` rather than
+`Unproven`. It is also asymmetric-safe: a forged `unavailable` can only
+downgrade a slot, never fabricate a proof. Mixed-version behaviour is
+fail-closed in both directions — an older collector parses the same
+format version with the narrower outcome set and refuses an `unavailable`
+body (or the #854 tokens) with a typed `verify_result.invalid` error (the run is
+refused, never silently accepted, and no sibling verdict is fabricated);
+a newer collector accepts every outcome an older endpoint emits. The
+`unavailable` vocabulary took effect in Stage C (#602) and the typed
+classes in #854; peers are
+expected to run matching versions, and the mismatch surface is the
+bounded, operator-visible typed refusal — the same failure class as any
+other wire-contract divergence.
+
 The collected body is bounded by `MAX_VERIFY_RESULT_BYTES` (1 MiB) and the
 endpoint's verifier bounds its own write to that limit: the negotiated
 `output_cap` bounds each command's *capture*, not the collected body, so
-the retained `output_tail` windows share the slack the tail-less members
-leave — each command keeps the largest trailing window its equal share of
-the declared command set's budget buys, measured on the canonical wire
-rendering. `output_bytes` stays the honest total and `output_digest`
-covers the retained window, so a trimmed tail is recorded, never silent.
+the retained `output_tail` excerpts share the slack the tail-less members
+leave — each command keeps a bounded failure-identity list (TAP `not ok`
+lines, a nonzero `# fail` summary, and lint/compiler diagnostics scanned
+from a bounded prefix of the log: no larger than the negotiated
+`output_cap` and at most 8 MiB, under a wall-clock bound)
+ahead of the largest trailing window its equal share of the declared
+command set's budget buys, measured on the canonical wire rendering. `output_bytes` stays the honest total and `output_digest`
+covers the retained excerpt, so a trimmed tail is recorded, never silent.
 A body whose members alone exceed the bound yields a `refused` verdict
 with the results withheld — bounded, parseable evidence either way, never
 an oversized collection member that fails at collect time.
@@ -480,7 +758,13 @@ and verified handoff ref before it sends `acknowledge`. For report-only roles,
 the coordinator durably stores the validated report and required logs before
 it acknowledges the collection. The executor retains the workspace, out
 directory, staged bodies, and receipts until an `acknowledge` operation
-matches the coordinator's durable collection ID and digest. A lost
+matches the coordinator's durable collection ID and digest — or until the
+collection record's own `collected_at` plus the endpoint's bounded
+retention has passed on the endpoint's clock, where the deadline sweep
+reclaims the staged bodies without an acknowledgement tombstone (#667):
+the request record stays `collected`, and a late `acknowledge` still
+digests against the durable collection identity, commits its tombstone,
+and answers `acknowledged`. A lost
 acknowledgement response does not require another collection. The executor
 keeps a small acknowledgement tombstone and replays the same receipt after
 body cleanup. If the endpoint restarts, it accepts a first acknowledgement
@@ -548,6 +832,38 @@ the launch configuration digest. A missing, zero, negative, or unsupported
 required limit refuses preparation. Installation defaults must be finite and
 versioned; later config edits do not change a bound request.
 
+The installation's versioned limits resolve per endpoint: the installation
+record's `placement.endpoint.limits` carries `max_input_bytes`,
+`max_output_bytes`, `max_item_count`, and `operation_timeout_ms`, each
+optional and each required to be nonzero when present; an absent field — and
+a placement binding recorded before the field existed — resolves to the
+documented defaults, so an existing installation's bound never changes
+implicitly. The bound endpoint descriptor carries the resolved limits into
+every placement binding it mints, and the remote-verification drive resolves
+the same descriptor — one limits path for both drives, so a verify request
+never runs under bounds an Invocation to the same endpoint would refuse.
+
+The endpoint applies the limits at the earliest boundary that knows the
+input is final: before a prepare commits its request record, a request whose
+staged input bytes plus its declared `max_output_bytes` exceed the
+endpoint's storage bound is refused `limit_exceeded` on both the inline and
+the chunked-transfer prepare path — a request whose declared output bound
+cannot fit beside its own input refuses at prepare, never after the run it
+would have paid for. The check is a per-request admission bound, not a disk
+reservation or a concurrency guarantee, and it never weakens the existing
+storage bound. An over-bound collection refusal is durable before its
+bodies are reclaimed: the endpoint's tombstone lands ahead of `out/`
+removal and retains bounded diagnostic identity (request and Invocation
+ids, the over-bound member, measured bytes against the applied bound, and
+the worker-*claimed* produced/base commits where the manifest parsed —
+claims, never verified artifact identity), so a later collect or pull
+`declare` replays the same `limit_exceeded` verdict across restarts. A
+refusal durably sealed for `limit_exceeded` alone is permanent under the
+request's sealed binding; the coordinator settles it `failed`
+(`collection_limit_exceeded`) under the normal terminal path rather than
+parking the Execution for operator repair — recovery is a bound change
+plus a formal retry, which mints a new request carrying the new limits.
+
 The executor command carries the absolute deadline, coordinator send time, and
 remaining runtime measured against the coordinator's monotonic clock. These
 are executor transport fields. They do not change the Worker request body.
@@ -572,6 +888,53 @@ new incarnation cannot adopt the old request, clear its reservation, or fence
 the old process by declaration alone. Recovery uses the normal Core path and
 a new request identity only after the old writer is proven stopped and
 unresolved effects satisfy their existing release guards.
+
+The endpoint runs a settlement sweep on boot and periodically (#758): a
+request record whose `bound_incarnation_id` differs from the serving
+incarnation is re-evaluated for custody, because a dead-incarnation residue
+can otherwise hold an execution slot without expiry. The sweep
+settles only provable shapes to a durable `stopped` proof the coordinator's
+terminal path adopts: a `prepared` record is provably never-started (start
+intent commits before spawn, so none ever ran, and the binding can never
+launch — its incarnation is dead and no new incarnation may adopt it); a
+recorded leader and identity set inspected gone is proven terminated; a
+`live_unknown`/`started` record with no process record is proven terminated
+only by a complete empty custody enumeration that has *stood* for the
+bounded spawn-to-visible window — the same bound the coordinator's
+unresolved-launch resolution imposes. The bound's anchor is durable: the
+first pass every custody scan completes empty commits a `sweep_observed`
+marker in the request directory, and `swept` requires that marker's age
+to exceed the window with the current pass again empty — never a single
+instantaneous snapshot. The window must outlast the fork-exec gap, which
+is anchored on observation rather than on the start-intent write because
+the pre-spawn sequence between intent and spawn is itself unbounded —
+intent age alone cannot prove the spawn outlived the gap (a writer still
+inside it — argv not yet installed, cwd still the service's — could
+otherwise produce the empty table that reads as absence). The custody
+evidence is likewise the bound incarnation's: the start-intent commit
+carries every argv shape *its* launch could have exec'd plus whether its
+profile could have run contained, because a later incarnation's
+`worker_argv`/`profile`/`verification` may differ — evidence rebuilt
+from serving configuration would sign a launch that never ran while
+missing the one that did. So the empty enumeration requires: no process
+matching any committed signature (a writer that left its launch
+directory still carries its argv), no unexplained occupant of the
+request's directory tree, and no occupant under the sandbox workspace
+root when the bound launch could have run contained (a contained
+worker's cwd spells `/workspace`, never the host dir). A record whose
+start intent predates the committed-evidence fields cannot prove
+unrecorded custody and keeps the slot. A live recorded
+leader keeps the slot until its recorded deadline enforces, and an
+occupant, a signature match, an inconclusive inspection, or an incomplete
+enumeration stays fail-closed — the sweep never releases on pid-absence,
+elapsed time, or incarnation identity alone. A replayed `start` for a
+settled dead-incarnation record answers the manner-appropriate verdict:
+`never_started` earns `refused:incarnation_mismatch` — the only answer
+the coordinator may adopt as never-started proof — while every other
+manner names a writer that ran or may have, so the record answers
+`unknown` naming `incarnation_mismatch` and the follow-on probe adopts
+the durable stop proof as the terminal verdict; `observe` and
+`request_stop` replay the durable proof.
 
 ## 9. Refusal and failure vocabulary
 

@@ -18,7 +18,10 @@ use workloop_core::observation::{
     Observation, ObservationFact, ReadRevision, ReadSubject, RefRelation,
 };
 use workloop_core::store::{HostAction, HostActionIntent, Store, StoreError};
-use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
+use workloop_core::work::{
+    IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+    reviewer_actor_mismatch_reason,
+};
 
 use crate::credential::bind_credential;
 use crate::fixture::{
@@ -58,7 +61,9 @@ pub struct SparseHost {
     next_number: BTreeMap<String, u64>,
     /// `object` → parent object: the remote's recorded commit ancestry,
     /// used to classify an observed ref against the produced revision
-    /// on a read-back (`Equal`/`Ancestor`/`Diverged`).
+    /// on a read-back (`Equal`/`Ancestor`/`Diverged`). Test-declared
+    /// fact — racer-move controls record edges; a guarded ref write
+    /// never implies one.
     parents: BTreeMap<String, String>,
     /// Remote mutations a racing actor lands after each successful
     /// adapter write, before the read-back — the write/read gap a real
@@ -498,7 +503,7 @@ impl SparseHost {
                     Err(error) => {
                         report.credential_blocked.push(CredentialBlock {
                             action_id,
-                            code: error.code(),
+                            code: error.blocked_code(intent.role),
                         });
                         continue;
                     }
@@ -534,15 +539,17 @@ impl SparseHost {
                 ObservedEffect::Present { actor, fact } => {
                     // The remote's attribution authenticates the
                     // receipt: an effect the remote credits to another
-                    // actor is recorded `unknown{actor_mismatch}` by
-                    // the durable ingest path, never `applied`. That
-                    // verdict is non-terminal, so the intent stays
-                    // outstanding — re-observing the identical
-                    // attribution and fact already on the record adds
-                    // nothing.
+                    // actor is recorded `unknown{<lane mismatch>}` by
+                    // the durable ingest path — `actor_mismatch`, or
+                    // `reviewer_actor_mismatch` on the review lanes —
+                    // never `applied`. That verdict is non-terminal,
+                    // so the intent stays outstanding — re-observing
+                    // the identical attribution and fact already on
+                    // the record adds nothing.
                     let already_recorded = matches!(
                         &intent.status,
-                        HostActionStatus::Unknown { reason } if reason == "actor_mismatch"
+                        HostActionStatus::Unknown { reason }
+                            if reason == reviewer_actor_mismatch_reason(&intent)
                     ) && intent.authenticated_actor.as_ref() == Some(&actor)
                         && intent.effects.len() == 1
                         && intent.effects[0] == *fact;
@@ -562,6 +569,38 @@ impl SparseHost {
                     // possibly never attempted, so absence is not
                     // evidence of failure.
                     if let HostActionStatus::Unknown { .. } = intent.status {
+                        // The reconciliation's fresh read lands before
+                        // the settle — a receipt-driven re-issue guards
+                        // on the observed position, never the record's
+                        // older one (#455).
+                        if let HostAction::PushRef { branch, .. } = &intent.action {
+                            let state = match self
+                                .branches
+                                .get(&(intent.repository.to_string(), branch.clone()))
+                            {
+                                Some(head) => BranchState::At {
+                                    revision: CommitRevision::new(intent.repository.clone(), head)
+                                        .map_err(|detail| StoreError::Internal { detail })?,
+                                },
+                                None => BranchState::Absent,
+                            };
+                            self.emit(
+                                store,
+                                config,
+                                Observation {
+                                    delivery: None,
+                                    subject_work_id: Some(intent.work_id.clone()),
+                                    subject_execution_id: execution_id.clone(),
+                                    fact: ObservationFact::BranchState {
+                                        repository: intent.repository.clone(),
+                                        branch: branch.clone(),
+                                        state,
+                                    },
+                                    observed_unix_seconds: now_unix_seconds,
+                                },
+                                now_unix_seconds,
+                            )?;
+                        }
                         self.emit(
                             store,
                             config,
@@ -916,6 +955,32 @@ impl SparseHost {
             // keeps its own record — a fault in one effect never
             // rewrites the receipts of the others.
             if let Some(reason) = self.forced_failures.remove(intent.action.name()) {
+                // A refused push surfaces the remote's position before
+                // the receipt — the same order the bridge reports it,
+                // so a receipt-driven re-issue derives its guard from
+                // the observed remote (#455).
+                if let HostAction::PushRef { branch, .. } = &intent.action {
+                    let state = match self
+                        .branches
+                        .get(&(intent.repository.to_string(), branch.clone()))
+                    {
+                        Some(head) => BranchState::At {
+                            revision: CommitRevision::new(intent.repository.clone(), head)
+                                .map_err(|detail| StoreError::Internal { detail })?,
+                        },
+                        None => BranchState::Absent,
+                    };
+                    self.emit(
+                        store,
+                        config,
+                        obs(ObservationFact::BranchState {
+                            repository: intent.repository.clone(),
+                            branch: branch.clone(),
+                            state,
+                        }),
+                        now,
+                    )?;
+                }
                 self.emit(
                     store,
                     config,
@@ -930,13 +995,24 @@ impl SparseHost {
             }
         }
 
+        // The attempt mark commits before the remote mutation — the
+        // same admission gate `FixtureGithub` and the production
+        // adapter run (#576). A fault past this point leaves
+        // `unknown`, never a `pending` intent a terminal decision could
+        // retire while its write may have landed; a `pending` intent
+        // under a terminal Execution is tombstoned instead.
+        if gate_intent_write(store, &work_id, &intent.action_id, true)? == IntentWriteGate::Resolve
+        {
+            return Ok(());
+        }
+
         match &intent.action {
             HostAction::PushRef {
                 branch,
                 produced,
                 expected_prior,
             } => {
-                // The same fast-forward guard the main fixture models:
+                // The same guarded move the main fixture models:
                 // a moved remote ref refuses the write.
                 let key = (intent.repository.to_string(), branch.clone());
                 let actual = self.branches.get(&key).cloned();
@@ -984,9 +1060,11 @@ impl SparseHost {
                     (intent.repository.to_string(), branch.clone()),
                     authenticated.clone(),
                 );
-                if let Some(prior) = &actual {
-                    self.parents.insert(produced.object.clone(), prior.clone());
-                }
+                // The write moves the ref only — it never records
+                // `produced → prior` ancestry: under the lease-only
+                // policy the produced head need not descend, so
+                // recorded ancestry stays test-declared fact, never
+                // implied by the push.
                 self.bump(&ReadSubject::Head {
                     repository: intent.repository.clone(),
                     branch: branch.clone(),
@@ -1123,6 +1201,9 @@ impl SparseHost {
             }
             HostAction::PostComment { .. } => {
                 unsupported(self, "post_comment")?;
+            }
+            HostAction::UpsertComment { .. } => {
+                unsupported(self, "upsert_comment")?;
             }
             HostAction::PublishReviewFeedback { .. } => {
                 unsupported(self, "publish_review_feedback")?;

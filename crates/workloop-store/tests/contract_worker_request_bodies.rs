@@ -54,6 +54,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -81,6 +84,7 @@ fn submit(key: &str) -> CommandRequest {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     }
 }
@@ -122,6 +126,7 @@ fn seeded_request(store: &SqliteStore, key: &str) -> String {
         store,
         &[Effect::InsertRequest {
             request: InvocationRequest {
+                resume_note: None,
                 placement: None,
                 request_id: request_id.clone(),
                 work_id,
@@ -515,7 +520,7 @@ fn a_v10_store_gains_the_request_bodies_table() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 25, "the upgrade lands on the current format");
+    assert_eq!(version, 47, "the upgrade lands on the current format");
     // The pre-upgrade request row survives and the new table accepts
     // its body on the upgraded file.
     assert!(
@@ -800,7 +805,7 @@ fn a_v11_store_gains_the_occurrence_summary_column() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 25, "the upgrade lands on the current format");
+    assert_eq!(version, 47, "the upgrade lands on the current format");
     // The occurrences read the column the upgrade restored — it would
     // have failed `no such column: summary` before the bump.
     assert!(

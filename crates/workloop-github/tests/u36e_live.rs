@@ -125,6 +125,9 @@ fn live_config(env: &LiveEnv) -> WorkloopConfig {
             .collect(),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -163,6 +166,7 @@ fn submit(store: &SqliteStore, env: &LiveEnv, key: &str) -> (WorkId, ExecutionId
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -622,7 +626,7 @@ fn live_lost_response_reconciles_by_marker() {
     // `find_comment` hit proves presence, never uniqueness.
     let found = adapter
         .client_mut()
-        .find_comment(&live_repo(&env), &change.change_request, &marker)
+        .find_comment(&live_repo(&env), &change.change_request, &marker, None)
         .unwrap()
         .expect("the posted comment reconciles");
     let envelope = format!("<!-- {marker} -->");
@@ -632,12 +636,7 @@ fn live_lost_response_reconciles_by_marker() {
         .unwrap();
     let marker_count = comments
         .iter()
-        .filter(|comment| {
-            comment
-                .get("body")
-                .and_then(|body| body.as_str())
-                .is_some_and(|body| body.contains(&envelope))
-        })
+        .filter(|comment| comment.body.contains(&envelope))
         .count();
     assert_eq!(
         marker_count, 1,

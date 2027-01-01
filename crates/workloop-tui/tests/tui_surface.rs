@@ -126,6 +126,9 @@ fn config() -> WorkloopConfig {
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: workloop_core::domain::AllowedEffects {
             workspace_write: true,
             host_write: true,
@@ -146,6 +149,7 @@ fn submit_work(store: &SqliteStore) -> WorkId {
             sources: vec![],
             constraints: vec![],
             verification_argv: vec![],
+            verification_writable_paths: vec![],
         },
     };
     let decision = work::handle_command(store, &config(), &req, NOW).unwrap();
@@ -260,6 +264,7 @@ fn seal_review(
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 })
                 .collect(),
         },
@@ -558,6 +563,7 @@ fn capacity_refusal_frame_names_no_recorded_command_id() {
         sources: vec![],
         constraints: vec![],
         verification_argv: vec![],
+        verification_writable_paths: vec![],
     });
     let decision = work::handle_command(&store, &config(), &req, NOW).unwrap();
     let CommandDecision::Rejected {
@@ -603,6 +609,7 @@ fn capacity_refusal_frame_names_no_recorded_command_id() {
         current_version: None,
         evidence: vec![],
         committed_at: 0,
+        transient: false,
     };
     let frame = render::decision_frame(&durable);
     assert!(frame.contains("rejected cmd-recorded"), "frame: {frame}");

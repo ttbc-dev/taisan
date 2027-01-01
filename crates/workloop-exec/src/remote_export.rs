@@ -39,6 +39,11 @@ pub const REQUEST_PATH: &str = "request.json";
 pub const SOURCE_ITEM: &str = "source-bundle";
 /// `source.bundle` at the transfer root.
 pub const SOURCE_PATH: &str = "source.bundle";
+/// The runtime-credential provider contract — an inline prepare
+/// carries it as an extra `provider` item outside the manifest; a
+/// chunked transfer folds it in so the same bytes verify under the
+/// same digest rules.
+pub const PROVIDER_ITEM: &str = "provider-config";
 /// The ref prefix the staging repository names exported commits
 /// under; the bundle carries these names so the executor can fetch
 /// them and re-verify each tip byte-for-byte.
@@ -334,11 +339,16 @@ fn closure_commits(request: &WorkerRequestV2) -> Result<(Vec<ClosureCommit>, Str
 }
 
 /// Client-side `-c` config every export git invocation carries.
-/// `uploadpack.allowAnySHA1InWant` propagates to a locally-spawned
-/// upload-pack through `GIT_CONFIG_PARAMETERS`, granting the same
-/// fetch-by-raw-sha capability the workspace path's git environment
-/// grants — a commit no advertised ref names still imports under
-/// transports that negotiate through upload-pack.
+/// `uploadpack.allowAnySHA1InWant` is the declared fetch-by-raw-sha
+/// capability every by-sha site carries — the same contract the
+/// workspace path's git environment declares. git strips `-c`-scope
+/// config (`GIT_CONFIG_PARAMETERS`) from a locally-spawned
+/// upload-pack's environment, so the declaration takes effect only
+/// where the serving side still reads it — the source repository's
+/// own config, file-path env config — while the negotiated protocol
+/// v2 serves a commit no advertised ref names regardless; a
+/// transport that applies none of these refuses the want, surfacing
+/// as a typed invalid-source error.
 const GIT_CONFIG: &[&str] = &[
     "core.hooksPath=/dev/null",
     "credential.helper=",

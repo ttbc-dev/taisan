@@ -4,7 +4,8 @@ Status: reference implementation of #377, the Linux-side executor endpoint
 of the transport contract in
 [executor transport contract](executor-transport-contract.md) and the
 boundary in [remote executor boundary](remote-executor.md). It is one
-static endpoint: one configured coordinator, one execution slot, no
+static endpoint: one configured coordinator, one bounded execution-slot
+pool (`max_concurrent_invocations`, one slot by default), no
 provisioning, no multi-tenancy, no deployment tooling.
 
 The implementation lives in `crates/workloop-executor` and adds exactly
@@ -15,7 +16,7 @@ one executable, `taisan-executor`. Every other surface is reused from
 
 | Component | Kind | Why it exists |
 | --- | --- | --- |
-| `taisan-executor serve` | foreground/durable helper executable (new) | Holds the incarnation identity, the durable state root, the one execution slot, and the supervisor calls. These must outlive any one transport session; a library cannot own them. |
+| `taisan-executor serve` | foreground/durable helper executable (new) | Holds the incarnation identity, the durable state root, the bounded execution-slot pool, and the supervisor calls. These must outlive any one transport session; a library cannot own them. |
 | `taisan-executor connect` | stdio↔socket bridge in the same executable | The restricted-SSH forced-command shape: the remote command reads a bounded frame from stdin, hands it to the durable service over the unix socket, and writes the framed receipt to stdout. It holds no state, so one executable covers both roles. |
 | `ExecutorService` (`service.rs`) | library server | hello plus the six fixed operations, replay fences, one-start slot, incarnation fencing. |
 | `RemoteExecutor` (`adapter.rs`) | coordinator-side transport adapter | Session mutual authentication, hello binding check, framed command send, sealed receipt verification. It never emits a shell string. |
@@ -150,7 +151,11 @@ content-addressed items under `prepared/`. The request body must be
 well-formed JSON; item digests use the executor's content tag so a
 tampered body is refused before staging.
 
-`start` enforces the one-start slot and the single execution slot,
+`start` enforces the one-start slot and the bounded execution-slot
+pool — the `max_concurrent_invocations` count of live request records
+one endpoint admits across Worker and `verify-task/1` invocations
+(#696); a saturated pool answers `refused`/`limit_exceeded` carrying
+`limit_scope: "execution_slots"` —
 runs negative preflight (`containment::gate`), probes the Worker's v2
 `describe` declaration and checks the pinned binding (adapter,
 adapter version, runtime version, capability digest), builds the mount
@@ -251,7 +256,29 @@ submission's command argv is never a mount declaration: an
 absolute-path element that exists on the host refuses a contained
 launch `input_invalid` — a submitted spelling cannot name a host file
 into the command sandbox — and the plan's extra binds stay
-coordinator-derived (the egress relay executable) only. `collect`
+coordinator-derived (the egress relay executable) only.
+
+A task's `environment.writable_paths` (#672) declares the writable
+output areas each command's contained sandbox binds a fresh
+supervisor-created directory over — the tracked tree itself stays
+read-only. The declaration is negotiated through the
+`verify_writable_paths` capability, declared in `hello` only when
+`[verification]` is configured *and* the profile carries a sandbox
+primitive: a task carrying a non-empty declaration that arrives at an
+endpoint which never claimed the capability refuses at prepare with
+`capability_missing`, and a non-empty declaration under a
+hygiene-enforcement launch refuses `writable_paths_uncontained` —
+never a silent read-only run. Dependency mounts are
+installation-owned, not submission-derived: each
+`[[verification.dependency_mounts]]` entry names an in-tree
+`tree_path`, a `key_file` whose workspace content digest selects the
+provisioned subtree, and the installation's `source_root`; the
+endpoint resolves `<source_root>/<sha256("verify-dep-key:"+key
+bytes)>/<tree_path>` and binds it read-only, leaving a missing
+provision simply unmounted. The verifier's environment report echoes
+the bound writable set and the resolved mount identities, and the
+collector's declared-vs-reported comparison turns a drifted
+environment into invalid evidence. `collect`
 requires `verification.json`, parses it under its own digests and the
 `MAX_VERIFY_RESULT_BYTES` bound the verifier itself produces to, and
 re-binds it to the sealed task — identity, artifact,
@@ -277,6 +304,14 @@ max_clock_offset_ms  = 30000
 max_one_way_delay_ms = 2000
 max_state_bytes      = 268435456
 
+# Optional (#696): how many request records may hold live execution
+# slots at once — Worker and `verify-task/1` invocations share the one
+# pool, and every live record counts under any incarnation. Absent
+# binds 1 (the pre-#696 single-slot semantics); 0 refuses at load.
+# Raise only when the endpoint's containment profile can isolate
+# concurrent Workers from each other.
+# max_concurrent_invocations = 1
+
 # Optional: the worker model-API egress allowlist (contract §7, #562).
 # A launch's declared `model_api_hosts` must be a subset — an unlisted
 # host refuses the request at prepare. Sorted, lowercase, deduplicated;
@@ -293,7 +328,38 @@ verifier_argv      = ["/usr/local/bin/taisan-verifier"]
 egress_allowlist   = ["api.example.com"]     # sorted, lowercase; [] = no egress
 # toolchain        = "/opt/toolchains/verify-1"  # pre-provisioned, bound read-only
 # caches           = ["/var/cache/verify"]        # pre-provisioned, bound read-only
+
+# Optional (#672): endpoint-owned read-only dependency mounts. Each
+# entry binds `<source_root>/<sha256("verify-dep-key:"+key_file bytes)>/
+# <tree_path>` at `tree_path` inside the verify workspace when the task's
+# workspace carries a matching key_file; a missing provision is left
+# unmounted. At most 8 entries; tree_path/key_file follow the
+# writable-path grammar, source_root must be absolute and not a symlink,
+# and tree_paths must not nest.
+# [[verification.dependency_mounts]]
+# tree_path   = "node_modules"
+# key_file    = "package-lock.json"
+# source_root = "/var/cache/taisan-verify-deps"
+# With `[verification]` configured and a contained profile, hello also
+# declares `verify_writable_paths`, admitting task-level
+# `environment.writable_paths` declarations.
 ```
+
+**Mixed-version order for #672 members.** The environment report echoes
+`writable_paths` only when the task declared them — a negotiated member.
+`dependency_mounts` is not negotiated: an endpoint with mounts configured
+reports them whenever they resolve, and a pre-#672 coordinator parses the
+report under `deny_unknown_fields` and refuses the whole collected body —
+fail-closed, but every verification to that coordinator degrades until it
+upgrades. Apply in this order: (1) upgrade the coordinator to a build that
+understands `writable_paths`/`dependency_mounts`; (2) deploy the new
+endpoint binary; (3) only then add `[[verification.dependency_mounts]]`
+and provision `source_root`. A coordinator that predates #672 paired with
+a mount-configured endpoint is a safe but degraded pairing — evidence
+refuses instead of recording a weaker claim. Task-level
+`environment.writable_paths` has no such cliff: the declaration itself
+carries the `verify_writable_paths` requirement, so an undeclared
+endpoint refuses at prepare before any run exists.
 
 The credential files hold the directional bootstrap secrets (≤4096
 bytes each). Bootstrap is trusted setup; the Worker never sees the
@@ -306,7 +372,7 @@ host-management authority.
 table (`ScriptedProcessControl`) and a `UnixStream` session pair — no
 live remote host, per the milestone's fixture rule. Covered: the full
 lifecycle over one session, byte-for-byte replay, conflicting replay,
-durable stop-intent fencing, the single execution slot, reconnect
+durable stop-intent fencing, the bounded execution-slot pool, reconnect
 recovery, restart/incarnation change (typed `unknown`, preserved
 stop proofs), capability and identity refusals, collect/acknowledge
 authorization, session-credential rejection, credential delivery,

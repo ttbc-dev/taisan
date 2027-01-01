@@ -18,6 +18,7 @@ use workloop_core::observation::*;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
 use workloop_github::adapter::GitHubAdapter;
+use workloop_github::api::{GitHubApi, RemoteIssueComment};
 use workloop_github::fixture::FixtureGithub;
 use workloop_github::gitlab_fixture::GitlabFixture;
 use workloop_github::sparse_fixture::SparseHost;
@@ -72,6 +73,9 @@ trait OutboxHost {
     /// typed read so scoped-identity assertions need no string format.
     fn remote_head(&self, repository: &RepositoryRef, branch: &str) -> Option<String>;
     fn set_change_head(&mut self, repository: &RepositoryRef, change_id: &str, head: &str);
+    /// Seed the change as a draft where the host's open state is
+    /// non-draft by default (production `POST /pulls`).
+    fn seed_draft_change(&mut self, _change: &ChangeRequestRef) {}
     fn emit(&self, store: &SqliteStore, config: &WorkloopConfig, observation: Observation);
     /// Seed one discussion thread on a change for fixtures that declare
     /// thread operations. Fixtures that do not declare them leave the
@@ -82,6 +86,22 @@ trait OutboxHost {
     fn seed_issue(&mut self, _issue: &IssueRef, _source_revision: &str, _content_digest: &str) {}
     /// The scoped issue read, when this fixture declares `issue_read`.
     fn issue_read(&self, _issue: &IssueRef) -> Option<(String, String, IssueState)> {
+        None
+    }
+    /// Seed one issue comment on a change for fixtures that declare
+    /// `comment_read`. Fixtures that do not declare it leave the default.
+    fn seed_comment(
+        &mut self,
+        _change: &ChangeRequestRef,
+        _comment_id: &str,
+        _body: &str,
+        _author: &str,
+    ) {
+    }
+    /// The scoped comment read, when this fixture declares
+    /// `comment_read`. `None` is an explicit unsupported/unavailable
+    /// read — never a fabricated empty stream.
+    fn comment_read(&mut self, _change: &ChangeRequestRef) -> Option<Vec<RemoteIssueComment>> {
         None
     }
 }
@@ -118,6 +138,22 @@ impl OutboxHost for FixtureGithub {
         self.issue_read(issue)
             .map(|read| (read.source_revision, read.content_digest, read.state))
     }
+    fn seed_comment(
+        &mut self,
+        change: &ChangeRequestRef,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        let actor = HostActorRef {
+            host: host(),
+            actor: HostActorId::trusted(author),
+        };
+        FixtureGithub::seed_comment(self, change, comment_id, &actor, "conformance", body);
+    }
+    fn comment_read(&mut self, change: &ChangeRequestRef) -> Option<Vec<RemoteIssueComment>> {
+        Some(FixtureGithub::comment_read(self, change))
+    }
 }
 
 impl OutboxHost for GitlabFixture {
@@ -141,6 +177,18 @@ impl OutboxHost for GitlabFixture {
     }
     fn emit(&self, store: &SqliteStore, config: &WorkloopConfig, observation: Observation) {
         self.emit(store, config, observation, NOW).unwrap();
+    }
+    fn seed_comment(
+        &mut self,
+        change: &ChangeRequestRef,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        GitlabFixture::seed_comment(self, change, comment_id, body, author);
+    }
+    fn comment_read(&mut self, change: &ChangeRequestRef) -> Option<Vec<RemoteIssueComment>> {
+        Some(GitlabFixture::comment_read(self, change))
     }
 }
 
@@ -172,6 +220,13 @@ impl OutboxHost for SparseHost {
 /// transport double: the unchanged scenarios record intents, drain
 /// them through the adapter's outbox, and ingest Observations through
 /// its `ingest` — the same two calls every registered host makes.
+fn in_memory_adapter() -> GitHubAdapter<InMemoryGitHub> {
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.set_viewer("pub-agent");
+    GitHubAdapter::new(gh)
+}
+
 impl OutboxHost for GitHubAdapter<InMemoryGitHub> {
     fn declared_names(&self) -> BTreeSet<&'static str> {
         Self::declared_capabilities().iter().copied().collect()
@@ -188,8 +243,19 @@ impl OutboxHost for GitHubAdapter<InMemoryGitHub> {
     fn set_change_head(&mut self, repository: &RepositoryRef, change_id: &str, head: &str) {
         self.client_mut().set_pull_head(repository, change_id, head);
     }
+    fn seed_draft_change(&mut self, change: &ChangeRequestRef) {
+        self.client_mut()
+            .set_pull_draft(&change.repository, change.change_request.as_str(), true);
+    }
     fn emit(&self, store: &SqliteStore, config: &WorkloopConfig, observation: Observation) {
         self.ingest(store, config, observation, NOW).unwrap();
+    }
+    fn seed_thread(&mut self, change: &ChangeRequestRef, thread_id: &str) {
+        self.client_mut().add_thread(
+            &change.repository,
+            change.change_request.as_str(),
+            thread_id,
+        );
     }
     fn seed_issue(&mut self, issue: &IssueRef, source_revision: &str, content_digest: &str) {
         self.client_mut()
@@ -199,6 +265,26 @@ impl OutboxHost for GitHubAdapter<InMemoryGitHub> {
         self.client()
             .issue_read(issue)
             .map(|read| (read.source_revision, read.content_digest, read.state))
+    }
+    fn seed_comment(
+        &mut self,
+        change: &ChangeRequestRef,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        self.client_mut().seed_issue_comment(
+            &change.repository,
+            change.change_request.as_str(),
+            comment_id,
+            body,
+            author,
+        );
+    }
+    fn comment_read(&mut self, change: &ChangeRequestRef) -> Option<Vec<RemoteIssueComment>> {
+        self.client_mut()
+            .issue_comments(&change.repository, &change.change_request)
+            .ok()
     }
 }
 
@@ -232,6 +318,9 @@ fn config_with(declared: BTreeSet<HostCapability>, host_write: bool) -> Workloop
         declared_capabilities: declared,
         lanes: LanePolicy::default(),
         required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
         allowed_effects: AllowedEffects {
             workspace_write: true,
             host_write,
@@ -258,6 +347,7 @@ fn submit(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, E
                 sources: vec![],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -407,6 +497,7 @@ fn unsupported_operation_action(capability: &str) -> Option<HostAction> {
             change,
             head: rev("conformance-head"),
             body: "unsupported".into(),
+            inline_comments: Vec::new(),
         }),
         "thread_reply" => Some(HostAction::ReplyToThread {
             change,
@@ -495,6 +586,7 @@ fn assert_unsupported_capability(
                     }],
                     constraints: vec![],
                     verification_argv: vec![],
+                    verification_writable_paths: vec![],
                 },
             },
             NOW,
@@ -510,6 +602,16 @@ fn assert_unsupported_capability(
             fixture.applied().len(),
             writes_before,
             "an unsupported capability never writes"
+        );
+    } else if capability == "comment_read" {
+        let change = ChangeRequestRef {
+            repository: repo(),
+            change_request: ChangeRequestId::trusted("conformance-unsupported"),
+            display_number: Some(1),
+        };
+        assert!(
+            fixture.comment_read(&change).is_none(),
+            "a fixture without comment_read must not fabricate an answered comment read"
         );
     } else if let Some(action) = unsupported_operation_action(capability) {
         let (work_id, _eid) = submit(store, config, &format!("unsupported-{capability}"));
@@ -1000,6 +1102,7 @@ fn stale_head_evidence_cannot_complete(
         occurrences: vec![],
     });
     emit(ObservationFact::Assessment {
+        invocation_id: None,
         target: target("sha-1"),
         set_digest: "invariants".into(),
         complete: true,
@@ -1048,6 +1151,76 @@ fn issue_reads_are_scoped_and_revision_bound(
         fixture.issue_read(&same_number_elsewhere).is_none(),
         "an issue read is scoped by repository; the shared display number is not an identity"
     );
+}
+
+/// HC-READ-02: an issue-comment read is scoped by repository and
+/// change-request identity — comments on one change request are never
+/// returned for a different change request on the same repository or
+/// for the same change-request id on another repository, and each row
+/// keeps the host-reported identity, stored body, and author.
+fn comment_reads_are_scoped_by_repository_and_change(
+    fixture: &mut dyn OutboxHost,
+    _store: &SqliteStore,
+    _config: &WorkloopConfig,
+) {
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("conformance-comment-change"),
+        display_number: Some(7),
+    };
+    let other_change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("conformance-comment-change-other"),
+        display_number: Some(8),
+    };
+    let same_change_elsewhere = ChangeRequestRef {
+        repository: repo_b(),
+        ..change.clone()
+    };
+    fixture.seed_comment(&change, "comment-1", "discussion body", "commenter");
+    fixture.seed_comment(&other_change, "comment-2", "other body", "other-commenter");
+    fixture.seed_comment(
+        &same_change_elsewhere,
+        "comment-foreign",
+        "foreign body",
+        "foreign-commenter",
+    );
+
+    let read = fixture
+        .comment_read(&change)
+        .expect("a fixture declaring comment_read serves the read");
+    assert_eq!(
+        read.len(),
+        1,
+        "only this change request's comment is returned"
+    );
+    assert_eq!(read[0].comment_id, "comment-1");
+    assert_eq!(read[0].body, "discussion body");
+    assert_eq!(read[0].author, "commenter");
+
+    let other_read = fixture
+        .comment_read(&other_change)
+        .expect("a fixture declaring comment_read serves the sibling read");
+    assert_eq!(
+        other_read.len(),
+        1,
+        "another change request on the same repository keeps its own stream"
+    );
+    assert_eq!(other_read[0].comment_id, "comment-2");
+    assert_eq!(other_read[0].body, "other body");
+    assert_eq!(other_read[0].author, "other-commenter");
+
+    let foreign_read = fixture
+        .comment_read(&same_change_elsewhere)
+        .expect("a fixture declaring comment_read answers the foreign-repository read");
+    assert_eq!(
+        foreign_read.len(),
+        1,
+        "the same change-request id on another repository keeps its own stream"
+    );
+    assert_eq!(foreign_read[0].comment_id, "comment-foreign");
+    assert_eq!(foreign_read[0].body, "foreign body");
+    assert_eq!(foreign_read[0].author, "foreign-commenter");
 }
 
 /// HC-PERM-01: authorization loss is distinct from support: with
@@ -1251,6 +1424,7 @@ fn unsupported_capability_stays_explicit(
                 }],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -1309,6 +1483,7 @@ fn ready_marking_applies_with_fresh_readback(
     config: &WorkloopConfig,
 ) {
     let (work_id, change, head) = opened_change(fixture, store, config, "hc-opt-2");
+    fixture.seed_draft_change(&change);
     let writes_before = fixture.applied().len();
     let ready_id = insert_intent(
         store,
@@ -1361,6 +1536,7 @@ fn review_feedback_applies_with_readback(
             change: change.clone(),
             head: head.clone(),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
     );
     fixture.apply(store, config);
@@ -1528,6 +1704,11 @@ fn scenarios() -> Vec<Scenario> {
             run: issue_reads_are_scoped_and_revision_bound,
         },
         Scenario {
+            id: "HC-READ-02 comment read is scoped by repository and change-request identity",
+            requires: &["comment_read"],
+            run: comment_reads_are_scoped_by_repository_and_change,
+        },
+        Scenario {
             id: "HC-PERM-01 denied permission is not unsupported",
             requires: &[],
             run: denied_permission_is_not_unsupported,
@@ -1667,7 +1848,7 @@ fn registered_fixtures() -> Vec<RegisteredFixture> {
         },
         RegisteredFixture {
             name: "adapter-real",
-            build: || Box::new(GitHubAdapter::new(InMemoryGitHub::new())),
+            build: || Box::new(in_memory_adapter()),
         },
     ]
 }
@@ -1740,6 +1921,10 @@ fn sparse_host_runs_the_same_suite_within_its_declared_set() {
                 "issue_read"
             ),
             (
+                "HC-READ-02 comment read is scoped by repository and change-request identity",
+                "comment_read"
+            ),
+            (
                 "HC-OPT-01 approve review write stays explicitly unsupported",
                 "approve"
             ),
@@ -1769,7 +1954,7 @@ fn sparse_host_runs_the_same_suite_within_its_declared_set() {
             ),
         ]
     );
-    assert_eq!(covered_rows(&results).len(), scenarios().len() - 9);
+    assert_eq!(covered_rows(&results).len(), scenarios().len() - 10);
 }
 
 /// `GitlabFixture` — a remote model whose change-request identity is a
@@ -1783,7 +1968,7 @@ fn gitlab_fixture_runs_the_same_suite_within_its_declared_set() {
     let mut fixture = GitlabFixture::new();
     let results = run_suite(&mut fixture);
     for result in &results {
-        if result.row.starts_with("HC-OPT-") || result.row.starts_with("HC-READ-") {
+        if result.row.starts_with("HC-OPT-") || result.row.starts_with("HC-READ-01") {
             assert!(
                 matches!(result.outcome, MatrixOutcome::Unsupported { .. }),
                 "undeclared row is explicit-unsupported: {result:?}"
@@ -1800,18 +1985,22 @@ fn gitlab_fixture_runs_the_same_suite_within_its_declared_set() {
 
 /// The real adapter runs the unchanged suite within its declared set:
 /// every baseline, head-bound, partial-receipt, snapshot, permission,
-/// scope, swap, admission, and issue-read row is covered; the optional
-/// discussion/ready rows are explicit-unsupported because the adapter
-/// does not declare them — never skipped or weakened.
+/// scope, swap, admission, and issue-read row is covered; so are the
+/// review-lane and ready rows now that `GhCliApi` implements the
+/// operations — only `approve`/`request_changes`/`inline_comment`,
+/// which name no `HostAction` vocabulary, stay explicit-unsupported.
 #[test]
 fn real_adapter_runs_the_same_suite_within_its_declared_set() {
-    let mut adapter = GitHubAdapter::new(InMemoryGitHub::new());
+    let mut adapter = in_memory_adapter();
     let results = run_suite(&mut adapter);
     for result in &results {
-        if result.row.starts_with("HC-OPT-") {
+        if result.row.starts_with("HC-OPT-01")
+            || result.row.starts_with("HC-OPT-03")
+            || result.row.starts_with("HC-OPT-04")
+        {
             assert!(
                 matches!(result.outcome, MatrixOutcome::Unsupported { .. }),
-                "undeclared row is explicit-unsupported: {result:?}"
+                "operationless row is explicit-unsupported: {result:?}"
             );
         } else {
             assert_eq!(
@@ -2222,6 +2411,7 @@ fn gitlab_fixture_undeclared_issue_read_rejects_source_bound_work() {
                 }],
                 constraints: vec![],
                 verification_argv: vec![],
+                verification_writable_paths: vec![],
             },
         },
         NOW,
@@ -2543,7 +2733,7 @@ fn stale_push_refusal_surfaces_the_fresh_position_first() {
     for mut fixture in [
         Box::new(GitlabFixture::new()) as Box<dyn OutboxHost>,
         Box::new(SparseHost::new()),
-        Box::new(GitHubAdapter::new(InMemoryGitHub::new())),
+        Box::new(in_memory_adapter()),
     ] {
         let store = SqliteStore::in_memory(1).unwrap();
         let config = config_for(&*fixture);

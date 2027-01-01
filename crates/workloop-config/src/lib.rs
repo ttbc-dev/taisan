@@ -103,6 +103,78 @@ impl Default for RetentionConfig {
     }
 }
 
+/// Per-tick maintenance sub-budgets (#329): the seconds of wall clock
+/// one maintenance class inside a pass may consume before it
+/// checkpoints and continues on the next pass. A class whose window
+/// exhausts stops between items — the durable remainder resumes under
+/// the next pass's fresh window — so maintenance can never starve the
+/// ready-dispatch phases, which are never sub-budgeted. `None` in the
+/// file means the approved defaults. Unknown keys are refused: a
+/// misspelled budget must surface as a load error, never silently
+/// revert to a default; `0` is refused at settings resolution — a
+/// zero window is not "unlimited".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    /// Source refresh (pass phase `source_refresh`).
+    #[serde(default = "default_maintenance_source_refresh")]
+    pub source_refresh_seconds: u64,
+    /// Review coverage reconciler (`review_coverage`).
+    #[serde(default = "default_maintenance_review_coverage")]
+    pub review_coverage_seconds: u64,
+    /// Host outbox reconcile+apply (`host_outbox`).
+    #[serde(default = "default_maintenance_host_outbox")]
+    pub host_outbox_seconds: u64,
+    /// Deferred-arm revisit inside the timed sweep (`arm_revisit`).
+    #[serde(default = "default_maintenance_arm_revisit")]
+    pub arm_revisit_seconds: u64,
+    /// Recovery-intent consumption (`recovery_scheduling`).
+    #[serde(default = "default_maintenance_recovery_scheduling")]
+    pub recovery_scheduling_seconds: u64,
+    /// Retention body reclaim (`retention_sweep`).
+    #[serde(default = "default_maintenance_retention_sweep")]
+    pub retention_sweep_seconds: u64,
+    /// Attention derivation (`attention_derivation`).
+    #[serde(default = "default_maintenance_attention_derivation")]
+    pub attention_derivation_seconds: u64,
+}
+
+fn default_maintenance_source_refresh() -> u64 {
+    30
+}
+fn default_maintenance_review_coverage() -> u64 {
+    15
+}
+fn default_maintenance_host_outbox() -> u64 {
+    15
+}
+fn default_maintenance_arm_revisit() -> u64 {
+    10
+}
+fn default_maintenance_recovery_scheduling() -> u64 {
+    10
+}
+fn default_maintenance_retention_sweep() -> u64 {
+    15
+}
+fn default_maintenance_attention_derivation() -> u64 {
+    10
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            source_refresh_seconds: default_maintenance_source_refresh(),
+            review_coverage_seconds: default_maintenance_review_coverage(),
+            host_outbox_seconds: default_maintenance_host_outbox(),
+            arm_revisit_seconds: default_maintenance_arm_revisit(),
+            recovery_scheduling_seconds: default_maintenance_recovery_scheduling(),
+            retention_sweep_seconds: default_maintenance_retention_sweep(),
+            attention_derivation_seconds: default_maintenance_attention_derivation(),
+        }
+    }
+}
+
 /// Review coverage reconciler bounds (`docs/review-arming.md` §6).
 /// `None` in the file means the approved defaults over the managed
 /// repository set. Unknown keys are refused: a misspelled bound must
@@ -179,6 +251,14 @@ pub struct Installation {
     /// authorized for its bound actors.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The per-role capability floor — the runtime counterpart of the
+    /// profile's `[capabilities.required]` table (#321): launch-side
+    /// gates compose each role's list with the lane's structural
+    /// minimum, so a deployment can extend what a bound identity must
+    /// prove and never weaken what the lane's effects mechanically
+    /// need. Absent entries mean no configured floor.
+    #[serde(default)]
+    pub capabilities_required: std::collections::BTreeMap<String, Vec<String>>,
     /// Host actors bound per role; `publication` is required for any
     /// publishable Work.
     #[serde(default)]
@@ -250,6 +330,14 @@ pub struct Installation {
     /// `verification_egress_hosts` and never contains a model-API host.
     #[serde(default)]
     pub verification_egress_allowlist: Vec<String>,
+    /// Installation-owned dependency mounts (#672): each entry binds
+    /// the provisioned subtree `<source_root>/<sha256(key bytes)>/
+    /// <tree_path>` read-only at `tree_path` inside the verify
+    /// workspace — a lockfile-keyed `node_modules` as a read-only
+    /// dependency input, never a writable output and never a path the
+    /// task or spec chooses.
+    #[serde(default)]
+    pub verification_dependency_mounts: Vec<workloop_core::domain::DependencyMountDecl>,
     #[serde(default = "default_workspace_root")]
     pub workspace_root: String,
     #[serde(default)]
@@ -271,6 +359,10 @@ pub struct Installation {
     /// set (bound repository + selector allowlist).
     #[serde(default)]
     pub reconcile: Option<ReconcileConfig>,
+    /// Per-class maintenance sub-budgets inside a pass (#329); absent
+    /// means the approved defaults.
+    #[serde(default)]
+    pub maintenance: Option<MaintenanceConfig>,
     /// Alternate admission: the selector policy the `propose` path is
     /// bound to, held as the raw JSON it was written as. The shape is
     /// parsed at the selector boundary (`selection_policy`), never
@@ -336,6 +428,8 @@ pub struct VerificationBoundary {
     pub cache_paths: Vec<PathBuf>,
     /// Installation-default verification egress hosts.
     pub egress_allowlist: Vec<String>,
+    /// Installation-owned dependency mount declarations (#672).
+    pub dependency_mounts: Vec<workloop_core::domain::DependencyMountDecl>,
 }
 
 /// The v2 Worker dispatch profile section of the installation record
@@ -359,6 +453,12 @@ pub struct WorkerDispatchSection {
     /// `request.invariant_set_missing`.
     #[serde(default)]
     pub invariant_set: Option<WorkerInvariantSetSection>,
+    /// Additional approved invariant sets `adopt --invariant-set`
+    /// may name for a per-Work stamp (#688). Together with
+    /// `invariant_set` these form the approved registry the flag
+    /// resolves against; set ids must be unique across the registry.
+    #[serde(default)]
+    pub invariant_sets: Vec<WorkerInvariantSetSection>,
     /// Capability floor every v2 declaration must cover; writer
     /// roles additionally require `workspace_write`.
     #[serde(default)]
@@ -378,13 +478,14 @@ pub struct WorkerDispatchBudgetSection {
 
 /// The approved invariant set inside [`WorkerDispatchSection`]. A
 /// changed set is a new `(id, revision)` pair — the retained request
-/// body is immutable once written.
+/// body is immutable once written. An item may declare a mechanical
+/// proof (`docs/evidence-gates.md`, #602).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerInvariantSetSection {
     pub id: String,
     pub revision: u64,
-    pub items: Vec<String>,
+    pub items: Vec<workloop_core::worker_v2::InvariantItem>,
 }
 
 /// The validated v2 dispatch surface returned by
@@ -395,6 +496,9 @@ pub struct WorkerDispatchProfile {
     pub source_path: PathBuf,
     pub budget: WorkerDispatchBudgetSection,
     pub invariant_set: Option<WorkerInvariantSetSection>,
+    /// The additional approved sets forming, with `invariant_set`,
+    /// the registry `adopt --invariant-set` resolves against (#688).
+    pub invariant_sets: Vec<WorkerInvariantSetSection>,
     /// Deduplicated capability floor, order preserved.
     pub capabilities: Vec<String>,
 }
@@ -438,6 +542,15 @@ pub struct SelectorSection {
     /// The verification argv every proposal's task input carries.
     #[serde(default)]
     pub verification_argv: Vec<String>,
+    /// #855 additional verification commands after the primary
+    /// `verification_argv` command in every admitted spec.
+    #[serde(default)]
+    pub additional_verification_argv: Vec<Vec<String>>,
+    /// The writable output areas every proposal's spec declares
+    /// (#672) — relative in-tree paths under the verified tree's
+    /// grammar. Absent keeps the recorded read-only behavior.
+    #[serde(default)]
+    pub verification_writable_paths: Vec<String>,
     /// Permissions proposed Work will need — declared on the proposal
     /// (identity/policy provenance), never expanded, and not enforced
     /// or recorded by admission; capability coverage is Core's check.
@@ -529,6 +642,39 @@ pub struct PlacementEndpointSection {
     /// default the endpoint configuration applies.
     #[serde(default = "default_allowed_protocols")]
     pub allowed_protocols: Vec<String>,
+    /// Per-request transfer limits this endpoint admits (contract §8,
+    /// #670): absent or partially-specified fields keep the documented
+    /// defaults — an existing configuration's bound never changes
+    /// implicitly. Validation happens in `placement_endpoint`: zero
+    /// values refuse the section.
+    #[serde(default)]
+    pub limits: PlacementEndpointLimitsSection,
+    /// The execution-slot bound this endpoint admits at once (#696,
+    /// contract §4): how many Invocations — Worker and `verify-task/1`
+    /// share the one pool — may run concurrently. Absent means 1, the
+    /// historical single-slot semantics; a present 0 refuses the
+    /// section in `placement_endpoint` — a bound that admits no
+    /// Invocation can never be honored.
+    #[serde(default)]
+    pub max_concurrent_invocations: Option<u32>,
+}
+
+/// The `limits` sub-table inside [`PlacementEndpointSection`]: every
+/// field is optional and falls back to [`ExecutorLimits::default`]
+/// — the constants requests bound before this section existed already
+/// run under. Unknown keys refuse the section rather than binding a
+/// misspelled limit as silently-absent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementEndpointLimitsSection {
+    #[serde(default)]
+    pub max_input_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_output_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_item_count: Option<u64>,
+    #[serde(default)]
+    pub operation_timeout_ms: Option<u64>,
 }
 
 fn default_allowed_protocols() -> Vec<String> {
@@ -568,6 +714,16 @@ fn uuidish() -> String {
     format!("{nanos:x}-{}", std::process::id())
 }
 
+/// The `verification_argv[N]` grammar a mechanical-proof requirement
+/// must satisfy at the configuration boundary — a requirement that
+/// cannot equal a minted string would silently never satisfy the
+/// item's proof, so a non-canonical index refuses the same as a
+/// mistyped one. The single grammar definition lives in
+/// `workloop_core::domain::verification_requirement_index`.
+fn verification_requirement_index(value: &str) -> Option<usize> {
+    workloop_core::domain::verification_requirement_index(value)
+}
+
 /// A `worker_dispatch` identifier (invariant id/item, capability
 /// name): non-empty, bounded, and free of control characters — the
 /// value is matched verbatim against a worker declaration or bound
@@ -591,6 +747,134 @@ fn check_dispatch_token<'a>(
         ));
     }
     Ok(trimmed)
+}
+
+/// Validate and normalize one approved invariant set — the
+/// `worker_dispatch.invariant_set` default and every
+/// `worker_dispatch.invariant_sets` registry entry (#688) pass the
+/// same boundary: bounded id, at least one item, unique item ids, and
+/// canonical `verification_argv[N]` mechanical requirements. `path`
+/// is the dotted config path diagnostics name.
+fn validate_invariant_set_section(
+    set: &mut WorkerInvariantSetSection,
+    path: &str,
+) -> Result<(), String> {
+    set.id = check_dispatch_token(&format!("{path}.id"), &set.id, 256)?.to_string();
+    if set.items.is_empty() {
+        return Err(format!(
+            "installation {path}.items: must name at least one invariant"
+        ));
+    }
+    let mut seen_items = std::collections::HashSet::new();
+    for item in &mut set.items {
+        let (id, proof) = match item {
+            workloop_core::worker_v2::InvariantItem::Id(id) => (id, None),
+            workloop_core::worker_v2::InvariantItem::Bound(body) => {
+                (&mut body.id, Some(&mut body.proof))
+            }
+        };
+        *id = check_dispatch_token(&format!("{path}.items"), id, 256)?.to_string();
+        // Both member forms share one id namespace:
+        // assessment keys the proven map and the coverage
+        // check by item id, so a repeated id — a bare
+        // `Id("x")` shadowing a `Bound{id:"x"}` — would let
+        // one proof or one claim silently certify two
+        // declared slots. Refuse on the normalized id; a
+        // newly minted set is written verbatim from this
+        // profile, so this boundary is the only place that
+        // can reject it.
+        if !seen_items.insert(id.clone()) {
+            return Err(format!(
+                "installation {path}.items: \
+                 invariant `{id}` is declared twice — each approved \
+                 invariant id names one item"
+            ));
+        }
+        if let Some(proof) = proof {
+            if proof.mechanical.is_empty() {
+                return Err(format!(
+                    "installation {path}.items: \
+                     mechanical proof must name at least one requirement"
+                ));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for requirement in &mut proof.mechanical {
+                *requirement =
+                    check_dispatch_token(&format!("{path}.items"), requirement, 256)?.to_string();
+                if !seen.insert(requirement.clone()) {
+                    return Err(format!(
+                        "installation {path}.items: \
+                         mechanical proof requirement `{requirement}` is declared \
+                         twice — each named requirement is bound once"
+                    ));
+                }
+                // Canonical form is the only check this
+                // boundary can make: the index counts a
+                // *producing* spec's argv under whatever
+                // bound was in force when the run recorded,
+                // and retained results keep their minted
+                // requirement string verbatim across bound
+                // changes — a `verification_argv[5]` a
+                // v1-produced artifact still carries is a
+                // satisfiable binding, not a load error.
+                // An index that names no recorded result
+                // degrades to the checker path, which the
+                // proof contract already defines.
+                if verification_requirement_index(requirement).is_none() {
+                    return Err(format!(
+                        "installation {path}.items: \
+                         mechanical proof requirement `{requirement}` is not a \
+                         `verification_argv[N]` requirement"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The approved-set scope `worker_dispatch` declares (#688): the
+/// default `invariant_set` plus every `invariant_sets` registry
+/// entry — each entry validates under the same boundary as the
+/// default, and set ids are unique across the registry (a named
+/// resolution that could mean two sets is a configuration error,
+/// never an ambiguous pick). `worker_dispatch()` and
+/// `workloop_config()` resolve through this one boundary so the
+/// stamped sets and the request-minting sets can never diverge.
+fn validate_invariant_registry(
+    section: &WorkerDispatchSection,
+) -> Result<
+    (
+        Option<WorkerInvariantSetSection>,
+        Vec<WorkerInvariantSetSection>,
+    ),
+    String,
+> {
+    let invariant_set = match &section.invariant_set {
+        None => None,
+        Some(set) => {
+            let mut set = set.clone();
+            validate_invariant_set_section(&mut set, "worker_dispatch.invariant_set")?;
+            Some(set)
+        }
+    };
+    let mut invariant_sets = Vec::with_capacity(section.invariant_sets.len());
+    let mut seen_set_ids: std::collections::HashSet<String> =
+        invariant_set.iter().map(|set| set.id.clone()).collect();
+    for set in &section.invariant_sets {
+        let mut set = set.clone();
+        validate_invariant_set_section(&mut set, "worker_dispatch.invariant_sets")?;
+        if !seen_set_ids.insert(set.id.clone()) {
+            return Err(format!(
+                "installation worker_dispatch.invariant_sets: \
+                 invariant set id `{}` is declared twice — each approved \
+                 set id names one set",
+                set.id
+            ));
+        }
+        invariant_sets.push(set);
+    }
+    Ok((invariant_set, invariant_sets))
 }
 
 /// The unique scratch name the complete content is staged under before
@@ -811,6 +1095,7 @@ fn load_or_create_with(
             .into_iter()
             .collect(),
         host_credentials: std::collections::BTreeMap::new(),
+        capabilities_required: std::collections::BTreeMap::new(),
         required_checks: vec![],
         capacity: default_capacity(),
         worker_argv: vec![],
@@ -822,6 +1107,7 @@ fn load_or_create_with(
         verification_toolchain: None,
         verification_cache_paths: vec![],
         verification_egress_allowlist: vec![],
+        verification_dependency_mounts: vec![],
         workspace_root: default_workspace_root(),
         allowed_effects: None,
         budget: None,
@@ -830,6 +1116,7 @@ fn load_or_create_with(
         loop_config: None,
         retention: None,
         reconcile: None,
+        maintenance: None,
         selector: None,
         placement: None,
         reviewer: default_reviewer(),
@@ -869,6 +1156,42 @@ impl Installation {
     /// defaults when the file carries no `retention` section.
     pub fn retention_settings(&self) -> RetentionConfig {
         self.retention.clone().unwrap_or_default()
+    }
+
+    /// The per-class maintenance sub-budgets (#329), falling back to
+    /// the approved defaults when the file carries no `maintenance`
+    /// section. Every value is seconds of wall clock inside one pass;
+    /// `0` is refused — a zero window is not "unlimited" — and a value
+    /// past `i64::MAX` is refused, since the pass adds the budget to a
+    /// signed clock read.
+    pub fn maintenance_settings(&self) -> Result<MaintenanceConfig, String> {
+        let m = self.maintenance.clone().unwrap_or_default();
+        let budgets = [
+            m.source_refresh_seconds,
+            m.review_coverage_seconds,
+            m.host_outbox_seconds,
+            m.arm_revisit_seconds,
+            m.recovery_scheduling_seconds,
+            m.retention_sweep_seconds,
+            m.attention_derivation_seconds,
+        ];
+        if budgets.contains(&0) {
+            return Err("maintenance sub-budgets (source_refresh_seconds, \
+                 review_coverage_seconds, host_outbox_seconds, \
+                 arm_revisit_seconds, recovery_scheduling_seconds, \
+                 retention_sweep_seconds, attention_derivation_seconds) \
+                 must all be > 0"
+                .into());
+        }
+        // The pass adds a budget to a signed clock read — a value past
+        // `i64::MAX` would wrap the class deadline into the past and
+        // cut its phase on every item, so it is refused like `0`.
+        if budgets.iter().any(|b| *b > i64::MAX as u64) {
+            return Err("maintenance sub-budgets must each fit a signed \
+                 wall-clock addition"
+                .into());
+        }
+        Ok(m)
     }
 
     /// The validated coverage-reconciler settings
@@ -935,6 +1258,44 @@ impl Installation {
             },
             external_id: self.actor_id.clone(),
         }
+    }
+
+    /// The configured capability floor for `role` — every name
+    /// validated against the closed host vocabulary at read, like
+    /// `capabilities`: a misspelled requirement fails closed here,
+    /// never silently drops out of the launch gate's question set.
+    /// A capability whose contract operation has no `HostAction`
+    /// variant fails the same way (#837): the requirement is
+    /// unsatisfiable on every transport, so it is a configuration
+    /// error at this boundary, not a per-launch refusal.
+    pub fn capability_floor(
+        &self,
+        role: ActorRole,
+    ) -> Result<std::collections::BTreeSet<HostCapability>, String> {
+        let mut floor = std::collections::BTreeSet::new();
+        for name in self
+            .capabilities_required
+            .get(role.name())
+            .into_iter()
+            .flatten()
+        {
+            let capability = HostCapability::from_name(name).ok_or_else(|| {
+                format!(
+                    "installation capabilities_required.{}: unknown '{name}'",
+                    role.name()
+                )
+            })?;
+            if let Some(operation) = capability.unimplemented_operation() {
+                return Err(format!(
+                    "installation capabilities_required.{}: '{name}' names contract operation \
+                     '{operation}', which has no HostAction variant — no transport can satisfy \
+                     the requirement",
+                    role.name()
+                ));
+            }
+            floor.insert(capability);
+        }
+        Ok(floor)
     }
 
     /// The approved isolation profile the installation names, or the
@@ -1071,10 +1432,59 @@ impl Installation {
                 allowlist.push(host);
             }
         }
+        // #672: dependency-mount declarations take the writable-path
+        // grammar for both in-tree members — plus an absolute,
+        // non-symlinked provisioning root — and two declarations may
+        // never nest.
+        let mut dependency_mounts = Vec::new();
+        if self.verification_dependency_mounts.len()
+            > workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+        {
+            return Err(format!(
+                "installation verification_dependency_mounts: exceeds the {}-entry bound",
+                workloop_core::domain::MAX_VERIFICATION_WRITABLE_PATHS
+            ));
+        }
+        for (i, mount) in self.verification_dependency_mounts.iter().enumerate() {
+            workloop_core::domain::validate_verification_writable_path(&mount.tree_path).map_err(
+                |e| format!("installation verification_dependency_mounts[{i}].tree_path: {e}"),
+            )?;
+            workloop_core::domain::validate_verification_writable_path(&mount.key_file).map_err(
+                |e| format!("installation verification_dependency_mounts[{i}].key_file: {e}"),
+            )?;
+            if !mount.source_root.is_absolute() {
+                return Err(format!(
+                    "installation verification_dependency_mounts[{i}].source_root: \
+                     must be an absolute path"
+                ));
+            }
+            if mount.source_root.is_symlink() {
+                return Err(format!(
+                    "installation verification_dependency_mounts[{i}].source_root: \
+                     must not be a symlink"
+                ));
+            }
+            for other in self.verification_dependency_mounts.iter().skip(i + 1) {
+                if other.tree_path == mount.tree_path
+                    || other
+                        .tree_path
+                        .starts_with(&format!("{}/", mount.tree_path))
+                    || mount
+                        .tree_path
+                        .starts_with(&format!("{}/", other.tree_path))
+                {
+                    return Err(format!(
+                        "installation verification_dependency_mounts[{i}]: nests with another entry"
+                    ));
+                }
+            }
+            dependency_mounts.push(mount.clone());
+        }
         Ok(VerificationBoundary {
             toolchain,
             cache_paths,
             egress_allowlist: allowlist,
+            dependency_mounts,
         })
     }
 
@@ -1121,26 +1531,7 @@ impl Installation {
                 ));
             }
         }
-        let invariant_set = match &section.invariant_set {
-            None => None,
-            Some(set) => {
-                let mut set = set.clone();
-                set.id = check_dispatch_token("worker_dispatch.invariant_set.id", &set.id, 256)?
-                    .to_string();
-                if set.items.is_empty() {
-                    return Err(
-                        "installation worker_dispatch.invariant_set.items: must name at \
-                         least one invariant"
-                            .into(),
-                    );
-                }
-                for item in &mut set.items {
-                    *item = check_dispatch_token("worker_dispatch.invariant_set.items", item, 256)?
-                        .to_string();
-                }
-                Some(set)
-            }
-        };
+        let (invariant_set, invariant_sets) = validate_invariant_registry(section)?;
         let mut capabilities: Vec<String> = Vec::new();
         for entry in &section.capabilities {
             let entry = check_dispatch_token("worker_dispatch.capabilities", entry, 128)?;
@@ -1152,6 +1543,7 @@ impl Installation {
             source_path,
             budget: budget.clone(),
             invariant_set,
+            invariant_sets,
             capabilities,
         }))
     }
@@ -1291,6 +1683,64 @@ impl Installation {
                  accept at least one executor protocol version"
                 .into());
         }
+        // The per-request limits this endpoint admits (contract §8,
+        // #670): every supplied field must be nonzero — a zero bound
+        // could never be honored and refusing it here beats sealing an
+        // impossible launch configuration into a durable binding.
+        // Absent fields resolve to the documented defaults, and an
+        // absurdly large value is admitted deliberately: the endpoint's
+        // own storage bound still refuses impossible capacity at
+        // prepare, and an inflated bound is an operator's explicit
+        // choice, never an implicit one.
+        let limits = {
+            let defaults = workloop_core::executor::ExecutorLimits::default();
+            let field = |name: &str, value: Option<u64>, default: u64| -> Result<u64, String> {
+                match value {
+                    Some(0) => Err(format!(
+                        "installation placement.endpoint.limits.{name}: 0 is not a usable bound"
+                    )),
+                    Some(v) => Ok(v),
+                    None => Ok(default),
+                }
+            };
+            workloop_core::executor::ExecutorLimits {
+                max_input_bytes: field(
+                    "max_input_bytes",
+                    section.limits.max_input_bytes,
+                    defaults.max_input_bytes,
+                )?,
+                max_output_bytes: field(
+                    "max_output_bytes",
+                    section.limits.max_output_bytes,
+                    defaults.max_output_bytes,
+                )?,
+                max_item_count: field(
+                    "max_item_count",
+                    section.limits.max_item_count,
+                    defaults.max_item_count,
+                )?,
+                operation_timeout_ms: field(
+                    "operation_timeout_ms",
+                    section.limits.operation_timeout_ms,
+                    defaults.operation_timeout_ms,
+                )?,
+            }
+        };
+        // The execution-slot bound this endpoint admits (#696): the
+        // same present-but-zero refusal the `limits` fields follow —
+        // a bound that admits no Invocation can never be honored, and
+        // an absent member binds the documented single-slot default.
+        let max_concurrent_invocations = match section.max_concurrent_invocations {
+            Some(0) => {
+                return Err(
+                    "installation placement.endpoint.max_concurrent_invocations: \
+                     0 is not a usable bound"
+                        .into(),
+                );
+            }
+            Some(v) => v,
+            None => 1,
+        };
         Ok(BoundEndpoint {
             installation_id,
             endpoint_id,
@@ -1301,6 +1751,8 @@ impl Installation {
             endpoint_credential_ref: section.endpoint_credential_ref.clone(),
             coordinator_credential_ref: section.coordinator_credential_ref.clone(),
             allowed_protocols,
+            limits,
+            max_concurrent_invocations,
         })
     }
 
@@ -1375,6 +1827,31 @@ impl Installation {
                     .ok_or_else(|| format!("installation capabilities: unknown '{c}'"))?,
             );
         }
+        // The per-role capability floor validates the whole map at
+        // this boundary — the launch gate composes a bound role's
+        // list with the lane's structural minimum, so a key outside
+        // the closed role vocabulary or a capability name it does not
+        // know fails the record's read under ANY role, bound or not.
+        // A misspelled floor is a configuration error here, never a
+        // silently dropped requirement a later launch would have
+        // needed.
+        for (role_name, names) in &self.capabilities_required {
+            ActorRole::from_name(role_name).ok_or_else(|| {
+                format!("installation capabilities_required: unknown role '{role_name}'")
+            })?;
+            for name in names {
+                let capability = HostCapability::from_name(name).ok_or_else(|| {
+                    format!("installation capabilities_required.{role_name}: unknown '{name}'")
+                })?;
+                if let Some(operation) = capability.unimplemented_operation() {
+                    return Err(format!(
+                        "installation capabilities_required.{role_name}: '{name}' names contract \
+                         operation '{operation}', which has no HostAction variant — no transport \
+                         can satisfy the requirement"
+                    ));
+                }
+            }
+        }
         // An installation file that pre-dates capability/actor
         // declarations deserializes to empty sets via serde defaults;
         // refusing at this boundary beats every Submit failing with an
@@ -1412,6 +1889,47 @@ impl Installation {
         let (_, reviewer) =
             workloop_core::stage::validate_review_matrix(executor_axis, &self.reviewer)
                 .map_err(|e| format!("installation reviewer: {e:?}"))?;
+        // The approval-bound invariant set a spec snapshot stamps at
+        // admission (#602): the same validated declarations the
+        // exec-side dispatch mints request bodies from, digested
+        // through the same canonical body so the stamped digest and
+        // the request's `invariant_set` ref are identical.
+        let spec_invariant_set = |set: WorkerInvariantSetSection| {
+            let body = workloop_core::worker_v2::InvariantSetBody::new(
+                set.id.clone(),
+                set.revision,
+                set.items.clone(),
+            );
+            workloop_core::domain::SpecInvariantSet {
+                id: set.id,
+                revision: set.revision,
+                digest: body.wire_digest(),
+                items: set.items,
+            }
+        };
+        // The set declarations resolve under their own boundary —
+        // the same registry validation `worker_dispatch()` applies —
+        // never under the whole dispatch profile: a dispatch-side
+        // malformation (`source_path`, `budget`, `capabilities`, or a
+        // missing `worker_argv`) gates only `run`'s supervisor
+        // composition, while a malformed set declaration must reach
+        // its consumers. The error rides the config like `placement`'s
+        // `Result` (#379): `submit`/`adopt` refuse it rather than
+        // silently stamping nothing or misreporting it as an
+        // unapproved set id, and an absent section keeps pre-proof
+        // Works and unconfigured installations on the legacy checker
+        // path.
+        let (invariant_set, invariant_sets, invariant_set_error) = match &self.worker_dispatch {
+            None => (None, Vec::new(), None),
+            Some(section) => match validate_invariant_registry(section) {
+                Ok((default, registry)) => (
+                    default.map(spec_invariant_set),
+                    registry.into_iter().map(spec_invariant_set).collect(),
+                    None,
+                ),
+                Err(error) => (None, Vec::new(), Some(error)),
+            },
+        };
         Ok(WorkloopConfig {
             host: HostTemplate {
                 adapter,
@@ -1422,6 +1940,9 @@ impl Installation {
             declared_capabilities,
             lanes: self.lanes.clone().unwrap_or_default(),
             required_checks: self.required_checks.clone(),
+            invariant_set,
+            invariant_sets,
+            invariant_set_error,
             allowed_effects: self.allowed_effects.clone().unwrap_or(AllowedEffects {
                 workspace_write: true,
                 host_write: false,
@@ -1462,6 +1983,25 @@ impl Installation {
                     .map_err(|e| format!("installation selector.allowlist[{repo_id}]: {e}"))?,
             ));
         }
+        let additional_verification_argv = profile::check_additional_verification_argv(
+            "installation selector.additional_verification_argv",
+            &section.verification_argv,
+            &section.additional_verification_argv,
+        )?;
+        // #855: the record's own dispatch budget is the final authority
+        // on how many verification commands a spec may carry; a
+        // declaration it can never fit would admit Work that fails
+        // every dispatch with `request.invalid`, so the selector-run
+        // boundary refuses it up front. An absent `worker_dispatch`
+        // has no v2 budget to fit.
+        if let Some(dispatch) = &self.worker_dispatch {
+            profile::check_verification_command_budget(
+                "installation selector",
+                &section.verification_argv,
+                &additional_verification_argv,
+                dispatch.budget.max_verification_commands,
+            )?;
+        }
         let mut excluded = BTreeSet::new();
         for entry in &section.excluded {
             let (repo, number) = entry.rsplit_once(':').ok_or_else(|| {
@@ -1493,6 +2033,14 @@ impl Installation {
                 max_proposals: section.max_proposals,
                 task_constraints: section.task_constraints.iter().cloned().collect(),
                 verification_argv: section.verification_argv.clone(),
+                additional_verification_argv,
+                verification_writable_paths:
+                    workloop_core::domain::validate_verification_writable_paths(
+                        &section.verification_writable_paths,
+                    )
+                    .map_err(|e| {
+                        format!("installation selector.verification_writable_paths: {e}")
+                    })?,
                 required_permissions: section.required_permissions.iter().cloned().collect(),
             },
         )))
@@ -1759,6 +2307,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set: None,
+            invariant_sets: vec![],
             capabilities: vec![],
         });
         let err = installation.worker_dispatch().unwrap_err();
@@ -1783,6 +2332,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set: None,
+            invariant_sets: vec![],
             capabilities: vec![],
         });
         let err = installation.worker_dispatch().unwrap_err();
@@ -1821,6 +2371,7 @@ mod tests {
                 source_path: "/srv/repo".into(),
                 budget,
                 invariant_set: None,
+                invariant_sets: vec![],
                 capabilities: vec![],
             });
             let err = installation.worker_dispatch().unwrap_err();
@@ -1847,6 +2398,7 @@ mod tests {
                 max_continuation_refs: 4,
             },
             invariant_set,
+            invariant_sets: vec![],
             capabilities,
         };
         installation.worker_dispatch = Some(section(
@@ -1903,6 +2455,7 @@ mod tests {
                 revision: 2,
                 items: vec![" no-todo ".into(), "tests-pass".into()],
             }),
+            invariant_sets: vec![],
             capabilities: vec![
                 " artifact_json ".into(),
                 "artifact_json".into(),
@@ -1916,12 +2469,612 @@ mod tests {
         assert_eq!(set.revision, 2);
         assert_eq!(
             set.items,
-            vec!["no-todo".to_string(), "tests-pass".to_string()]
+            vec![
+                workloop_core::worker_v2::InvariantItem::Id("no-todo".into()),
+                workloop_core::worker_v2::InvariantItem::Id("tests-pass".into())
+            ]
         );
         assert_eq!(
             profile.capabilities,
             vec!["artifact_json".to_string(), "process_control".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `workloop_config` carries the validated set as the
+    /// approval-bound stamp admission records (#602): the same items
+    /// the dispatch profile mints, plus the canonical-body digest a
+    /// request's `invariant_set` ref recomputes to.
+    #[test]
+    fn workloop_config_stamps_the_dispatch_invariant_set() {
+        let (dir, mut installation) = installation("dispatch-stamp");
+        installation.worker_argv = vec!["worker".into()];
+        installation.worker_dispatch = Some(WorkerDispatchSection {
+            source_path: "/srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 2,
+                items: vec![
+                    workloop_core::worker_v2::InvariantItem::Id("no-todo".into()),
+                    workloop_core::worker_v2::InvariantItem::Bound(
+                        workloop_core::worker_v2::InvariantItemBody {
+                            id: "tests-pass".into(),
+                            proof: workloop_core::worker_v2::InvariantProof {
+                                mechanical: vec!["verification_argv[0]".into()],
+                            },
+                        },
+                    ),
+                ],
+            }),
+            invariant_sets: vec![],
+            capabilities: vec![],
+        });
+        let stamped = installation
+            .workloop_config()
+            .unwrap()
+            .invariant_set
+            .expect("the configured set stamps the config");
+        assert_eq!(stamped.id, "set-1");
+        assert_eq!(stamped.revision, 2);
+        assert_eq!(stamped.items.len(), 2);
+        let body = workloop_core::worker_v2::InvariantSetBody::new(
+            stamped.id.clone(),
+            stamped.revision,
+            stamped.items.clone(),
+        );
+        assert_eq!(stamped.digest, body.wire_digest());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An item's `proof: mechanical(…)` must name
+    /// `verification_argv[N]` requirements — a mistyped requirement
+    /// would satisfy no result forever, so the misshapen binding fails
+    /// at this boundary rather than silently dead-locking the item
+    /// (#602).
+    #[test]
+    fn worker_dispatch_validates_mechanical_proof_items() {
+        use workloop_core::worker_v2::{InvariantItem, InvariantItemBody, InvariantProof};
+        let (dir, mut installation) = installation("dispatch-proof");
+        installation.worker_argv = vec!["worker".into()];
+        let bound = |mechanical: Vec<String>| WorkerDispatchSection {
+            source_path: "/srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items: vec![
+                    InvariantItem::Id("no-todo".into()),
+                    InvariantItem::Bound(InvariantItemBody {
+                        id: "tests-pass".into(),
+                        proof: InvariantProof { mechanical },
+                    }),
+                ],
+            }),
+            invariant_sets: vec![],
+            capabilities: vec![],
+        };
+        // A well-formed binding validates and stays visible on the
+        // normalized profile.
+        installation.worker_dispatch = Some(bound(vec!["verification_argv[0]".into()]));
+        let set = installation
+            .worker_dispatch()
+            .unwrap()
+            .unwrap()
+            .invariant_set
+            .unwrap();
+        assert_eq!(set.items[1].id(), "tests-pass");
+        // An empty requirement list proves nothing — refuse it.
+        installation.worker_dispatch = Some(bound(vec![]));
+        assert!(
+            installation
+                .worker_dispatch()
+                .unwrap_err()
+                .contains("mechanical")
+        );
+        // A requirement outside the `verification_argv[N]` grammar
+        // fails closed.
+        installation.worker_dispatch = Some(bound(vec!["build".into()]));
+        let err = installation.worker_dispatch().unwrap_err();
+        assert!(err.contains("verification_argv[N]"), "{err}");
+        // Only the canonical minted form counts — `usize`'s `Display`
+        // never renders leading zeros, so `verification_argv[00]`
+        // could never equal the minted `verification_argv[0]`; the
+        // same holds for a digit string beyond `usize`. Each refuses
+        // at this boundary rather than silently staying unprovable.
+        for requirement in [
+            "verification_argv[00]",
+            "verification_argv[01]",
+            "verification_argv[+1]",
+            "verification_argv[-1]",
+            "verification_argv[ 1]",
+            "verification_argv[18446744073709551616]",
+        ] {
+            installation.worker_dispatch = Some(bound(vec![requirement.into()]));
+            let err = installation.worker_dispatch().unwrap_err();
+            assert!(err.contains("verification_argv[N]"), "{requirement}: {err}");
+        }
+        // Each named requirement is bound once — a duplicate would
+        // record the same evidence ref twice on a proven item.
+        installation.worker_dispatch = Some(bound(vec![
+            "verification_argv[0]".into(),
+            "verification_argv[0]".into(),
+        ]));
+        let err = installation.worker_dispatch().unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+        // Canonical indices validate trimmed or untrimmed — including
+        // one at or beyond this profile's command budget: the index
+        // counts a producing spec's argv under whatever bound applied
+        // when the run recorded, so a durable `verification_argv[9]`
+        // an earlier admission minted stays a satisfiable binding.
+        installation.worker_dispatch = Some(bound(vec!["verification_argv[3]".into()]));
+        assert!(installation.worker_dispatch().is_ok());
+        installation.worker_dispatch = Some(bound(vec![" verification_argv[1] ".into()]));
+        assert!(installation.worker_dispatch().is_ok());
+        installation.worker_dispatch = Some(bound(vec!["verification_argv[9]".into()]));
+        assert!(installation.worker_dispatch().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An invariant id names one approved item: `Id("x")` and
+    /// `Bound{id:"x"}` share a single id namespace, and assessment
+    /// keys the proven map by item id — a repeat would let one proof
+    /// or one claim silently certify two declared slots, so the set
+    /// refuses here rather than minting that body (#602).
+    #[test]
+    fn worker_dispatch_rejects_duplicate_invariant_items() {
+        use workloop_core::worker_v2::{InvariantItem, InvariantItemBody, InvariantProof};
+        let (dir, mut installation) = installation("dispatch-dup-items");
+        installation.worker_argv = vec!["worker".into()];
+        let section = |items: Vec<InvariantItem>| WorkerDispatchSection {
+            source_path: "/srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items,
+            }),
+            invariant_sets: vec![],
+            capabilities: vec![],
+        };
+        let bound = |id: &str| {
+            InvariantItem::Bound(InvariantItemBody {
+                id: id.into(),
+                proof: InvariantProof {
+                    mechanical: vec!["verification_argv[0]".into()],
+                },
+            })
+        };
+        // Every repeat of an id refuses — mixed member forms in either
+        // order, and both same-form repeats; the comparison runs on
+        // the normalized id, so a padded duplicate refuses too.
+        for items in [
+            vec![bound("x"), InvariantItem::Id("x".into())],
+            vec![InvariantItem::Id("x".into()), bound("x")],
+            vec![bound("x"), bound("x")],
+            vec![InvariantItem::Id("x".into()), InvariantItem::Id("x".into())],
+            vec![
+                InvariantItem::Id(" x ".into()),
+                InvariantItem::Id("x".into()),
+            ],
+        ] {
+            installation.worker_dispatch = Some(section(items));
+            let err = installation.worker_dispatch().unwrap_err();
+            assert!(err.contains("twice"), "{err}");
+        }
+        // Distinct ids across member forms validate.
+        installation.worker_dispatch = Some(section(vec![
+            InvariantItem::Id("no-todo".into()),
+            bound("tests-pass"),
+        ]));
+        assert!(installation.worker_dispatch().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `invariant_sets` registry (#688): every declared entry
+    /// validates under the same boundary as the default set, set ids
+    /// are unique across the registry — the default's id included —
+    /// and `workloop_config` carries the registry so
+    /// `adopt --invariant-set` resolves against it.
+    #[test]
+    fn worker_dispatch_validates_the_invariant_set_registry() {
+        use workloop_core::worker_v2::InvariantItem;
+        let (dir, mut installation) = installation("dispatch-sets");
+        installation.worker_argv = vec!["worker".into()];
+        let section = |invariant_sets: Vec<WorkerInvariantSetSection>| WorkerDispatchSection {
+            source_path: "/srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items: vec![InvariantItem::Id("no-todo".into())],
+            }),
+            invariant_sets,
+            capabilities: vec![],
+        };
+        let entry = |id: &str, items: Vec<InvariantItem>| WorkerInvariantSetSection {
+            id: id.into(),
+            revision: 1,
+            items,
+        };
+        // A registry entry repeating the default's id or a sibling
+        // entry's id refuses — a named resolution could mean two
+        // sets, so the ambiguity fails here rather than at admission.
+        for invariant_sets in [
+            vec![entry("set-1", vec![InvariantItem::Id("a".into())])],
+            vec![
+                entry("set-2", vec![InvariantItem::Id("a".into())]),
+                entry("set-2", vec![InvariantItem::Id("b".into())]),
+            ],
+        ] {
+            installation.worker_dispatch = Some(section(invariant_sets));
+            let err = installation.worker_dispatch().unwrap_err();
+            assert!(err.contains("twice"), "{err}");
+        }
+        // A malformed entry fails the same boundary the default set
+        // passes — empty items here name `worker_dispatch.invariant_sets`.
+        installation.worker_dispatch = Some(section(vec![entry("set-2", vec![])]));
+        let err = installation.worker_dispatch().unwrap_err();
+        assert!(err.contains("invariant_sets"), "{err}");
+        // A valid registry reaches `workloop_config` digested like
+        // the default stamp (#602's canonical-body digest).
+        installation.worker_dispatch = Some(section(vec![
+            entry("set-2", vec![InvariantItem::Id("a".into())]),
+            entry(
+                "set-3",
+                vec![InvariantItem::Bound(
+                    workloop_core::worker_v2::InvariantItemBody {
+                        id: "tests-pass".into(),
+                        proof: workloop_core::worker_v2::InvariantProof {
+                            mechanical: vec!["verification_argv[0]".into()],
+                        },
+                    },
+                )],
+            ),
+        ]));
+        let cfg = installation.workloop_config().unwrap();
+        assert_eq!(cfg.invariant_set.as_ref().unwrap().id, "set-1");
+        assert_eq!(cfg.invariant_sets.len(), 2);
+        let named = &cfg.invariant_sets[1];
+        assert_eq!(named.id, "set-3");
+        let body = workloop_core::worker_v2::InvariantSetBody::new(
+            named.id.clone(),
+            named.revision,
+            named.items.clone(),
+        );
+        assert_eq!(named.digest, body.wire_digest());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A malformed set declaration rides `workloop_config` as
+    /// `invariant_set_error` (#688): the stamping consumers refuse it
+    /// rather than silently dropping a configured set — and the error
+    /// is distinguishable from an absent section, never flattened
+    /// into "no sets".
+    #[test]
+    fn workloop_config_carries_the_invariant_set_error() {
+        use workloop_core::worker_v2::InvariantItem;
+        let (dir, mut installation) = installation("dispatch-set-error");
+        installation.worker_argv = vec!["worker".into()];
+        let section = |invariant_set: Option<WorkerInvariantSetSection>,
+                       invariant_sets: Vec<WorkerInvariantSetSection>| {
+            WorkerDispatchSection {
+                source_path: "/srv/repo".into(),
+                budget: WorkerDispatchBudgetSection {
+                    max_turns: 8,
+                    max_report_bytes: 1 << 20,
+                    max_log_bytes: 1 << 25,
+                    max_verification_commands: 4,
+                    max_continuation_refs: 4,
+                },
+                invariant_set,
+                invariant_sets,
+                capabilities: vec![],
+            }
+        };
+        let entry = |id: &str| WorkerInvariantSetSection {
+            id: id.into(),
+            revision: 1,
+            items: vec![InvariantItem::Id("no-todo".into())],
+        };
+        // A registry entry repeating the default's id: the registry
+        // error is carried, and neither the registry nor the default
+        // resolves to a stampable set.
+        installation.worker_dispatch = Some(section(Some(entry("set-1")), vec![entry("set-1")]));
+        let cfg = installation.workloop_config().unwrap();
+        let err = cfg
+            .invariant_set_error
+            .as_deref()
+            .expect("a malformed registry carries the configuration error");
+        assert!(err.contains("invariant_sets"), "{err}");
+        assert!(err.contains("twice"), "{err}");
+        assert!(cfg.invariant_set.is_none());
+        assert!(cfg.invariant_sets.is_empty());
+        // A malformed default names its own section.
+        installation.worker_dispatch = Some(section(
+            Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items: vec![],
+            }),
+            vec![entry("set-2")],
+        ));
+        let err = installation
+            .workloop_config()
+            .unwrap()
+            .invariant_set_error
+            .expect("a malformed default carries the configuration error");
+        assert!(err.contains("worker_dispatch.invariant_set"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stamp's blast radius is the set declarations alone (#688):
+    /// a dispatch-side malformation (`source_path`, `budget`,
+    /// `capabilities`, `worker_argv`) gates only `run`'s supervisor
+    /// composition, never the approved sets `workloop_config` stamps.
+    #[test]
+    fn workloop_config_stamps_sets_despite_dispatch_side_malformation() {
+        use workloop_core::worker_v2::InvariantItem;
+        let (dir, mut installation) = installation("dispatch-side-error");
+        installation.worker_argv = vec!["worker".into()];
+        installation.worker_dispatch = Some(WorkerDispatchSection {
+            // A relative source_path — `worker_dispatch()` refuses
+            // this profile while the set declarations stay valid.
+            source_path: "srv/repo".into(),
+            budget: WorkerDispatchBudgetSection {
+                max_turns: 8,
+                max_report_bytes: 1 << 20,
+                max_log_bytes: 1 << 25,
+                max_verification_commands: 4,
+                max_continuation_refs: 4,
+            },
+            invariant_set: Some(WorkerInvariantSetSection {
+                id: "set-1".into(),
+                revision: 1,
+                items: vec![InvariantItem::Id("no-todo".into())],
+            }),
+            invariant_sets: vec![WorkerInvariantSetSection {
+                id: "set-2".into(),
+                revision: 1,
+                items: vec![InvariantItem::Id("tests-pass".into())],
+            }],
+            capabilities: vec![],
+        });
+        assert!(installation.worker_dispatch().is_err());
+        let cfg = installation.workloop_config().unwrap();
+        assert_eq!(cfg.invariant_set.as_ref().unwrap().id, "set-1");
+        assert_eq!(cfg.invariant_sets.len(), 1);
+        assert_eq!(cfg.invariant_sets[0].id, "set-2");
+        assert!(cfg.invariant_set_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An absent `maintenance` section resolves to the approved
+    /// defaults (#329); every declared bound must be positive — `0`
+    /// is a configuration error, never "unlimited".
+    #[test]
+    fn maintenance_settings_defaults_and_rejects_zero() {
+        let (dir, mut installation) = installation("maintenance-defaults");
+        let defaults = installation.maintenance_settings().unwrap();
+        assert_eq!(defaults, MaintenanceConfig::default());
+        assert!(defaults.source_refresh_seconds > 0);
+
+        for field in [
+            "source_refresh_seconds",
+            "review_coverage_seconds",
+            "host_outbox_seconds",
+            "arm_revisit_seconds",
+            "recovery_scheduling_seconds",
+            "retention_sweep_seconds",
+            "attention_derivation_seconds",
+        ] {
+            let mut m = MaintenanceConfig::default();
+            match field {
+                "source_refresh_seconds" => m.source_refresh_seconds = 0,
+                "review_coverage_seconds" => m.review_coverage_seconds = 0,
+                "host_outbox_seconds" => m.host_outbox_seconds = 0,
+                "arm_revisit_seconds" => m.arm_revisit_seconds = 0,
+                "recovery_scheduling_seconds" => m.recovery_scheduling_seconds = 0,
+                "retention_sweep_seconds" => m.retention_sweep_seconds = 0,
+                _ => m.attention_derivation_seconds = 0,
+            }
+            installation.maintenance = Some(m);
+            assert!(
+                installation.maintenance_settings().is_err(),
+                "{field} = 0 must be a configuration error"
+            );
+        }
+
+        // A budget that cannot be added to a signed clock read would
+        // wrap the class deadline into the past and cut its phase on
+        // every item — refused like `0`, never silently bounded.
+        installation.maintenance = Some(MaintenanceConfig {
+            retention_sweep_seconds: u64::MAX,
+            ..MaintenanceConfig::default()
+        });
+        assert!(
+            installation.maintenance_settings().is_err(),
+            "a sub-budget past i64::MAX must be a configuration error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A partial section defaults the entries it does not declare
+    /// (#329); an unknown key refuses the whole load — a misspelled
+    /// budget can never silently revert to a default.
+    #[test]
+    fn maintenance_section_defaults_partial_and_refuses_unknown_keys() {
+        let dir = temp_root("maintenance-partial");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            "{\"actor_id\":\"a\",\"actor_kind\":\"human\",\"maintenance\":{\"source_refresh_seconds\":5}}",
+        )
+        .unwrap();
+        let installation = read(&path).unwrap().unwrap();
+        let m = installation.maintenance_settings().unwrap();
+        assert_eq!(m.source_refresh_seconds, 5);
+        assert_eq!(
+            m.host_outbox_seconds,
+            MaintenanceConfig::default().host_outbox_seconds
+        );
+
+        std::fs::write(
+            &path,
+            "{\"actor_id\":\"a\",\"actor_kind\":\"human\",\"maintenance\":{\"bogus_seconds\":1}}",
+        )
+        .unwrap();
+        let err = read(&path).unwrap_err();
+        assert!(err.contains("bogus_seconds"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The JSON record is the launch gate's floor carrier under the
+    /// two-file split (#321): `run` never loads the TOML profile, so
+    /// `capabilities_required` on the record is the runtime
+    /// counterpart of the profile's `[capabilities.required]` and
+    /// keeping them consistent is operator duty
+    /// (`docs/installation-config.md`, `docs/security/reviews/
+    /// issue-321-reviewer-identity-preflight-2026-12-16.md`). Pin the
+    /// composition the gate reads: a `capabilities_required.review`
+    /// list written in the file deserializes into the
+    /// `capability_floor(Review)` set `run` wires into the
+    /// supervisor — the floor engages when the record carries it,
+    /// and a floorless record composes nothing.
+    #[test]
+    fn a_record_carried_review_floor_reaches_capability_floor() {
+        let dir = temp_root("cap-floor");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "actor_id": "actor-floor",
+                "actor_kind": "automation",
+                "capabilities_required": {"review": ["mark_ready", "push_ref"]}
+            }"#,
+        )
+        .unwrap();
+        let installation = load_or_create(&path).unwrap();
+        let floor = installation.capability_floor(ActorRole::Review).unwrap();
+        assert_eq!(
+            floor,
+            [HostCapability::MarkReady, HostCapability::PushRef]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "the record's review floor composes at the gate's read"
+        );
+        // A role the record does not name has no configured floor —
+        // absent means nothing extra is demanded, never a leaked
+        // cross-role requirement.
+        assert!(
+            installation
+                .capability_floor(ActorRole::Publication)
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A floor name outside the closed host-capability vocabulary is
+    /// refused at the record's read — a misspelled requirement fails
+    /// closed here rather than silently dropping out of the launch
+    /// gate's question set.
+    #[test]
+    fn a_record_floor_with_an_unknown_capability_refuses_at_read() {
+        let (dir, mut installation) = installation("cap-floor-unknown");
+        installation.capabilities_required = [("review".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation
+            .capability_floor(ActorRole::Review)
+            .unwrap_err();
+        assert!(err.contains("capabilities_required.review"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole `capabilities_required` map validates at the
+    /// record's read (#321): a key outside the closed role vocabulary
+    /// refuses `workloop_config()` — a misspelled role could never
+    /// compose at the launch gate, so it fails the load rather than
+    /// sitting silently in the record.
+    #[test]
+    fn a_record_floor_keyed_by_an_unknown_role_refuses_config_resolution() {
+        let (dir, mut installation) = installation("cap-floor-role");
+        installation.capabilities_required = [("reveiw".into(), vec!["push_ref".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required"), "{err}");
+        assert!(err.contains("reveiw"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole-map validation covers roles the installation never
+    /// binds (#321): an unknown capability name under an unused role
+    /// is the same load failure — a floor that would never reach a
+    /// launch gate's question set still fails closed at the boundary.
+    #[test]
+    fn a_record_floor_under_an_unbound_role_still_validates() {
+        let (dir, mut installation) = installation("cap-floor-unused");
+        installation.capabilities_required = [("discussion".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required.discussion"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A floor naming a contract operation with no `HostAction`
+    /// variant is unsatisfiable on every transport (#837): the record's
+    /// read refuses it by the operation name — a `run` startup
+    /// failure, not a per-launch refusal forever.
+    #[test]
+    fn a_record_floor_naming_an_unimplementable_operation_refuses_at_read() {
+        for (capability, operation) in [
+            ("inline_comment", "post_inline_comment"),
+            ("approve", "approve_change"),
+            ("request_changes", "request_changes"),
+        ] {
+            let (dir, mut installation) = installation("cap-floor-unsatisfiable");
+            installation.capabilities_required = [("review".into(), vec![capability.into()])]
+                .into_iter()
+                .collect();
+            let err = installation
+                .capability_floor(ActorRole::Review)
+                .unwrap_err();
+            assert!(err.contains("capabilities_required.review"), "{err}");
+            assert!(err.contains(capability), "{err}");
+            assert!(err.contains(operation), "{err}");
+            // The whole-map read refuses the same defect.
+            let err = installation.workloop_config().unwrap_err();
+            assert!(err.contains(operation), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
