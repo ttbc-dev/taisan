@@ -512,3 +512,46 @@ fn path_scope_evaluates_the_same_matrix_and_reports_conflicts() {
         PathDecision::Forbidden { .. }
     ));
 }
+
+#[test]
+fn a_dangling_symlink_resolves_to_its_target_not_the_link_spelling() {
+    let root = Root::new("dangling");
+    // `public/link -> ../secret/missing` is dangling (the target
+    // directory does not exist yet), so `canonicalize` fails on the
+    // link itself. The physical path is still `secret/missing/file`, not
+    // the literal link spelling under `public`.
+    std::os::unix::fs::symlink(
+        Path::new("../secret/missing"),
+        root.path().join("public/link"),
+    )
+    .unwrap();
+    let forbidden = vec!["secret".to_string()];
+    assert!(
+        path_forbidden(root.path(), Path::new("public/link/file"), &forbidden),
+        "a dangling symlink into the denied tree bypassed the deny"
+    );
+    assert!(
+        !path_allowed(
+            root.path(),
+            Path::new("public/link/file"),
+            &["public".to_string()]
+        ),
+        "a dangling symlink escaped the allowed tree but was granted"
+    );
+    // A symlink loop has an undetermined target: both directions fail
+    // closed rather than resolving to the literal link path.
+    let loop_a = root.path().join("public/loop-a");
+    let loop_b = root.path().join("public/loop-b");
+    std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+    std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+    assert!(path_forbidden(
+        root.path(),
+        Path::new("public/loop-a/file"),
+        &forbidden
+    ));
+    assert!(!path_allowed(
+        root.path(),
+        Path::new("public/loop-a/file"),
+        &["public".to_string()]
+    ));
+}

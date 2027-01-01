@@ -1848,6 +1848,7 @@ fn execution_redirecting_env_assignments_refuse() {
         "sudo PATH=public/bin cat public/file",
         "sudo GIT_SSH_COMMAND=public/x git fetch",
         "sudo GIT_SEQUENCE_EDITOR=public/editor git rebase -i",
+        "env 'BASH_FUNC_cat%%=() { cat secret/file; }' bash -c 'cat public/file'",
     ] {
         let refusal = evaluate_command(command, &policy).unwrap_err_or_else(|| {
             panic!("{command:?} admitted an execution-redirecting assignment")
@@ -1916,4 +1917,48 @@ fn non_identifier_env_assignment_is_stripped_and_inner_argv_evaluated() {
         "expected Unparseable, got {:?}",
         refusal.reason
     );
+}
+
+#[test]
+fn command_level_cwd_options_refuse_instead_of_checking_the_wrong_root() {
+    let root = Root::new("command-cwd");
+    // `git -C public ../secret/file` resolves `../secret/file` against
+    // `public`, landing on `secret/file`, while a root-relative check
+    // sees only `../secret/file` (outside the root). The cwd-selecting
+    // option refuses rather than clearing operands against the wrong root.
+    let policy = guard_policy(
+        root.path(),
+        &["git", "make", "tar", "ninja", "curl", "cat"],
+        &["secret"],
+    );
+    for command in [
+        "git -C public ../secret/file",
+        "git -Cpublic ../secret/file",
+        "make -C public ../secret/file",
+        "make --directory=public ../secret/file",
+        "tar -C public ../secret/file",
+        "tar -xC public ../secret/file",
+        "ninja -C public ../secret/file",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} shifted the resolution root"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::CommandRootShift { .. }),
+            "{command:?} refused for the wrong reason: {:?}",
+            refusal.reason
+        );
+    }
+    // Non-cwd options of the same commands and commands whose `-C` has a
+    // different meaning stay admitted.
+    assert!(evaluate_command("git -c user.name=x status", &policy).is_ok());
+    assert!(evaluate_command("curl -C - https://example.invalid", &policy).is_ok());
+    assert!(evaluate_command("git status", &policy).is_ok());
+    // A wrapper unwraps and evaluates its inner command under the same
+    // cwd-option refusal.
+    let refusal = evaluate_command("env git -C public ../secret/file", &policy)
+        .expect_err("the wrapped inner command must refuse too");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::CommandRootShift { .. }
+    ));
 }

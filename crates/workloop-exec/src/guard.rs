@@ -16,7 +16,8 @@
 //! characters, brace expansion, command substitution inside double
 //! quotes), wrapper options
 //! that shift the inner command's resolution root (`env -C`, `sudo -D`,
-//! `sudo -R`, `--chdir`, `--chroot`), `env`/`sudo` `NAME=value`
+//! `sudo -R`, `--chdir`, `--chroot`), command-level cwd options
+//! (`git -C`, `make -C`, `tar -C`, ...), `env`/`sudo` `NAME=value`
 //! assignments naming an execution-redirecting variable (`PATH`, shell
 //! startup files, `LD_*`/`DYLD_*` loader directives, spawned-helper and
 //! config-redirect names — the closed inventory below), cwd-mutating
@@ -146,6 +147,13 @@ pub enum RefusalReason {
     /// modeled — the `env` wrapper is the sanctioned spelling — so the
     /// segment refuses rather than match on the wrong identity.
     EnvAssignmentPrefix { token: String },
+    /// A command's own option selects a different working directory for
+    /// resolving its operands (for example `git -C`, `make -C`, `tar -C`),
+    /// shifting the root relative operands resolve against — the same
+    /// unevaluable root-shift as a wrapper's `env -C`/`sudo -D` option.
+    /// The evaluator models one root, so the option refuses rather than
+    /// check operands against the wrong root.
+    CommandRootShift { command: String, option: String },
     /// The program word is a shell builtin that mutates the shell's
     /// working directory (`cd`, `chdir`, `pushd`, `popd`), shifting the
     /// root every later segment's relative paths resolve against — the
@@ -212,6 +220,10 @@ impl fmt::Display for RefusalReason {
             Self::EnvAssignmentPrefix { token } => write!(
                 f,
                 "environment-assignment prefix '{token}' is not statically evaluable; use the env wrapper"
+            ),
+            Self::CommandRootShift { command, option } => write!(
+                f,
+                "command '{command}' option '{option}' shifts the resolution root and is not statically evaluable"
             ),
             Self::ResolutionRootShift { builtin } => write!(
                 f,
@@ -826,6 +838,21 @@ fn evaluate_segment(
         ));
     }
     let name = program_name(program);
+    // A command's own option may select a different working directory
+    // for resolving its operands (`git -C public ../secret/file`). The
+    // evaluator models one root, so an option that shifts it refuses
+    // rather than clearing operands against the wrong root.
+    if let Some(option) = command_cwd_option(&name, &segment.argv) {
+        return Err(refusal(
+            segment,
+            segment_index,
+            name.clone(),
+            RefusalReason::CommandRootShift {
+                command: name,
+                option,
+            },
+        ));
+    }
     // A path-qualified program word (`./tool`, `/abs/tool`) resolves
     // the file directly — it never goes through PATH — so it is
     // admitted only on its own spelling: a literal entry or a
@@ -1378,6 +1405,41 @@ fn path_candidate(token: &str) -> bool {
     true
 }
 
+/// The closed inventory of command-level options that select a
+/// different working directory for resolving the command's operands.
+/// The evaluator models exactly one resolution root, so a segment
+/// carrying such an option is refused instead of checked against the
+/// root the command will actually use.
+fn command_cwd_option(name: &str, argv: &[String]) -> Option<String> {
+    for arg in argv.iter().skip(1).map(String::as_str) {
+        if arg == "--" {
+            break;
+        }
+        let hits = match name {
+            "git" => arg == "-C" || (arg.starts_with("-C") && arg.len() > 2),
+            "make" | "gmake" | "ninja" => {
+                arg == "-C"
+                    || arg == "--directory"
+                    || arg.starts_with("--directory=")
+                    || (arg.starts_with("-C") && arg.len() > 2)
+            }
+            "tar" => {
+                arg == "-C"
+                    || arg == "--directory"
+                    || arg.starts_with("--directory=")
+                    || (arg.starts_with("-C") && arg.len() > 2)
+                    || (!arg.starts_with("--") && arg.starts_with('-') && arg[1..].contains('C'))
+            }
+            "hg" => arg == "--cwd" || arg.starts_with("--cwd="),
+            _ => false,
+        };
+        if hits {
+            return Some(arg.to_string());
+        }
+    }
+    None
+}
+
 fn is_env_assignment(token: &str) -> bool {
     let Some((name, _)) = token.split_once('=') else {
         return false;
@@ -1683,8 +1745,17 @@ const EXECUTION_REDIRECTING_ENV_VARS: &[&str] = &[
 /// `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`), cargo's per-target
 /// toolchain overrides (`CARGO_TARGET_*_LINKER`, `CARGO_TARGET_*_RUNNER`,
 /// `CARGO_TARGET_*_RUSTFLAGS`), and perl's `-M`-capable `PERL5*` family.
-const EXECUTION_REDIRECTING_ENV_PREFIXES: &[&str] =
-    &["LD_", "DYLD_", "GIT_CONFIG_", "CARGO_TARGET_", "PERL5"];
+const EXECUTION_REDIRECTING_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "GIT_CONFIG_",
+    "CARGO_TARGET_",
+    "PERL5",
+    // Bash imports exported shell functions from `BASH_FUNC_<name>%%`
+    // variables, so such an assignment can replace an allowed command
+    // with a hidden function body.
+    "BASH_FUNC_",
+];
 
 /// Whether an `env`/`sudo` assignment variable can redirect the inner
 /// command's execution — see [`EXECUTION_REDIRECTING_ENV_VARS`].

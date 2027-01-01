@@ -362,9 +362,28 @@ fn push_components(out: &mut PathBuf, path: &Path) {
     }
 }
 
+/// The most symlink targets one resolution may follow before the
+/// physical target is considered undetermined. A symlink loop is
+/// refused (fail-closed) rather than reported as an unresolved literal.
+const MAX_SYMLINK_HOPS: usize = 40;
+
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    match resolve_existing_prefix_bounded(path, 0) {
+        Some(resolved) => resolved,
+        // An undetermined physical target (a symlink loop, or an
+        // unreadable link) must fail closed: a trailing `..` leaves the
+        // canonical spelling unresolved, so the allow direction grants
+        // nothing and the deny direction refuses rather than clear.
+        None => path.join(".."),
+    }
+}
+
+fn resolve_existing_prefix_bounded(path: &Path, hops: usize) -> Option<PathBuf> {
     if let Ok(canonical) = path.canonicalize() {
-        return canonical;
+        return Some(canonical);
+    }
+    if hops >= MAX_SYMLINK_HOPS {
+        return None;
     }
     // Components are popped verbatim — `Path::iter`, unlike
     // `components()`, does not fold `.`/`..` — so resolution sees the
@@ -377,11 +396,34 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
             for part in suffix.iter().rev() {
                 result.push(part);
             }
-            return result;
+            return Some(result);
+        }
+        // A dangling symlink makes `canonicalize` fail even though the
+        // link itself exists. Treating it as a literal suffix would
+        // report the spelling under its link path while the filesystem
+        // resolves the target (or its missing remainder) elsewhere — a
+        // denied path behind such a link would pass. Follow the link
+        // target with the remaining suffix and resolve that instead.
+        if let Ok(metadata) = std::fs::symlink_metadata(&cursor)
+            && metadata.file_type().is_symlink()
+        {
+            let target = std::fs::read_link(&cursor).ok()?;
+            let mut expanded = if target.is_absolute() {
+                target
+            } else {
+                cursor
+                    .parent()
+                    .unwrap_or_else(|| Path::new("/"))
+                    .join(target)
+            };
+            for part in suffix.iter().rev() {
+                expanded.push(part);
+            }
+            return resolve_existing_prefix_bounded(&expanded, hops + 1);
         }
         let mut parts = cursor.iter();
         let Some(name) = parts.next_back().map(|name| name.to_os_string()) else {
-            return path.to_path_buf();
+            return Some(path.to_path_buf());
         };
         suffix.push(name);
         cursor = parts.as_path().to_path_buf();
