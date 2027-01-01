@@ -113,6 +113,13 @@ classification, verification pending-start replay, and normative docs).
   an ambiguous durable refusal (fail closed on unreadable ops). Covered by
   `an_ambiguous_stored_start_refusal_holds_the_endpoint_slot`.
 
+- **Finding (shadow review on `d7b2c52d`, security, blocker):** the
+  helpers inspected only the lexicographically-last receipt-bearing start
+  operation while `operations_for` sorts by operation id, so an older
+  ambiguous or corrupt receipt could be missed. **Disposition: fixed** —
+  both helpers now scan every receipt-bearing start operation: one
+  ambiguous refusal answers verbatim and one corrupt receipt fails closed
+  (follow-up PR #933).
 - **Finding (shadow review on `459b088d`, security, blocker):**
   `stored_ambiguous_start_verdict` converted an unreadable operation
   ledger into "no prior start" and let `op_start` re-run admission over a

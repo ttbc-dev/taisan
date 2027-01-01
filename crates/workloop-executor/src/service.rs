@@ -1845,25 +1845,28 @@ impl ExecutorService {
         let Ok(ops) = self.state.operations_for(request_id) else {
             return true;
         };
-        let Some(op) = ops
-            .iter()
+        // Every receipt-bearing start operation is inspected — never
+        // just the latest: the ledger sorts by operation id, not issue
+        // order, and a durable verdict is never superseded, so one
+        // ambiguous refusal or one corrupt receipt anywhere fails the
+        // slot closed.
+        ops.iter()
             .filter(|o| o.operation_kind == OperationKind::Start.as_str())
-            .rfind(|o| o.receipt_body_b64.is_some())
-        else {
-            return false;
-        };
-        let decoded = op
-            .receipt_body_b64
-            .as_deref()
-            .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
-            .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok());
-        match decoded {
-            None => true,
-            Some(receipt) => {
-                !workloop_core::executor::receipt_is_slot_saturation(&receipt)
-                    && !workloop_core::capacity::receipt_proves_never_started(&receipt)
-            }
-        }
+            .filter(|o| o.receipt_body_b64.is_some())
+            .any(|op| {
+                match op
+                    .receipt_body_b64
+                    .as_deref()
+                    .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
+                    .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok())
+                {
+                    None => true,
+                    Some(receipt) => {
+                        !workloop_core::executor::receipt_is_slot_saturation(&receipt)
+                            && !workloop_core::capacity::receipt_proves_never_started(&receipt)
+                    }
+                }
+            })
     }
 
     /// The durable start verdict a request's own fresh start id must
@@ -1891,33 +1894,42 @@ impl ExecutorService {
                 }));
             }
         };
-        let last = ops
+        // Every receipt-bearing start operation is inspected — never
+        // just the latest: the ledger sorts by operation id, not issue
+        // order, and a durable verdict is never superseded. The first
+        // ambiguous refusal answers the fresh start id verbatim; one
+        // corrupt receipt anywhere fails closed to `unknown`.
+        for op in ops
             .iter()
             .filter(|o| o.operation_kind == OperationKind::Start.as_str())
-            .rfind(|o| o.receipt_body_b64.is_some())?;
-        let decoded = last
-            .receipt_body_b64
-            .as_deref()
-            .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
-            .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok());
-        let Some(receipt) = decoded else {
-            return Some(json!({
-                "status": "unknown",
-                "reason": "unavailable",
-                "diagnostic": "the stored start receipt is unreadable; the executor cannot prove the start outcome",
-            }));
-        };
-        if receipt.result.get("status").and_then(|s| s.as_str()) != Some("refused")
-            || workloop_core::executor::receipt_is_slot_saturation(&receipt)
-            || workloop_core::capacity::receipt_proves_never_started(&receipt)
+            .filter(|o| o.receipt_body_b64.is_some())
         {
-            // A transient saturation answer, a never-started proof, or
-            // an `unknown` outcome: the prepared record re-runs
-            // admission on the fresh start id (an unknown outcome with
-            // a `prepared` record never committed its start intent).
-            return None;
+            let decoded = op
+                .receipt_body_b64
+                .as_deref()
+                .and_then(|b| crate::auth::base64_nopad_decode(b).ok())
+                .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok());
+            let Some(receipt) = decoded else {
+                return Some(json!({
+                    "status": "unknown",
+                    "reason": "unavailable",
+                    "diagnostic": "the stored start receipt is unreadable; the executor cannot prove the start outcome",
+                }));
+            };
+            if receipt.result.get("status").and_then(|s| s.as_str()) != Some("refused")
+                || workloop_core::executor::receipt_is_slot_saturation(&receipt)
+                || workloop_core::capacity::receipt_proves_never_started(&receipt)
+            {
+                // A transient saturation answer, a never-started
+                // proof, or an `unknown` outcome: the prepared record
+                // re-runs admission on the fresh start id (an unknown
+                // outcome with a `prepared` record never committed its
+                // start intent).
+                continue;
+            }
+            return Some(receipt.result);
         }
-        Some(receipt.result)
+        None
     }
 
     // -----------------------------------------------------------------
