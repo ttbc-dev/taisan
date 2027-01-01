@@ -16,6 +16,13 @@ const TAP_OTHER_FAILURE: &str = "not ok 2207 - the readiness deadline starts aft
 
 const TAP_SUMMARY_ONLY: &str = "# tests 3523\n# pass 3521\n# fail 2\n";
 
+const RUSTFMT_DIFF_ONE: &str = "Diff in /tmp/canary-run/src/lib.rs:12:\n fn main() {\n\u{1b}[31m-    let x=1;\n\u{1b}[0m\u{1b}[32m+    let x = 1;\n\u{1b}[0m }\n\n";
+
+const RUSTFMT_DIFF_SHIFTED: &str = "Diff in /tmp/other-run/src/lib.rs:99:\n fn main() {\n\u{1b}[31m-    let x=1;\n\u{1b}[0m\u{1b}[32m+    let x = 1;\n\u{1b}[0m }\n\n";
+
+const RUSTFMT_DIFF_OTHER_FILE: &str =
+    "Diff in /tmp/canary-run/src/other.rs:1:\n-fn y(){}\n+fn y() {}\n\n";
+
 /// Seed one bound result for `verification_argv[1]` with an explicit
 /// outcome and captured output.
 #[allow(clippy::too_many_arguments)]
@@ -504,6 +511,85 @@ fn unknown_failure_identity_does_not_increment_or_authorize_automatic_fix() {
         execution(&rig.store, &rig.execution_id).repair_prerequisites,
         vec![RepairPrerequisite::AutomaticRequeue]
     );
+}
+
+#[test]
+fn rustfmt_diff_failure_identity_authorizes_automatic_fix_requeue() {
+    let (cfg, rig) = mechanical_failure_rig("ic-914-rustfmt", RUSTFMT_DIFF_ONE, 2);
+    let first = usage(&rig);
+    assert_eq!(
+        first.equivalent_failure_streak, 1,
+        "a rustfmt diff is a classifiable failure identity"
+    );
+    let first_signature = first.equivalent_signature.clone().expect("signature");
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "a known format failure authorizes the bounded automatic fix: {e:?}"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Fix),
+        "the continuation role is Fix: {e:?}"
+    );
+    let decision = invariant_violation_decisions(&rig)
+        .into_iter()
+        .next()
+        .expect("invariant violation recorded");
+    assert!(
+        !decision.detail.contains("failure identity is unknown"),
+        "format diff must not fall into the unclassifiable hold: {decision:?}"
+    );
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(
+        scan.requeued, 1,
+        "the automatic Fix requeue is admitted: {scan:?}"
+    );
+
+    // A different run root and shifted line number normalize to the
+    // same identity, so the second occurrence reaches the limit.
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.fix_invocations_used = 1;
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    add_fix_revision(
+        &rig,
+        &cfg,
+        "inv-fix-914-rustfmt",
+        "head-fix-914-rustfmt",
+        Some(RUSTFMT_DIFF_SHIFTED),
+    );
+    settle_once(&rig, &cfg);
+    let after = usage(&rig);
+    assert_eq!(after.equivalent_failure_streak, 2);
+    assert_eq!(after.equivalent_signature, Some(first_signature));
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "repeated identical format failure stops at the limit: {e:?}"
+    );
+    assert!(e.next_role.is_none(), "no further automatic Fix: {e:?}");
+
+    // A different file is a distinct format identity and resets the streak.
+    let (cfg, rig) = mechanical_failure_rig("ic-914-rustfmt-other", RUSTFMT_DIFF_ONE, 2);
+    let first_signature = usage(&rig).equivalent_signature.expect("signature");
+    consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    add_fix_revision(
+        &rig,
+        &cfg,
+        "inv-fix-914-rustfmt-other",
+        "head-fix-914-rustfmt-other",
+        Some(RUSTFMT_DIFF_OTHER_FILE),
+    );
+    settle_once(&rig, &cfg);
+    let after = usage(&rig);
+    assert_eq!(after.equivalent_failure_streak, 1);
+    assert_ne!(after.equivalent_signature, Some(first_signature));
 }
 
 #[test]

@@ -138,6 +138,13 @@ impl FailureIdentityCollector {
             self.rust_test_target = Some(target);
             return;
         }
+        if let Some(diff) = canonical_rustfmt_diff_line(trimmed) {
+            self.eslint_file = None;
+            if push_unique(&mut self.diagnostics, diff, MAX_DIAGNOSTIC_IDENTITIES) {
+                self.overflowed = true;
+            }
+            return;
+        }
         if let Some(path) = eslint_filename_line(trimmed) {
             self.eslint_file = Some(path);
             return;
@@ -320,6 +327,9 @@ pub const FAILURE_KIND_TAP_NOT_OK: &str = "tap_not_ok";
 pub const FAILURE_KIND_RUST_TEST: &str = "rust_test";
 /// Stable kind marker for a lint/compiler diagnostic failure line.
 pub const FAILURE_KIND_DIAGNOSTIC: &str = "diagnostic";
+/// Stable kind marker for a `cargo fmt --check` / `rustfmt --check`
+/// source-file diff header (`Diff in <path>:<line>:`).
+pub const FAILURE_KIND_RUSTFMT_DIFF: &str = "rustfmt_diff";
 
 /// Extract the normalized, sorted, deduplicated failure identity set
 /// from one failed verification output (#914).
@@ -388,6 +398,16 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
         }
         if let Some(target) = cargo_test_target(line) {
             rust_test_target = Some(target);
+            continue;
+        }
+        if let Some(diff) = canonical_rustfmt_diff_line(line) {
+            eslint_file = None;
+            saw_failure_line = true;
+            let path = rustfmt_diff_path(&diff)?;
+            record_normalized_identity(
+                &mut identities,
+                format!("{FAILURE_KIND_RUSTFMT_DIFF}:{path}"),
+            )?;
             continue;
         }
         if let Some(path) = eslint_filename_line(line) {
@@ -659,6 +679,7 @@ fn eslint_filename_line(line: &str) -> Option<String> {
         || trimmed.starts_with("Running ")
         || trimmed.starts_with("Doc-tests ")
         || trimmed.starts_with("test ")
+        || trimmed.starts_with("Diff in ")
         || is_rustc_error_header("", trimmed)
     {
         return None;
@@ -1127,6 +1148,42 @@ fn strip_tap_directive(description: &str) -> &str {
         }
     }
     description
+}
+
+/// Parse a `cargo fmt --check` / `rustfmt --check` diff header:
+/// `Diff in <path>:<line>:` (current rustfmt) or
+/// `Diff in <path> at line <line>:` (older form). Returns the normalized
+/// source path with temp roots and line/column positions removed; the
+/// colorized diff body lines are not part of the identity.
+fn rustfmt_diff_path(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("Diff in ")?;
+    let rest = rest.strip_suffix(':')?;
+    let (raw_path, line_number) = if let Some((path, number)) = rest.rsplit_once(':') {
+        (path, number)
+    } else {
+        rest.rsplit_once(" at line ")?
+    };
+    if !digits(line_number) {
+        return None;
+    }
+    let path = normalize_diagnostic_path(raw_path);
+    (!path.is_empty()).then_some(path)
+}
+
+/// Canonical bounded rustfmt diff header. Long paths are bounded with a
+/// digest tail into a parseable `Diff in <path>:1:` header so the raw
+/// output and its retained excerpt normalize to the same identity.
+fn canonical_rustfmt_diff_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let path = rustfmt_diff_path(trimmed)?;
+    if trimmed.chars().count() <= MAX_FAILURE_IDENTITY_CHARS {
+        return Some(trimmed.to_string());
+    }
+    const PREFIX_AND_LOCATION: &str = "Diff in :1:";
+    let budget = MAX_FAILURE_IDENTITY_CHARS - PREFIX_AND_LOCATION.chars().count();
+    let bounded_path = bound_component(&path, budget, "verification-failure-rustfmt-diff-path-v1");
+    Some(format!("Diff in {bounded_path}:1:"))
 }
 
 fn normalized_diagnostic_identity(line: &str, eslint_path: Option<&str>) -> Option<String> {
@@ -2446,6 +2503,84 @@ error: test failed, to rerun pass `--lib`\n"
                 "aggregate summary lines are not retained as identities: {summary:?}"
             );
         }
+    }
+
+    #[test]
+    fn normalized_failure_identities_classify_rustfmt_diff_headers() {
+        let diff = |path: &str, line: u32| {
+            format!(
+                "Diff in {path}:{line}:\n fn main() {{\n\u{1b}[31m-    let x=1;\n\u{1b}[0m\u{1b}[32m+    let x = 1;\n\u{1b}[0m }}\n\n"
+            )
+        };
+        let a = normalized_failure_identities(&diff("/tmp/run-aaa/src/a.rs", 12))
+            .expect("a rustfmt diff is a known failure identity");
+        let shifted = normalized_failure_identities(&diff("/tmp/run-bbb/src/a.rs", 99))
+            .expect("a shifted rustfmt diff is known");
+        assert_eq!(a, shifted, "temp roots and line positions stay volatile");
+        assert_eq!(
+            a,
+            vec![format!("{FAILURE_KIND_RUSTFMT_DIFF}:<tmp>/src/a.rs")]
+        );
+
+        let other = normalized_failure_identities(&diff("/tmp/run-aaa/src/b.rs", 12))
+            .expect("other file diff is known");
+        assert_ne!(a, other, "different files are distinct failure identities");
+
+        let both = format!(
+            "{}{}",
+            diff("/tmp/run-aaa/src/a.rs", 12),
+            diff("/tmp/run-aaa/src/b.rs", 30)
+        );
+        let both_reordered = format!(
+            "{}{}",
+            diff("/tmp/run-ccc/src/b.rs", 3),
+            diff("/tmp/run-ddd/src/a.rs", 77)
+        );
+        assert_eq!(
+            normalized_failure_identities(&both),
+            normalized_failure_identities(&both_reordered),
+            "the normalized set is order and position independent"
+        );
+
+        let legacy = "Diff in /tmp/run-aaa/src/a.rs at line 8:\n-fn x(){}\n+fn x() {}\n";
+        assert_eq!(
+            normalized_failure_identities(legacy),
+            Some(a.clone()),
+            "the older rustfmt header form carries the same identity"
+        );
+
+        let retained = failure_identities(&both);
+        assert!(
+            retained
+                .iter()
+                .any(|line| line.starts_with("Diff in ") && line.contains("a.rs")),
+            "the format diff identity is retained for excerpt trimming: {retained:?}"
+        );
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(
+            reextracted,
+            normalized_failure_identities(&both).unwrap(),
+            "retention round-trips the format diff identity"
+        );
+
+        let long_path = format!("/tmp/run-aaa/src/{}/file.rs", "deep/".repeat(80));
+        let long_output = diff(&long_path, 12);
+        let long_raw = normalized_failure_identities(&long_output).expect("known long diff");
+        assert!(
+            long_raw
+                .iter()
+                .all(|id| id.chars().count() <= MAX_FAILURE_IDENTITY_CHARS),
+            "long rustfmt path identity is bounded: {long_raw:?}"
+        );
+        let long_retained = failure_identities(&long_output);
+        let long_reextracted = normalized_failure_identities(&long_retained.join("\n"))
+            .expect("known retained long rustfmt diff");
+        assert_eq!(long_reextracted, long_raw);
+        assert_eq!(
+            failure_identities("Diff in /tmp/run-aaa/src/a.rs:12:\n").len(),
+            1
+        );
     }
 
     #[test]

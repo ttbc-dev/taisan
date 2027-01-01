@@ -137,16 +137,30 @@ pub const CLOUD_REVIEW_DESCRIBE_INNER_BUDGET_MILLIS: u64 =
 /// bounded-retry shape (named count, named delay).
 pub const DESCRIBE_PROBE_RETRY_DELAY_MILLIS: u64 = 200;
 
-/// Scheduling slack for the bounded retry attempts — timer overshoot
-/// and per-attempt overhead so the exact outer-bound accounting is not
-/// tripped by a few milliseconds of drift.
+/// Shim-side scheduling slack for the cloud-review delegate attempt
+/// window (#810): timer overshoot and spawn/handoff overhead so the
+/// parent does not cut off a shim that is reporting its own classified
+/// failure. The endpoint's bounded describe retry reserves its own
+/// per-attempt overhead below instead of borrowing this shim window
+/// allowance.
 pub const DESCRIBE_RETRY_SCHEDULING_SLACK_MILLIS: u64 = 500;
 
+/// Per-attempt spawn/scheduling allowance reserved by the endpoint for
+/// every bounded describe attempt. Each attempt spawns a fresh probe
+/// process and captures its identity, and parallel verification load
+/// can add hundreds of milliseconds before the child runs; the old
+/// single shared 500 ms allowance let two `/bin/false` attempts stop
+/// at 2/3 attempts under parallel test load (the #422 Canary flake).
+/// Reserving this allowance per attempt keeps retry admission honest
+/// and deterministic for all `DESCRIBE_PROBE_ATTEMPTS` attempts.
+pub const DESCRIBE_PROBE_ATTEMPT_OVERHEAD_MILLIS: u64 = 2000;
+
 /// The retry budget reserved inside the outer bound: the pauses between
-/// the bounded attempts plus the scheduling slack.
+/// the bounded attempts plus one spawn/scheduling overhead allowance
+/// per bounded attempt.
 pub const DESCRIBE_RETRY_BUDGET_MILLIS: u64 = (DESCRIBE_PROBE_ATTEMPTS as u64 - 1)
     * DESCRIBE_PROBE_RETRY_DELAY_MILLIS
-    + DESCRIBE_RETRY_SCHEDULING_SLACK_MILLIS;
+    + DESCRIBE_PROBE_ATTEMPTS as u64 * DESCRIBE_PROBE_ATTEMPT_OVERHEAD_MILLIS;
 
 /// Grace between SIGTERM and SIGKILL on a shim's child process group —
 /// the same grace the shims apply to any child (`procutil` `KILL_GRACE`
@@ -347,7 +361,18 @@ mod tests {
         assert_eq!(
             DESCRIBE_RETRY_BUDGET,
             DESCRIBE_PROBE_RETRY_DELAY * (DESCRIBE_PROBE_ATTEMPTS as u32 - 1)
-                + Duration::from_millis(DESCRIBE_RETRY_SCHEDULING_SLACK_MILLIS)
+                + Duration::from_millis(
+                    DESCRIBE_PROBE_ATTEMPTS as u64 * DESCRIBE_PROBE_ATTEMPT_OVERHEAD_MILLIS
+                )
+        );
+        // #422 Canary flake: every bounded attempt owns a full
+        // spawn/scheduling allowance, so fast failing probes are
+        // retried under parallel load instead of stopping early at 2/3.
+        assert!(
+            DESCRIBE_RETRY_BUDGET
+                >= Duration::from_millis(
+                    DESCRIBE_PROBE_ATTEMPTS as u64 * DESCRIBE_PROBE_ATTEMPT_OVERHEAD_MILLIS
+                )
         );
         // The old 5 s outer bound was smaller than the inner budget;
         // the single source keeps both on the same side of that line.
