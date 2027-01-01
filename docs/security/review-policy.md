@@ -8,16 +8,20 @@ what depth, and where the results are recorded. It complements `SECURITY.md`
 
 | Layer | Coverage | Enforcement |
 | --- | --- | --- |
-| `rust.yml` CI | `cargo fmt --check`, `cargo build --workspace`, `cargo test --workspace` (including the `workloop-executor` contract suite under bwrap), `cargo clippy --workspace --all-targets -- -D warnings` | every PR and every push to `main` |
+| `rust.yml` CI | `cargo fmt --check`, `cargo build --workspace`, `cargo test --workspace` (including the `workloop-executor` contract suite under bwrap), `cargo clippy --workspace --all-targets -- -D warnings` | every PR and every push to `main` (code-surface paths; docs-only PRs short-circuit the `gate` step) |
 | Dependency scanning | Dependabot version updates weekly for `cargo` and `github-actions` (`.github/dependabot.yml`, 7-day cooldown) + Dependabot security updates (repo setting); no `cargo audit`/`cargo deny` lockfile vetting | weekly + advisory-driven |
-| Secret scanning | GitHub secret scanning with push protection (repo setting); no committed in-CI scanner (Gitleaks/TruffleHog) | every push |
+| Secret scanning (CI) | Gitleaks full-history scan over committed objects, digest-pinned image (`.github/workflows/gitleaks.yml`), with the owner-curated `.gitleaksignore`; a PR-side suppression gate rejects changes to the allowlist/config or inline allow markers and the scan masks the allowlist with the base branch's copy | every PR and every push to `main` |
+| Secret scanning (GitHub) | GitHub secret scanning with push protection (repo setting) | every push |
+| Semantic scanning (SAST) | CodeQL `security-extended` for `rust` and `actions` (`.github/workflows/codeql.yml`); restricted PR tokens keep SARIF as a workflow artifact instead of uploading it to Code Scanning | every PR touching `crates/**`, Cargo manifests/lockfile, `rust-toolchain*`, `**/build.rs`, or the workflow; every push to `main`; nightly schedule |
 
-The remaining gaps mean credential-adjacent changes still lean on the
-review layers below — Dependabot covers scheduled and advisory bumps,
-but nothing runs `cargo audit`-style vetting of the lockfile in CI, and
-the two GitHub-side scanners are repo settings, not committed
-configuration. If a scanner lands in the tree later, this table is where
-it is announced — the trigger tiers stay unchanged.
+The remaining gap is dependency advisory coverage beyond Dependabot's
+scheduled and advisory-driven bumps: nothing runs `cargo audit` or
+`cargo deny` lockfile vetting in CI, and GitHub secret scanning
+(including push protection) remains a repository setting rather than
+committed configuration. Gitleaks and CodeQL are committed workflows;
+the Gitleaks suppression set is owner-curated on `main` and reviewed in
+PRs. If another scanner lands in the tree later, this table is where it
+is announced — the trigger tiers stay unchanged.
 
 ## Review layers
 
