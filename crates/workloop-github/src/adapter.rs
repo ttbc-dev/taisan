@@ -70,7 +70,7 @@ use workloop_core::work::{
 use crate::api::{
     ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteMergeability,
     RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread, RemoteThreadComment,
-    RepositoryPermissions,
+    RepositoryPermissions, TRANSPORT_UNSUPPORTED_PREFIX,
 };
 use crate::credential::{
     AccessLevel, CredentialError, CredentialProviders, ResolvedCredential, resolve_credential,
@@ -608,6 +608,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         observation: Observation,
         now_unix_seconds: i64,
     ) -> Result<IngestReceipt, StoreError> {
+        let mut observation = observation;
+        // A local CLI usage/capability defect never reached the host, so
+        // it must never settle an intent `failed` or mint a blind retry.
+        // Even a per-action write branch that recorded the transport's
+        // definite `Refused` as a failed receipt is normalized here to an
+        // outstanding `unknown` carrying the defect reason.
+        if let ObservationFact::HostActionResult { status, .. } = &mut observation.fact
+            && let HostActionStatus::Failed { reason } = status
+            && reason.starts_with(TRANSPORT_UNSUPPORTED_PREFIX)
+        {
+            let detail = std::mem::take(reason);
+            *status = HostActionStatus::Unknown {
+                reason: format!("read refused: {detail}"),
+            };
+        }
         handle_observation(store, config, &observation, now_unix_seconds)
     }
 
@@ -671,6 +686,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         &intent.work_id,
                         OutboxHoldKind::Skipped,
                         reason,
+                    )?;
+                }
+                AttemptOutcome::TransportIncompatible(reason) => {
+                    record_outbox_hold(
+                        store,
+                        &intent.action_id,
+                        &intent.work_id,
+                        OutboxHoldKind::Skipped,
+                        &format!("transport_incompatible: {reason}"),
                     )?;
                 }
             }
@@ -808,6 +832,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     report.skipped.push(SkippedIntent {
                         action_id: action_id.clone(),
                         reason,
+                    });
+                }
+                AttemptOutcome::TransportIncompatible(reason) => {
+                    record_outbox_hold(
+                        store,
+                        &action_id,
+                        &work_id,
+                        OutboxHoldKind::Skipped,
+                        &format!("transport_incompatible: {reason}"),
+                    )?;
+                    report.skipped.push(SkippedIntent {
+                        action_id: action_id.clone(),
+                        reason: "transport_incompatible",
                     });
                 }
                 AttemptOutcome::Crashed => {
@@ -4458,6 +4495,33 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }
                         // A refused read proves nothing about the prior
                         // write's outcome — the intent stays unknown.
+                        // A local transport defect names itself in the
+                        // durable unknown receipt instead of vanishing.
+                        RemoteEffect::Refused { reason }
+                            if reason.starts_with(TRANSPORT_UNSUPPORTED_PREFIX) =>
+                        {
+                            let reason = format!("read refused: {reason}");
+                            let recorded = match &intent.status {
+                                HostActionStatus::Unknown { reason } => Some(reason.as_str()),
+                                _ => None,
+                            };
+                            if recorded != Some(reason.as_str())
+                                && !recorded
+                                    .is_some_and(|r| Self::protected_unknown_reason(&intent, r))
+                            {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(ObservationFact::HostActionResult {
+                                        action_id: intent.action_id.clone(),
+                                        authenticated_actor: None,
+                                        status: HostActionStatus::Unknown { reason },
+                                        effects: vec![],
+                                    }),
+                                    now_unix_seconds,
+                                )?;
+                            }
+                        }
                         RemoteEffect::Refused { .. } | RemoteEffect::Indeterminate { .. } => {}
                     }
                 }
@@ -4668,6 +4732,30 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }
                     RemoteEffect::Absent { reason } => {
                         terminal = record(self, HostActionStatus::Failed { reason }, vec![])?;
+                    }
+                    RemoteEffect::Refused { reason }
+                        if reason.starts_with(TRANSPORT_UNSUPPORTED_PREFIX) =>
+                    {
+                        let reason = format!("read refused: {reason}");
+                        let recorded = match &intent.status {
+                            HostActionStatus::Unknown { reason } => Some(reason.as_str()),
+                            _ => None,
+                        };
+                        if recorded != Some(reason.as_str())
+                            && !recorded.is_some_and(|r| Self::protected_unknown_reason(&intent, r))
+                        {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(ObservationFact::HostActionResult {
+                                    action_id: intent.action_id.clone(),
+                                    authenticated_actor: None,
+                                    status: HostActionStatus::Unknown { reason },
+                                    effects: vec![],
+                                }),
+                                now_unix_seconds,
+                            )?;
+                        }
                     }
                     // A refused read proves nothing about the prior
                     // write's outcome — the intent stays unknown.
@@ -5724,6 +5812,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 return Ok(AttemptOutcome::Attempted);
             }
             RemoteEffect::Refused { reason } => {
+                if reason.starts_with(TRANSPORT_UNSUPPORTED_PREFIX) {
+                    // The local CLI rejected its own flags before any
+                    // request reached the host: a transport defect, not
+                    // a host refusal. Keep the pending intent pending,
+                    // hand the drain the distinct skip class and the
+                    // full defect detail, and never issue a blind write.
+                    return Ok(AttemptOutcome::TransportIncompatible(reason));
+                }
                 // A definite refusal of the precondition read is the
                 // promised failed receipt, exactly like the lower
                 // per-action `Err(ApiError::Refused)` branch — never an

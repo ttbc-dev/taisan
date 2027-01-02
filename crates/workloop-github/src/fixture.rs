@@ -276,6 +276,12 @@ pub(crate) enum AttemptOutcome {
     /// instance, the Execution is missing, or its `host_write` grant is
     /// denied.
     Skipped(&'static str),
+    /// The local CLI transport lacks a capability its calls require
+    /// (for example `gh api --slurp`). No host request was possible;
+    /// the intent stays `pending` and the full transport-defect reason
+    /// rides the durable hold, while the report names the distinct
+    /// `transport_incompatible` class.
+    TransportIncompatible(String),
     /// A credential failure blocked the write before any host call;
     /// the intent stays `pending` and the pass reports the class.
     CredentialBlocked(&'static str),
@@ -1770,6 +1776,19 @@ impl FixtureGithub {
                     report.skipped.push(SkippedIntent {
                         action_id: action_id.clone(),
                         reason,
+                    });
+                }
+                AttemptOutcome::TransportIncompatible(reason) => {
+                    record_outbox_hold(
+                        store,
+                        &action_id,
+                        &work_id,
+                        OutboxHoldKind::Skipped,
+                        &format!("transport_incompatible: {reason}"),
+                    )?;
+                    report.skipped.push(SkippedIntent {
+                        action_id: action_id.clone(),
+                        reason: "transport_incompatible",
                     });
                 }
                 // The test-armed crash point: the remote mutation
