@@ -9,8 +9,13 @@
 //! process's argv, logs, or records.
 //!
 //! Failure classification follows the trait contract:
-//! - a spawn failure or a definite HTTP 4xx is [`ApiError::Refused`] —
-//!   the host (or the transport itself) refused before any effect;
+//! - a spawn failure, a definite HTTP 4xx, or a CLI usage error (an
+//!   unknown flag/command or missing flag argument before any request
+//!   left the process) is [`ApiError::Refused`] — the host (or the
+//!   transport itself) refused before any effect; a CLI usage error
+//!   carries the `transport.unsupported:` reason prefix so the
+//!   adapter holds an intent pending/unknown for operator repair
+//!   rather than settling it `failed`;
 //! - a 5xx, a transient status (408/429, or a 403 naming a rate
 //!   limit — the request never reached a verdict), a lost/garbled
 //!   response, or an unclassifiable non-zero exit is
@@ -55,13 +60,19 @@ use crate::api::{
     ApiError, DeadlineCut, GitHubApi, PermissionEvidence, PullState, ReadyAttribution,
     RemoteCheckRun, RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview,
     RemoteReviewFinding, RemoteReviewThread, RemoteThreadComment, RemoteThreadOwner,
-    RepositoryPermissions,
+    RepositoryPermissions, TRANSPORT_UNSUPPORTED_PREFIX,
 };
 use crate::credential::{AccessLevel, CredentialError, InstallationAssertion, ResolvedCredential};
 
 /// Default per-call ceiling for one `gh` subprocess. A hung transport
 /// must not stall the adapter loop forever.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The `gh api` flags every list call in this transport requires.
+/// The startup probe reads `gh api --help` for these features — a
+/// capability check, never a version-number floor, so a distro build
+/// that advertises them is compatible regardless of its version.
+pub const REQUIRED_GH_API_FLAGS: &[&str] = &["--paginate", "--slurp"];
 
 /// Ceiling on one subprocess's captured output. `--paginate --slurp`
 /// reads every page into one response; an unbounded read would let a
@@ -163,6 +174,49 @@ struct GhOutput {
     stderr: String,
 }
 
+/// A local `gh` binary that cannot serve the flags [`GhCliApi`]'s calls
+/// require (or whose capability probe itself failed). Names the
+/// observed `gh` version and every missing required flag so the
+/// operator gets an actionable startup diagnostic instead of an opaque
+/// transport fallback later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportIncompatibility {
+    /// The observed `gh` version string (or `"unknown"` when even
+    /// `gh --version` could not be read).
+    pub gh_version: String,
+    /// Required `gh api` flags the help output does not advertise.
+    pub missing_features: Vec<String>,
+    /// Additional probe detail (a spawn failure, a non-zero help
+    /// exit, or the diagnostic suffix).
+    pub detail: Option<String>,
+}
+
+impl std::fmt::Display for TransportIncompatibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.missing_features.is_empty() {
+            write!(
+                f,
+                "gh CLI transport incompatible: gh {}: {}",
+                self.gh_version,
+                self.detail.as_deref().unwrap_or("capability probe failed")
+            )
+        } else {
+            write!(
+                f,
+                "gh CLI transport incompatible: gh {} does not advertise required `gh api`                  flag(s): {}",
+                self.gh_version,
+                self.missing_features.join(", ")
+            )?;
+            if let Some(detail) = &self.detail {
+                write!(f, " ({detail})")?;
+            }
+            Ok(())
+        }
+    }
+}
+
+impl std::error::Error for TransportIncompatibility {}
+
 /// The `gh`-CLI transport. Construct with [`GhCliApi::new`] for the
 /// `gh` on `PATH`, or [`GhCliApi::with_gh`] to pin an executable —
 /// the test suite uses the latter to drive stub binaries.
@@ -260,6 +314,116 @@ impl GhCliApi {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Probe the local `gh` binary for every flag [`GhCliApi`]'s calls
+    /// require (`gh api --paginate --slurp`). Feature-based: reads
+    /// `gh api --help` output rather than comparing version numbers,
+    /// so a distro build is judged by what it advertises. The probe is
+    /// local and read-only — only `gh --version` and `gh api --help`,
+    /// no network access, no credential required or injected (token
+    /// environment variables are scrubbed from the probe children) —
+    /// and bounded by this transport's existing subprocess timeout.
+    pub fn probe_transport(&self) -> Result<(), TransportIncompatibility> {
+        let version = match self.run_probe(&["--version"], "gh --version") {
+            Ok(output) if output.success => {
+                parse_gh_version(&output.stdout).unwrap_or_else(|| "unknown".into())
+            }
+            Ok(output) => {
+                return Err(TransportIncompatibility {
+                    gh_version: "unknown".into(),
+                    missing_features: REQUIRED_GH_API_FLAGS
+                        .iter()
+                        .map(|flag| (*flag).to_string())
+                        .collect(),
+                    detail: Some(format!(
+                        "gh --version exited non-zero: {}",
+                        probe_detail(&output)
+                    )),
+                });
+            }
+            Err(error) => {
+                return Err(TransportIncompatibility {
+                    gh_version: "unknown".into(),
+                    missing_features: REQUIRED_GH_API_FLAGS
+                        .iter()
+                        .map(|flag| (*flag).to_string())
+                        .collect(),
+                    detail: Some(format!("gh --version probe failed: {error:?}")),
+                });
+            }
+        };
+        let help = match self.run_probe(&["api", "--help"], "gh api --help") {
+            Ok(output) => output,
+            Err(error) => {
+                return Err(TransportIncompatibility {
+                    gh_version: version,
+                    missing_features: REQUIRED_GH_API_FLAGS
+                        .iter()
+                        .map(|flag| (*flag).to_string())
+                        .collect(),
+                    detail: Some(format!("gh api --help probe failed: {error:?}")),
+                });
+            }
+        };
+        let help_text = if help.stderr.trim().is_empty() {
+            help.stdout.clone()
+        } else {
+            format!("{}\n{}", help.stdout, help.stderr)
+        };
+        let missing: Vec<String> = REQUIRED_GH_API_FLAGS
+            .iter()
+            .filter(|flag| !help_advertises_flag(&help_text, flag))
+            .map(|flag| (*flag).to_string())
+            .collect();
+        if missing.is_empty() && help.success {
+            return Ok(());
+        }
+        let detail = if !help.success {
+            Some(format!(
+                "gh api --help exited non-zero: {}",
+                probe_detail(&help)
+            ))
+        } else {
+            None
+        };
+        Err(TransportIncompatibility {
+            gh_version: version,
+            missing_features: missing,
+            detail,
+        })
+    }
+
+    /// Alias for [`Self::probe_transport`] used at driver composition.
+    pub fn ensure_transport_compatible(&self) -> Result<(), TransportIncompatibility> {
+        self.probe_transport()
+    }
+
+    /// Run one local, credential-free probe child under the transport's
+    /// existing subprocess bound.
+    fn run_probe(&self, args: &[&str], label: &str) -> Result<GhOutput, ApiError> {
+        let effective = self.effective_timeout(label)?;
+        let deadline = Instant::now() + effective;
+        let mut command = Command::new(&self.gh);
+        command.args(args);
+        for var in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GH_HOST",
+        ] {
+            command.env_remove(var);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child =
+            spawn_with_retry(|| command.spawn(), deadline).map_err(|e| ApiError::Refused {
+                reason: format!("{label} spawn failed: {e}"),
+            })?;
+        self.wait_bounded(child, deadline, label)
     }
 
     pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
@@ -692,6 +856,9 @@ impl GhCliApi {
             Some(status) => ApiError::Unknown {
                 reason: format!("gh api {endpoint}: HTTP {status}: {detail}"),
                 deadline_cut: None,
+            },
+            None if is_cli_usage_error(&detail) => ApiError::Refused {
+                reason: format!("{TRANSPORT_UNSUPPORTED_PREFIX} gh api {endpoint}: {detail}"),
             },
             None => ApiError::Unknown {
                 reason: format!("gh api {endpoint}: {detail}"),
@@ -1297,6 +1464,65 @@ fn flush_readers(readers: &[&JoinHandle<()>], deadline: Instant) {
 fn buffer_string(buf: &Mutex<Vec<u8>>) -> String {
     let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
     String::from_utf8_lossy(&guard).into_owned()
+}
+
+/// Parse the observed version from `gh --version` (`gh version 2.45.0
+/// ...`). Falls back to the first line when the stub/CLI speaks a
+/// different shape, so the diagnostic still reports what was observed.
+fn parse_gh_version(stdout: &str) -> Option<String> {
+    let first = stdout.lines().next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let version = first
+        .strip_prefix("gh version ")
+        .unwrap_or(first)
+        .split_whitespace()
+        .next()?;
+    (!version.is_empty()).then(|| version.trim_start_matches('v').to_string())
+}
+
+/// Whether `help` advertises `flag` as a token — a standalone `--slurp`
+/// rather than a substring of a longer option. Help output formats
+/// options variously (`  --slurp`, `-p, --paginate`, `--flag=...`), so
+/// the check is on token boundaries, not a line format.
+fn help_advertises_flag(help: &str, flag: &str) -> bool {
+    help.match_indices(flag).any(|(start, _)| {
+        let before = help[..start].chars().next_back();
+        let after = help[start + flag.len()..].chars().next();
+        let token_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        !before.is_some_and(token_char) && !after.is_some_and(token_char)
+    })
+}
+
+/// A bounded rendering of one failed probe command's diagnostic.
+fn probe_detail(output: &GhOutput) -> String {
+    let detail = if output.stderr.trim().is_empty() {
+        output.stdout.trim()
+    } else {
+        output.stderr.trim()
+    };
+    detail.chars().take(200).collect()
+}
+
+/// Whether a response-less `gh api` failure is a CLI usage error (an
+/// unknown flag/command or missing flag argument) raised by `gh`/cobra
+/// itself before any request reached the host. Such a failure is a
+/// definite no-effect refusal with the `transport.unsupported:` class,
+/// never a lost-response `Unknown`.
+fn is_cli_usage_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "unknown flag",
+        "unknown shorthand flag",
+        "unknown command",
+        "flag needs an argument",
+        "flag provided but not defined",
+        "missing value for flag",
+        "requires an argument",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
 }
 
 /// Extract `HTTP NNN` from `gh`'s stderr diagnostic (`gh: ... (HTTP

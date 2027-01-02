@@ -904,6 +904,24 @@ impl RunHost {
         config: &WorkloopConfig,
         object_source: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::from_config_with_transport_using_gh(config, object_source, None)
+    }
+
+    /// The same composition with an optional pinned `gh` executable —
+    /// the test seam for the startup transport-capability probe. When
+    /// composing the production GitHub driver (`adapter = "github"`),
+    /// the local `gh` binary is probed for every flag its calls require
+    /// (`gh api --paginate --slurp`) before the run lease is taken. A
+    /// missing feature refuses startup with `driver.transport_incompatible`
+    /// naming the missing capability and the observed `gh` version, so
+    /// a broken transport is never mistaken for a transient read
+    /// outage once intents are flowing. `adapter = "fixture"` is
+    /// unaffected and never invokes `gh`.
+    pub fn from_config_with_transport_using_gh(
+        config: &WorkloopConfig,
+        object_source: Option<PathBuf>,
+        gh: Option<PathBuf>,
+    ) -> Result<Self, String> {
         match config.host.adapter.as_str() {
             "fixture" => Ok(Self::Fixture(Box::new(FixtureGithub::new()))),
             "github" => {
@@ -914,7 +932,13 @@ impl RunHost {
                 {
                     return Err("driver.host_unsupported".into());
                 }
-                let mut api = GhCliApi::new().with_hostname("github.com");
+                let mut api = match gh {
+                    Some(path) => GhCliApi::with_gh(path),
+                    None => GhCliApi::new(),
+                }
+                .with_hostname("github.com");
+                api.probe_transport()
+                    .map_err(|error| format!("driver.transport_incompatible: {error}"))?;
                 if let Some(source) = object_source {
                     api = api.with_git_transport(source);
                 }
@@ -2694,6 +2718,40 @@ mod tests {
             budget: ExecutionBudget::default(),
             policy: WorkPolicy::default(),
         }
+    }
+
+    /// Write an executable stub `gh` for the RunHost probe seam.
+    fn stub_gh_script(tag: &str, body: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("workloop-runhost-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gh");
+        let tmp = dir.join("gh.tmp");
+        std::fs::write(&tmp, format!("#!/bin/sh\n{body}")).unwrap();
+        let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&tmp, perms).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        path
+    }
+
+    fn compatible_gh(tag: &str) -> PathBuf {
+        stub_gh_script(
+            tag,
+            r#"if [ "$1" = "--version" ]; then
+  echo "gh version 2.105.0"
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "--help" ]; then
+  echo "  --paginate"
+  echo "  --slurp"
+  exit 0
+fi
+echo "unexpected gh invocation: $@" >&2
+exit 1
+"#,
+        )
     }
 
     fn settings() -> PassSettings {
@@ -8168,6 +8226,7 @@ mod tests {
     #[test]
     fn the_run_driver_selects_the_configured_adapter_visibly() {
         let mut cfg = config();
+        let gh = compatible_gh("select-adapter");
         assert!(
             matches!(
                 RunHost::from_config_with_transport(&cfg, None),
@@ -8183,7 +8242,7 @@ mod tests {
         );
         assert!(
             matches!(
-                RunHost::from_config_with_transport(&cfg, None),
+                RunHost::from_config_with_transport_using_gh(&cfg, None, Some(gh.clone())),
                 Ok(RunHost::Github(_))
             ),
             "github config must not pick the fixture"
@@ -8230,10 +8289,46 @@ mod tests {
         cfg.allowed_effects.host_write = true;
         assert!(
             matches!(
-                RunHost::from_config_with_transport(&cfg, None),
+                RunHost::from_config_with_transport_using_gh(&cfg, None, Some(gh.clone())),
                 Ok(RunHost::Github(_))
             ),
             "github + host_write composes the production driver: {cfg:?}"
+        );
+        // The production GitHub driver probes the local `gh` feature set:
+        // a binary that does not advertise `--slurp` refuses startup with
+        // the typed diagnostic naming the transport, missing flag, and
+        // observed version. The fixture adapter is unaffected.
+        let incompatible = stub_gh_script(
+            "probe-missing-slurp",
+            r#"if [ "$1" = "--version" ]; then
+  echo "gh version 2.45.0 (Ubuntu 2.45.0)"
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "--help" ]; then
+  echo "  --paginate"
+  exit 0
+fi
+exit 1
+"#,
+        );
+        let err =
+            RunHost::from_config_with_transport_using_gh(&cfg, None, Some(incompatible.clone()))
+                .err()
+                .unwrap();
+        assert!(
+            err.starts_with("driver.transport_incompatible:"),
+            "the startup refusal names the typed driver diagnostic: {err}"
+        );
+        assert!(
+            err.contains("gh 2.45.0") && err.contains("--slurp"),
+            "the diagnostic names the observed version and missing capability: {err}"
+        );
+        assert!(
+            matches!(
+                RunHost::from_config_with_transport_using_gh(&config(), None, Some(incompatible)),
+                Ok(RunHost::Fixture(_))
+            ),
+            "fixture adapter is unaffected by the gh probe"
         );
         cfg.host.adapter = AdapterId::trusted("s1_bridge");
         let err = RunHost::from_config_with_transport(&cfg, None)

@@ -3035,3 +3035,154 @@ esac
         Err(ApiError::Refused { .. })
     ));
 }
+
+// -------------------------------------------------------------------
+// #422: transport capability probe and CLI usage-error classification
+// -------------------------------------------------------------------
+
+#[test]
+fn probe_refuses_a_gh_that_does_not_advertise_slurp() {
+    let dir = tempdir("probe-missing-slurp");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+if [ "$1" = "--version" ]; then
+  echo "gh version 2.45.0 (2024-04-01 Ubuntu 2.45.0)"
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "--help" ]; then
+  echo "Usage: gh api [flags]"
+  echo "      --paginate"
+  echo "  -X, --method string"
+  exit 0
+fi
+echo "unexpected probe invocation: $@" >&2
+exit 1
+"#,
+    );
+    let api = GhCliApi::with_gh(gh);
+    let error = api.probe_transport().unwrap_err();
+    assert_eq!(error.gh_version, "2.45.0");
+    assert_eq!(error.missing_features, vec!["--slurp".to_string()]);
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("gh 2.45.0") && rendered.contains("--slurp"),
+        "diagnostic names observed version and missing capability: {rendered}"
+    );
+    let log = calls(&dir);
+    assert!(log.contains("--version"), "{log}");
+    assert!(log.contains("api --help"), "{log}");
+    assert!(
+        !log.contains("repos/") && !log.contains("graphql"),
+        "probe never touches a network endpoint: {log}"
+    );
+}
+
+#[test]
+fn probe_is_feature_based_not_a_version_floor() {
+    let dir = tempdir("probe-feature-based");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+if [ "$1" = "--version" ]; then
+  echo "gh version 2.0.0 (distro build)"
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "--help" ]; then
+  echo "  -p, --paginate"
+  echo "      --slurp"
+  exit 0
+fi
+exit 1
+"#,
+    );
+    let api = GhCliApi::with_gh(gh);
+    api.probe_transport()
+        .expect("an older version advertising both flags is compatible");
+}
+
+#[test]
+fn probe_uses_no_credential_and_never_injects_the_bound_token() {
+    let dir = tempdir("probe-no-credential");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+if [ -n "$GH_TOKEN" ] || [ -n "$GITHUB_TOKEN" ]; then
+  echo "credential leaked into probe child" >&2
+  exit 9
+fi
+if [ "$1" = "--version" ]; then
+  echo "gh version 2.105.0"
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "--help" ]; then
+  echo "  --paginate"
+  echo "  --slurp"
+  exit 0
+fi
+exit 1
+"#,
+    );
+    let credential = file_credential(&dir, "token", "ghp_probe_secret");
+    let mut api = GhCliApi::with_gh(gh);
+    api.set_credential(Some(credential));
+    api.probe_transport()
+        .expect("probe is credential-free even with a bound credential");
+    let log = calls(&dir);
+    assert!(
+        !log.contains("user") && !log.contains("repos/"),
+        "only local help/version commands run: {log}"
+    );
+}
+
+#[test]
+fn probe_is_bounded_by_the_subprocess_timeout() {
+    let dir = tempdir("probe-timeout");
+    let gh = stub_gh(&dir, "gh", "sleep 30\nexit 0\n");
+    let api = GhCliApi::with_gh(gh).with_timeout(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let error = api.probe_transport().unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "probe must not outlive its subprocess bound: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        error.to_string().contains("timed out") || error.to_string().contains("probe failed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn list_call_usage_error_is_transport_unsupported_refusal_never_unknown() {
+    let dir = tempdir("usage-error-list");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+if [ "$2" = "repos/owner/repo/pulls" ]; then
+  echo "unknown flag: --slurp" >&2
+  exit 1
+fi
+echo "[]"
+exit 0
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let err = api
+        .list_pulls_on_branch(&repository(), "feature/x", Some("want1"))
+        .unwrap_err();
+    match err {
+        ApiError::Refused { reason } => {
+            assert!(
+                reason.starts_with("transport.unsupported:"),
+                "usage error carries the transport class: {reason}"
+            );
+            assert!(reason.contains("--slurp"), "{reason}");
+        }
+        other => panic!("a CLI usage error must be a definite Refused, got {other:?}"),
+    }
+}

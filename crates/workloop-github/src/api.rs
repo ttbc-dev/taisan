@@ -40,6 +40,14 @@ pub enum DeadlineCut {
     PerCallTimeout,
 }
 
+/// Prefix every transport-level capability / CLI-usage refusal reason
+/// carries. A `GhCliApi` call whose CLI rejected its flags never left
+/// this process, so it is a definite no-effect [`ApiError::Refused`],
+/// but the adapter distinguishes it from a host refusal: a transport
+/// defect holds the intent pending/unknown for operator repair rather
+/// than settling it `failed` or re-issuing a write.
+pub const TRANSPORT_UNSUPPORTED_PREFIX: &str = "transport.unsupported:";
+
 /// One transport-level failure of a GitHub API call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -87,6 +95,15 @@ impl ApiError {
                 ..
             }
         )
+    }
+
+    /// The reason when this refusal is a local transport capability /
+    /// usage defect, never a host answer.
+    pub fn transport_unsupported_reason(&self) -> Option<&str> {
+        match self {
+            ApiError::Refused { reason } => reason.strip_prefix(TRANSPORT_UNSUPPORTED_PREFIX),
+            ApiError::Unknown { .. } => None,
+        }
     }
 
     /// Build an `Unknown` failure with no deadline-cut classification.
