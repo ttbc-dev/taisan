@@ -23,7 +23,7 @@ The owner approved these refinements in the #52 session on 2026-11-08:
 | --- | --- | --- |
 | Export transport | A sandboxed `git bundle` of `base..produced` as the transient transport: the export git invocation runs inside the sandbox with hooks and fsmonitor disabled, and trusted code reads the bundle only as data. The durable body remains the imported object closure under `refs/taisan/artifacts/<artifact_id>` plus the `acknowledged` store row | Trusted git commands against the live workspace; a direct fetch that lets the source repository's config drive pack generation **when exporting objects out of the runtime-controlled worker workspace** (see [fetch direction and trust boundary](#fetch-direction-and-trust-boundary)); raw `.git/objects` copying; the bundle file itself as the durable body |
 | Verification egress | The verification profile denies network by default. A Work may declare required verification hosts in its immutable capability requirements at admission; the effective egress set is the installation-level verification allowlist plus the Work's declared hosts, enforced by the same CONNECT-proxy mechanism. The set never contains model-API hosts and the profile never carries runtime credentials | An always-denied verification network; unrestricted egress; sharing the Worker model-API allowlist |
-| Numeric defaults | Approved as proposed: `--max-turns` 200, 10 s stop grace, 1 MiB report cap, 32 MiB log cap, 30 min per-command verification timeout, 8 MiB per-command output cap, zero shim-level retries | — |
+| Numeric defaults | `--max-turns` 200, 10 s stop grace, 1 MiB report cap, 32 MiB log cap, 60 min per-command verification timeout (owner decision 2027-01-02; originally 30 min), 8 MiB per-command output cap, zero shim-level retries | — |
 
 These choices shape implementation units U2 and U4 in the [implementation plan](implementation-plan.md). They do not authorize implementation, and no runtime or live behavior is claimed here.
 
@@ -619,7 +619,7 @@ Every Worker-owned requirement #50's inventory assigns to this issue — 33 targ
 | `report.json` size cap | 1 MiB |
 | `runtime.log` retained cap | 32 MiB (truncation recorded) |
 | Child runtime server stdout/stderr | Shares the 32 MiB `runtime.log` cap; truncation recorded, never a blocking pipe |
-| Verification per-command timeout | 30 min, bounded by the Execution deadline |
+| Verification per-command timeout | 60 min, bounded by the Execution deadline |
 | Verification output cap per command | 8 MiB |
 | Shim-level retries | 0 (runtime-internal retries only) |
 

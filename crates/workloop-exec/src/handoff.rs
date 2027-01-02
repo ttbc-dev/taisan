@@ -1829,9 +1829,9 @@ const VERIFICATION_TIMEOUT_V1: Duration = Duration::from_secs(300);
 /// Captured-output bound under the recorded v1 profile: the 64 KiB
 /// tail read back after the runner settles.
 const VERIFICATION_OUTPUT_V1: u64 = 64 * 1024;
-/// The approved v2 verification profile (`docs/v0.3.md` §14.5): 30
+/// The approved v2 verification profile (`docs/v0.3.md` §14.5): 60
 /// minutes per command — never silently inherited from v1.
-const VERIFICATION_TIMEOUT_V2: Duration = Duration::from_secs(30 * 60);
+const VERIFICATION_TIMEOUT_V2: Duration = Duration::from_secs(60 * 60);
 /// The approved v2 captured-output bound: an 8 MiB tail.
 const VERIFICATION_OUTPUT_V2: u64 = 8 * 1024 * 1024;
 
@@ -2323,7 +2323,7 @@ pub fn verify(
 
 /// The per-command bounds the durable subject record selects: a
 /// verified `taisan.worker.request/2` body means the approved §14.5
-/// 30 min / 8 MiB profile; a v1 dispatch or an absent body keeps the
+/// 60 min / 8 MiB profile; a v1 dispatch or an absent body keeps the
 /// recorded 300 s / 64 KiB values. An adopted-head subject has no
 /// handoff row to read, so its own coordinator-recorded provenance
 /// row (#382, #664) is the trusted declaration — a real verification
