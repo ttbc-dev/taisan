@@ -14786,7 +14786,7 @@ fn an_adopted_head_verification_gets_the_v2_bound() {
     );
     let (timeout, output_cap) =
         workloop_exec::handoff::verification_bounds(&store, &artifact_id, NOW).unwrap();
-    assert_eq!(timeout, Duration::from_secs(30 * 60));
+    assert_eq!(timeout, Duration::from_secs(60 * 60));
     assert_eq!(output_cap, 8 * 1024 * 1024);
 
     // A bare `adopted/` id with no provenance row — like any artifact
@@ -22488,7 +22488,7 @@ fn a_cancel_with_pending_verification_accounts_for_the_owned_child_before_releas
     assert_eq!(results.len(), 1, "recorded terminal results are final");
 }
 
-/// §14.5 bounds the 30 min verification profile by the Execution
+/// §14.5 bounds the 60 min verification profile by the Execution
 /// deadline: the immutable wire `deadline_unix_seconds` clamps the
 /// per-command timeout, so a command can never outlive the budget the
 /// request granted. A spent deadline bounds the run to zero — the
@@ -22525,8 +22525,8 @@ fn v2_verification_timeout_is_bounded_by_the_execution_deadline() {
             .unwrap()
             .0
     };
-    // The request's whole budget remains: the full 30 min profile.
-    assert_eq!(bounds(NOW), Duration::from_secs(30 * 60));
+    // The request's whole budget remains: the full 60 min profile.
+    assert_eq!(bounds(NOW), Duration::from_secs(60 * 60));
     // One second remains: the deadline clamps below the profile.
     assert_eq!(bounds(deadline - 1), Duration::from_secs(1));
     // The deadline is spent: no command may run at all.

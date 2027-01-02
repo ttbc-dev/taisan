@@ -2655,7 +2655,7 @@ fn staging_past_the_verify_window_still_starts_the_remote_run() {
 /// real `npm test` could never finish, leaving the requirement
 /// `inconclusive` forever. The adopted provenance row is the
 /// subject's own coordinator-recorded trusted declaration, so the
-/// minted task carries the approved v2 class (30 min / 8 MiB). An
+/// minted task carries the approved v2 class (60 min / 8 MiB). An
 /// adopted subject has no wire request deadline, so nothing clamps
 /// the bound — the run still seals staging plus the verify window.
 #[test]
@@ -2756,12 +2756,12 @@ fn an_adopted_head_mints_the_v2_remote_verify_bound() {
     .unwrap();
 
     // The staged task carries the approved v2 class — the production
-    // run's `timeout_ms: 300000` is now the 30 min / 8 MiB profile.
+    // run's `timeout_ms: 300000` is now the 60 min / 8 MiB profile.
     let sent = factory.sent();
     let items = sent[0].payload["items"].as_array().unwrap();
     let task_item = items.iter().find(|i| i["item_id"] == "request").unwrap();
     let task = VerifyTaskV1::parse(&decode_b64(task_item["data_b64"].as_str().unwrap())).unwrap();
-    assert_eq!(task.bounds.per_command_timeout_ms, 30 * 60 * 1000);
+    assert_eq!(task.bounds.per_command_timeout_ms, 60 * 60 * 1000);
     assert_eq!(task.bounds.output_cap_bytes, 8 * 1024 * 1024);
     assert_eq!(
         task.repository, repository,
@@ -2778,7 +2778,7 @@ fn an_adopted_head_mints_the_v2_remote_verify_bound() {
     adopted_runs.sort_by_key(|r| r.updated_seq);
     let run = adopted_runs.pop().expect("the adopted run row exists");
     let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
-    assert_eq!(detail["timeout_ms"].as_u64(), Some(30 * 60 * 1000));
+    assert_eq!(detail["timeout_ms"].as_u64(), Some(60 * 60 * 1000));
     let (timeout, _cap) = handoff::verification_bounds(&fixture.store, &aid, NOW).unwrap();
     let verify_seconds = timeout.as_secs() as i64 * argv_set.len() as i64 + 120;
     assert_eq!(
